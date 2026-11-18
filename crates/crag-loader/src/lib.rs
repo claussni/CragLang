@@ -263,6 +263,17 @@ impl SymbolTable {
         SymbolTable::default()
     }
 
+    /// A table with every runtime function defined at the address `addr`
+    /// gives it: `crag_runtime::runtime_fn_addr` in a process that links
+    /// the runtime.
+    pub fn with_runtime(addr: impl Fn(RuntimeFn) -> usize) -> SymbolTable {
+        let mut table = SymbolTable::new();
+        for func in RuntimeFn::ALL {
+            table.define_runtime(func, addr(func));
+        }
+        table
+    }
+
     /// Sets the address of a runtime function. Code loaded earlier keeps the
     /// address it was patched with.
     pub fn define_runtime(&mut self, func: RuntimeFn, addr: usize) {
