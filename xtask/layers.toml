@@ -1,0 +1,91 @@
+# The approved crate graph, checked by `cargo xtask check` (gate: layers).
+# Only the maintainer edits this file; agents propose changes in a plan.
+# Source: docs/agents/codebase-map.md, "Proposed layer allow-list",
+# approved 2026-11-18. Architecture A2: Salsa and Cranelift each sit
+# behind a facade.
+#
+# [crates]: every workspace crate, its layer and the workspace crates it
+# may depend on. `deps` covers normal and build dependencies and must
+# point to lower layers; `dev` adds what its tests may use, at any layer.
+
+[crates]
+crag-abi = { layer = 0 }
+crag-diag = { layer = 0 }
+crag-knowledge = { layer = 0 }
+crag-store = { layer = 0 }
+crag-budget = { layer = 0 }
+
+crag-db = { layer = 1 }
+crag-codegen = { layer = 1, deps = ["crag-abi"], dev = ["crag-loader"] }
+crag-dur = { layer = 1 }
+crag-mcp = { layer = 1 }
+
+crag-syntax = { layer = 2, deps = ["crag-diag"] }
+crag-fmt = { layer = 3, deps = ["crag-syntax"] }
+crag-hir = { layer = 3, deps = ["crag-diag", "crag-db", "crag-syntax"] }
+crag-types = { layer = 4, deps = ["crag-diag", "crag-db", "crag-hir"] }
+crag-package = { layer = 4, deps = ["crag-hir", "crag-syntax"] }
+
+crag-mir = { layer = 5, deps = ["crag-abi", "crag-db", "crag-hir", "crag-types"] }
+
+crag-loader = { layer = 6, deps = ["crag-abi"] }
+crag-backend = { layer = 6, deps = ["crag-abi", "crag-codegen", "crag-db", "crag-hir", "crag-mir", "crag-types"], dev = ["crag-loader", "crag-runtime"] }
+crag-runtime = { layer = 6, deps = ["crag-abi", "crag-budget", "crag-dur"], dev = ["crag-codegen", "crag-loader"] }
+
+crag-eval = { layer = 7, deps = ["crag-abi", "crag-backend", "crag-codegen", "crag-db", "crag-hir", "crag-loader", "crag-mir", "crag-runtime", "crag-types"] }
+crag-receive = { layer = 7, deps = ["crag-abi", "crag-backend", "crag-codegen", "crag-db", "crag-hir", "crag-loader", "crag-mir", "crag-runtime", "crag-types"] }
+
+crag-session = { layer = 8, deps = ["crag-abi", "crag-loader", "crag-receive", "crag-runtime"] }
+crag-aot = { layer = 8, deps = ["crag-abi", "crag-backend", "crag-codegen", "crag-db", "crag-hir", "crag-mir", "crag-receive"], dev = ["crag-driver"] }
+crag-rt = { layer = 8, deps = ["crag-abi", "crag-receive", "crag-runtime"] }
+crag-rt-receive = { layer = 9, deps = ["crag-rt"] }
+
+crag-driver = { layer = 10, deps = ["crag-abi", "crag-aot", "crag-backend", "crag-budget", "crag-codegen", "crag-db", "crag-diag", "crag-eval", "crag-fmt", "crag-hir", "crag-knowledge", "crag-loader", "crag-mcp", "crag-mir", "crag-package", "crag-receive", "crag-runtime", "crag-session", "crag-store", "crag-syntax", "crag-types"] }
+crag-conformance = { layer = 11, dev = ["crag-driver"] }
+
+xtask = { layer = 12 }
+
+# [exclusive]: external crates only the listed workspace crates may name
+# in any dependency section. A trailing `*` matches a prefix.
+[exclusive]
+"salsa" = ["crag-db"]
+"cranelift-*" = ["crag-codegen"]
+"target-lexicon" = ["crag-codegen"]
+"heed" = ["crag-dur"]
+"rmcp" = ["crag-mcp"]
+"tokio" = ["crag-mcp"]
+
+# [[forbid]]: no crate in `from` may reach a crate in `to` through normal
+# or build dependencies, directly or transitively.
+[[forbid]]
+rule = "the runtime never sees the compiler"
+from = ["crag-runtime", "crag-dur", "crag-budget", "crag-loader", "crag-abi"]
+to = ["crag-db", "crag-codegen", "crag-syntax", "crag-hir", "crag-types", "crag-package", "crag-fmt", "crag-mir"]
+
+[[forbid]]
+rule = "the front end never sees code generation"
+from = ["crag-syntax", "crag-fmt", "crag-hir", "crag-types", "crag-package", "crag-mir"]
+to = ["crag-codegen", "crag-loader", "crag-runtime"]
+
+# [[source]]: paths no Rust source may name outside the owning crates
+# (comments are ignored). `crag_db::plumbing` is Salsa's internals, re-exported
+# only for the macros' expansions.
+[[source]]
+path = "salsa::"
+owners = ["crag-db"]
+
+[[source]]
+path = "cranelift_"
+owners = ["crag-codegen"]
+
+[[source]]
+path = "heed::"
+owners = ["crag-dur"]
+
+[[source]]
+path = "rmcp::"
+owners = ["crag-mcp"]
+
+[[source]]
+path = "crag_db::plumbing"
+owners = ["crag-db"]

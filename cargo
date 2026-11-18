@@ -36,5 +36,5 @@ exec docker run --rm $tty $userns \
   -v "$root:$root" -w "$PWD" \
   -e CARGO_HOME="$root/.cargo-home" \
   -e CRAG_TORTURE -e CRAG_JITTER -e CRAG_FLAT -e CRAG_OPT -e CRAG_HOT -e CRAG_DIAG -e CRAG_FUZZ -e CRAG_FUZZ_SEED \
-  -e RUSTFLAGS -e CARGO_TARGET_DIR -e LOOM_MAX_PREEMPTIONS \
+  -e RUSTFLAGS -e CARGO_TARGET_DIR -e LOOM_MAX_PREEMPTIONS -e XTASK_BASE \
   "$image" cargo "$@"

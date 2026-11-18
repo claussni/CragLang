@@ -1,0 +1,29 @@
+// Conformance: Specification §6.8, Option handling.
+
+import std.test
+
+type Address(city: Str)
+type User(name: Str, address: Option[Address])
+
+fn city(u: Option[User]) -> Option[Str] { u?.address?.city }
+
+fn rome() -> User { User(name: "a", address: Address(city: "Rome")) }
+
+// "a?.b ... give Empty when a is Empty"
+test "6.8 an Empty receiver gives Empty" {
+  assertEqual(city(Empty), Empty)
+  assertEqual(city(User(name: "a", address: Empty)), Empty)
+}
+
+// "... and the access otherwise"; "An Option the access gives is not
+// nested, so user?.address?.city is an Option[Str]"
+test "6.8 a present receiver gives the access, not nested" {
+  assertEqual(city(rome()), "Rome")
+}
+
+// "its arguments are evaluated only then"
+test "6.8 arguments are evaluated only for a present receiver" {
+  let ages = ["ada": 36]
+  assertEqual(ages["ada"]?.add(1), 37)
+  assertEqual(ages["bob"]?.add(1 / 0), Empty)
+}

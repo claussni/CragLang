@@ -1,0 +1,17 @@
+[package]
+name = "crag-conformance"
+description = "Runs the specification's conformance programs in tests/spec/<chapter>/"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+crag-driver = { path = "../crag-driver" }

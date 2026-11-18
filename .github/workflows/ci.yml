@@ -15,8 +15,11 @@
 # Crag. If not, see <https://www.gnu.org/licenses/>.
 
 # Builds and tests through ./cargo, so CI uses the toolchain pinned in the
-# Dockerfile. Every test runs twice: once as is and once tortured, so every
-# fiber starts with the smallest stack and every call moves it (Plan §11.3.9).
+# Dockerfile. `cargo xtask check` runs every gate (docs/agents/README.md):
+# layers, placeholders, escapes, the duplication report, fmt, clippy and
+# the test suite with the conformance programs. The suite then runs again
+# tortured, so every fiber starts with the smallest stack and every call
+# moves it (Plan §11.3.9).
 name: CI
 
 on:
@@ -27,8 +30,11 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/cache@v4
         with:
           path: |
@@ -36,13 +42,12 @@ jobs:
             target
           key: cargo-${{ hashFiles('Dockerfile', 'Cargo.lock') }}
           restore-keys: cargo-
-      - name: Format
-        run: ./cargo fmt --check
-      - name: Clippy
-        run: ./cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: ./cargo test
+      - name: Gates
+        run: ./cargo xtask check
+        env:
+          # The escapes gate measures the change from here.
+          XTASK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - name: Test tortured
-        run: ./cargo test
+        run: ./cargo test --workspace
         env:
           CRAG_TORTURE: "1"
