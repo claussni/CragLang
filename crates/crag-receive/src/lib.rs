@@ -75,12 +75,12 @@ mod check;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use crag_abi::{CodeObject, FuncId, RelocTarget, RuntimeFn, Shapes, TypeDescriptor};
 use crag_backend::tree::decode_transport;
 use crag_backend::{code, func_id, shapes};
-use crag_codegen::{CodegenSettings, OptLevel, Target, compile_entry_stub, target_for};
+use crag_codegen::{CodegenSettings, compile_entry_stub};
 use crag_db::RootDatabase;
 use crag_hir::{ItemKind, Owner, Program, item_tree};
 use crag_loader::{CodeArena, LoadError, SymbolTable, load, load_group, unload};
@@ -313,12 +313,6 @@ struct Store {
     accepted: HashMap<([u8; 32], Vec<u8>, u8), Accepted>,
     /// The program's cells, by `module.name`.
     cells: HashMap<String, usize>,
-}
-
-/// The host's target, for the stubs.
-fn host() -> &'static Target {
-    static HOST: OnceLock<Target> = OnceLock::new();
-    HOST.get_or_init(|| target_for("x86_64-unknown-linux-gnu").expect("the host is supported"))
 }
 
 impl Store {
@@ -666,12 +660,7 @@ fn stub(
     if let Some(&stub) = stubs.get(&words) {
         return Ok(stub);
     }
-    let settings = CodegenSettings {
-        target: host().clone(),
-        opt: OptLevel::None,
-        metered: false,
-        profile: None,
-    };
+    let settings = CodegenSettings::stub();
     let failed = |why: String| Refused::IllTyped(format!("no entry for received code: {why}"));
     let object =
         compile_entry_stub(words.0, words.1, &settings).map_err(|e| failed(format!("{e:?}")))?;

@@ -53,7 +53,7 @@ use crag_abi::{
     TypeDescriptor,
 };
 use crag_backend::{code, func_id, shapes};
-use crag_codegen::{CodegenSettings, OptLevel, compile_entry_stub, target_for};
+use crag_codegen::{CodegenSettings, compile_entry_stub};
 use crag_db::Db;
 use crag_hir::{Owner, Program};
 use crag_mir::{Entry, InstanceKey, Tier, collect_instances, mir};
@@ -155,7 +155,7 @@ pub fn emit_object<'db>(
         (bundle, cells)
     });
     types.sort_by_key(|&(index, _)| index);
-    let settings = stub_settings()?;
+    let settings = CodegenSettings::stub();
     let stub = |params, returns| {
         compile_entry_stub(params, returns, &settings).map_err(|e| format!("a stub: {e:?}"))
     };
@@ -181,16 +181,6 @@ pub fn emit_object<'db>(
         bytes,
         instances,
         receives,
-    })
-}
-
-/// The settings entry stubs are compiled with.
-fn stub_settings() -> Result<CodegenSettings, String> {
-    Ok(CodegenSettings {
-        target: target_for("x86_64-unknown-linux-gnu").map_err(|e| e.to_string())?,
-        opt: OptLevel::None,
-        metered: false,
-        profile: None,
     })
 }
 
