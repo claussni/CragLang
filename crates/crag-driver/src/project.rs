@@ -464,18 +464,10 @@ fn dependency_files(
     Ok(files)
 }
 
-/// The manifest of the project at `root`.
+/// The manifest of the project at `root`. Its errors name the manifest
+/// `package.crag`, as the project's own file.
 pub fn read_manifest(root: &Path) -> Result<Manifest, String> {
-    let file = root.join("package.crag");
-    let text =
-        fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-    Manifest::parse(&text).map_err(|errors| {
-        let lines: Vec<String> = errors
-            .iter()
-            .map(|e| format!("package.crag:{}: {}", e.line, e.message))
-            .collect();
-        lines.join("\n")
-    })
+    crag_package::resolve::read_manifest_as(root, "package.crag")
 }
 
 /// The packages the manifest's imports resolve to, against the registries
