@@ -52,8 +52,8 @@ use crag_codegen::{
     BinOp as LirBin, Block as LirBlock, BlockId as LirBlockId, CallTarget, Cond, FuncId, Inst,
     LirFunction, OverflowOp, RuntimeFn, SlotKey, Term, UnOp, VReg,
 };
+use crag_db::AsId;
 use crag_db::Db;
-use crag_db::plumbing::AsId;
 use crag_hir::{ExprId, ItemId, Name, Owner, Program, Threading, hir_body, lower_body};
 use crag_mir::{
     BUDGET, BinOp, BlockId, CastOp, ClosurePlacement, CmpOp, Constant, Entry, InstanceKey,

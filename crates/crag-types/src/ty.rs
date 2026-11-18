@@ -17,8 +17,8 @@
 //! Type terms (Implementation Plan §11.4.7). Types are interned, so two
 //! equal types are one id and compare as integers.
 
+use crag_db::AsId;
 use crag_db::Db;
-use crag_db::plumbing::AsId;
 use crag_hir::{ItemId, Name};
 
 /// A type. Its index stands for a signature in slot keys (Implementation

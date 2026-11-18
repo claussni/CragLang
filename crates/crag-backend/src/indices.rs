@@ -33,8 +33,8 @@
 
 use std::collections::HashSet;
 
+use crag_db::AsId;
 use crag_db::Db;
-use crag_db::plumbing::AsId;
 use crag_hir::{Program, TypeIndices};
 use crag_mir::{InstanceKey, Tier, mir};
 use crag_types::{Ty, TyKind, fields_of, parent, record_subtypes, type_hash};

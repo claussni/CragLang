@@ -27,8 +27,8 @@
 use crate::flat;
 use crate::split::{element_storage, ref_storage};
 use crag_abi::{CountedField, ElementLayout, FieldGuard, HEADER_SIZE, TypeDescriptor};
+use crag_db::AsId;
 use crag_db::Db;
-use crag_db::plumbing::AsId;
 use crag_hir::{ItemKind, Program, item_tree, module_index};
 use crag_types::{
     Builtin, Ty, TyKind, TypeDefKind, dispose_handler, fields_of, is_subtype, parent,

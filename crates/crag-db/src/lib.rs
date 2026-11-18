@@ -52,7 +52,8 @@
 //!
 //! # What is Salsa's and what is ours
 //!
-//! The macros, [`Durability`] and the [`Setter`] trait of input setters are
+//! The macros, [`Durability`], the [`Setter`] trait of input setters and
+//! [`AsId`], the id behind an interned or tracked value, are
 //! Salsa's, re-exported. A new Salsa release that changes them is absorbed
 //! here where possible, and otherwise changes query definitions in a
 //! mechanical way.
@@ -68,6 +69,9 @@ use std::panic::AssertUnwindSafe;
 pub use salsa::{SalsaValue, Supertype, accumulator, input, interned, tracked};
 // Used when setting inputs: `file.set_text(&mut db).with_durability(..).to(..)`.
 pub use salsa::{Durability, Setter};
+// The id behind an interned or tracked value, for code that orders or
+// indexes such values by it.
+pub use salsa::plumbing::AsId;
 
 // What the expansions of the macros name at the root of `::salsa`. These are
 // not part of the facade; they are here only for the `extern crate` line.

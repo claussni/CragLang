@@ -28,8 +28,8 @@
 //! The graph counts every function a body names, every overload of a call
 //! included, because inference compares them all (§3.13.1).
 
+use crag_db::AsId;
 use crag_db::Db;
-use crag_db::plumbing::AsId;
 use crag_hir::{
     Body, Expr, ExprId, ItemId, ItemKind, ModuleId, Owner, Program, Resolution, hir_body,
     item_tree, type_identity,

@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License along with
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
-use crag_db::plumbing::AsId;
+use crag_db::AsId;
 use crag_db::{RootDatabase, Setter};
 use crag_hir::{ItemKind, ModuleId, Owner, Program, SourceFile, owners};
 use crag_mir::{Entry, InstanceKey, Tier, collect_instances, mir};
