@@ -38,6 +38,8 @@ pub enum Fault {
     Sync(StoreError),
     /// The next get fails with this error.
     Get(StoreError),
+    /// The next listing of the descriptors fails with this error.
+    Descriptors(StoreError),
 }
 
 /// A store that fails as planned, in the order the faults were planned.
@@ -104,6 +106,13 @@ impl<S: NodeStore> NodeStore for FaultStore<S> {
 
     fn descriptor(&self, id: DescriptorId) -> Result<Vec<u8>, StoreError> {
         self.inner.descriptor(id)
+    }
+
+    fn descriptors(&self) -> Result<Vec<(DescriptorId, Vec<u8>)>, StoreError> {
+        match self.take(|f| matches!(f, Fault::Descriptors(_))) {
+            Some(Fault::Descriptors(e)) => Err(e),
+            _ => self.inner.descriptors(),
+        }
     }
 
     fn free(&self, ids: &[NodeId]) -> Result<(), StoreError> {

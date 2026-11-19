@@ -202,6 +202,15 @@ impl NodeStore for MemStore {
             .ok_or_else(|| StoreError::StoreFault(format!("descriptor {} is not stored", id.0)))
     }
 
+    fn descriptors(&self) -> Result<Vec<(DescriptorId, Vec<u8>)>, StoreError> {
+        let inner = self.inner.lock().expect("a poisoned store");
+        Ok(inner
+            .descriptors
+            .iter()
+            .map(|(&id, bytes)| (DescriptorId(id), bytes.clone()))
+            .collect())
+    }
+
     fn free(&self, ids: &[NodeId]) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().expect("a poisoned store");
         inner.free_nodes(ids)

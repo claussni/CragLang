@@ -459,6 +459,16 @@ impl NodeStore for LmdbStore {
             .ok_or_else(|| StoreError::StoreFault(format!("descriptor {} is not stored", id.0)))
     }
 
+    fn descriptors(&self) -> Result<Vec<(DescriptorId, Vec<u8>)>, StoreError> {
+        let txn = self.read_txn()?;
+        let mut out = Vec::new();
+        for entry in self.types.iter(&txn).map_err(store_error)? {
+            let (id, descriptor) = entry.map_err(store_error)?;
+            out.push((DescriptorId(id), descriptor.to_vec()));
+        }
+        Ok(out)
+    }
+
     fn free(&self, ids: &[NodeId]) -> Result<(), StoreError> {
         let _writer = self.write.lock().expect("a poisoned writer lock");
         let mut wtxn = self.env.write_txn().map_err(store_error)?;

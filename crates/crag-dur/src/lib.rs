@@ -207,6 +207,9 @@ pub trait NodeStore: Send + Sync {
     /// The stored bytes of a type descriptor.
     fn descriptor(&self, id: DescriptorId) -> Result<Vec<u8>, StoreError>;
 
+    /// Every stored descriptor, for the runtime's table of a store.
+    fn descriptors(&self) -> Result<Vec<(DescriptorId, Vec<u8>)>, StoreError>;
+
     /// Deletes nodes whose count is zero and no pin holds: each node's
     /// record leaves the store, the counts of its children drop, and a
     /// child reaching zero goes onto the free list in its place.

@@ -41,13 +41,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
+use crag_abi::schema::SlotSchema;
 use crag_dur::{
-    CommitBatch, CommitOutcome, DescriptorId, HeadKey, NodeHeader, NodeStore, StoreError,
+    CommitBatch, CommitOutcome, DescriptorId, HeadKey, NodeHeader, NodeId, NodeStore, StoreError,
     decode_node, encode_node,
 };
 
 use crate::refs::Cell;
 use crate::stm::TxLog;
+use crate::store::{DescriptorTable, MigrateMode, Opened, SlotDefault, SlotTable, open_slot};
 
 /// The kind byte of a node holding a cell's two words raw: a value
 /// without references, little-endian.
@@ -59,6 +61,11 @@ pub struct DurStore {
     /// Hands a commit to the writer; closed when the store drops.
     sender: Mutex<Option<SyncSender<Request>>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The live cells of the store's slots, one per key (Plan §11.11.7).
+    /// Locked before `descriptors` where both are held.
+    pub(crate) slots: Mutex<SlotTable>,
+    /// The store's type descriptors, stored and pending.
+    pub(crate) descriptors: Mutex<DescriptorTable>,
 }
 
 /// One commit waiting for the writer, and where its outcome goes.
@@ -80,6 +87,8 @@ impl DurStore {
             nodes,
             sender: Mutex::new(Some(sender)),
             writer: Mutex::new(Some(writer)),
+            slots: Mutex::default(),
+            descriptors: Mutex::default(),
         })
     }
 
@@ -88,42 +97,51 @@ impl DurStore {
         &self.nodes
     }
 
-    /// Opens the slot at `key` for a value of two raw words: the stored
-    /// words, or `default` when the key holds nothing, which writes
-    /// nothing until the first commit. One cell per key per process is
-    /// the caller's duty until the slot table of Plan §11.11.7.
+    /// Opens the slot at `key`, taken as the stored key as it is, for a
+    /// value of two raw words without a declared type: the stored words,
+    /// or `default` when the key holds nothing, which writes nothing
+    /// until the first commit. `open_slot` (Plan §11.11.7) with a fixed
+    /// schema, for tools and tests; equal keys share one cell.
     pub fn slot_words(
         self: &Arc<DurStore>,
         key: &[u8],
         default: [u64; 2],
     ) -> Result<Arc<DurCell>, StoreError> {
-        let key = HeadKey(key.to_vec());
-        let (words, version, descriptor) = match self.nodes.head(&key)? {
-            Some(head) => {
-                let node = self.nodes.get(head.root)?;
-                let (header, payload) = decode_node(&node)?;
-                if header.kind != KIND_WORDS || payload.len() != 16 {
-                    return Err(StoreError::StoreFault(format!(
-                        "the slot's node has kind {}, not a value of two words",
-                        header.kind
-                    )));
-                }
-                let words = [
-                    u64::from_le_bytes(payload[..8].try_into().expect("sized")),
-                    u64::from_le_bytes(payload[8..].try_into().expect("sized")),
-                ];
-                (words, head.version, head.descriptor)
-            }
-            None => (default, 0, DescriptorId(0)),
+        let raw = SlotSchema {
+            ty: [0; 16],
+            conditions: [0; 32],
+            name: "two raw words".into(),
         };
-        Ok(Arc::new(DurCell {
-            cell: Cell::new(words),
-            store: self.clone(),
-            key,
-            descriptor,
-            head: AtomicU64::new(version),
-            list: 0,
-        }))
+        let opened = open_slot(
+            self,
+            HeadKey(key.to_vec()),
+            &raw,
+            SlotDefault::Words(default),
+            MigrateMode::OnRead,
+        )?;
+        match opened {
+            Opened::Bound(cell) => Ok(cell),
+            // An open with a default at hand is never `Empty`.
+            Opened::Empty | Opened::Check { .. } => Err(StoreError::StoreFault(
+                "the slot's stored words are of another schema of raw words".into(),
+            )),
+        }
+    }
+
+    /// The two raw words of the value node at `root`.
+    pub(crate) fn words_at(&self, root: NodeId) -> Result<[u64; 2], StoreError> {
+        let node = self.nodes.get(root)?;
+        let (header, payload) = decode_node(&node)?;
+        if header.kind != KIND_WORDS || payload.len() != 16 {
+            return Err(StoreError::StoreFault(format!(
+                "the slot's node has kind {}, not a value of two words",
+                header.kind
+            )));
+        }
+        Ok([
+            u64::from_le_bytes(payload[..8].try_into().expect("sized")),
+            u64::from_le_bytes(payload[8..].try_into().expect("sized")),
+        ])
     }
 
     /// Hands a batch to the writer and waits for its outcome.
@@ -180,6 +198,8 @@ pub struct DurCell {
     pub(crate) cell: Cell,
     pub(crate) store: Arc<DurStore>,
     pub(crate) key: HeadKey,
+    /// The descriptor of the declared type, which the cell's commits
+    /// move the head to; pending in the store's table until the first.
     pub(crate) descriptor: DescriptorId,
     /// The durable head version of the value in the cell.
     pub(crate) head: AtomicU64,
@@ -247,7 +267,7 @@ impl DurCell {
             if words == read {
                 return Ok(words);
             }
-            log.write_dur(self, words)?;
+            log.write_dur(self, words);
             // SAFETY: the cell is live for the call, and its words hold
             // no references (`list` 0), so the lapsed log releases
             // nothing.

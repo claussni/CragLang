@@ -37,6 +37,9 @@ pub enum Malformed {
     Short,
     /// Text that is not UTF-8.
     NotUtf8,
+    /// Bytes of another format than the one read: an unknown format
+    /// byte, or more bytes than the format has.
+    Format,
 }
 
 impl fmt::Display for Malformed {
@@ -44,6 +47,7 @@ impl fmt::Display for Malformed {
         f.write_str(match self {
             Malformed::Short => "the bytes end early",
             Malformed::NotUtf8 => "text that is not UTF-8",
+            Malformed::Format => "bytes of another format",
         })
     }
 }

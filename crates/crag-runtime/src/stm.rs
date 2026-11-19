@@ -85,9 +85,12 @@ pub(crate) struct TxLog {
     /// The durable cells the attempt touched: the head versions read and
     /// the latest values written (Plan §11.11.4).
     durable: Vec<DurAccess>,
-    /// The one store the block's durable writes may touch
-    /// (Specification §21.6).
+    /// The one store the block's durable cells may be in
+    /// (Specification §21.6): the store of the first one touched.
     dur_store: Option<Arc<DurStore>>,
+    /// Whether the attempt touched durable cells of a second store. The
+    /// body runs on, and the commit returns `MixedStores` (§21.6).
+    mixed: bool,
 }
 
 /// A durable cell in the attempt. Inner blocks are not savepointed here
@@ -154,6 +157,7 @@ impl TxLog {
         self.savepoints.clear();
         self.durable.clear();
         self.dur_store = None;
+        self.mixed = false;
         self.depth = 0;
         unpin(ctx, heap);
     }
@@ -431,9 +435,21 @@ impl TxLog {
         }
     }
 
+    /// Records the store of a durable cell the attempt touches. A block's
+    /// durable cells are of one store (Specification §21.6); a second
+    /// one is remembered for the commit, which returns `MixedStores`.
+    fn touch_store(&mut self, cell: &DurCell) {
+        match &self.dur_store {
+            None => self.dur_store = Some(cell.store.clone()),
+            Some(store) if DurStore::same(store, &cell.store) => {}
+            Some(_) => self.mixed = true,
+        }
+    }
+
     /// Reads a durable cell in the attempt: as `read`, with the head
     /// version recorded for the commit's batch.
     pub(crate) fn read_dur(&mut self, cell: &Arc<DurCell>) -> Option<[u64; 2]> {
+        self.touch_store(cell);
         if let Some(access) = self.durable.iter().find(|a| Arc::ptr_eq(&a.cell, cell))
             && let Some(words) = access.write
         {
@@ -464,18 +480,10 @@ impl TxLog {
     }
 
     /// Logs a write of a durable cell: the value for the in-memory cell
-    /// and the head move of the commit's batch. The block's durable
-    /// writes must stay in one store (Specification §21.6).
-    pub(crate) fn write_dur(
-        &mut self,
-        cell: &Arc<DurCell>,
-        words: [u64; 2],
-    ) -> Result<(), StoreError> {
-        match &self.dur_store {
-            None => self.dur_store = Some(cell.store.clone()),
-            Some(store) if DurStore::same(store, &cell.store) => {}
-            Some(_) => return Err(StoreError::MixedStores),
-        }
+    /// and the head move of the commit's batch. A write to a second
+    /// store fails the commit, not the write (Specification §21.6).
+    pub(crate) fn write_dur(&mut self, cell: &Arc<DurCell>, words: [u64; 2]) {
+        self.touch_store(cell);
         if !self.durable.iter().any(|a| Arc::ptr_eq(&a.cell, cell)) {
             let (_, _, head) = cell.snapshot_blocking();
             self.durable.push(DurAccess {
@@ -493,10 +501,9 @@ impl TxLog {
                 .expect("entered above");
             access.write = Some(words);
         }
-        Ok(())
     }
 
-    /// Commits the outermost block when it wrote durable cells: TL2's
+    /// Commits the outermost block when it touched durable cells: TL2's
     /// commit with the store's writer between validation and the stores
     /// (Plan §11.11.4). The clock ticks before the durable wait, so a
     /// success after the writer cannot conflict in memory any more; on a
@@ -504,11 +511,23 @@ impl TxLog {
     /// tick lapses. `Ok(Some(old))` carries the values the cells held,
     /// to retire; `Ok(None)` is a conflict and the block reruns.
     ///
+    /// A block that touched cells of two stores returns `MixedStores`
+    /// and writes nothing (Specification §21.6). A descriptor no commit
+    /// stored yet rides the batch that moves a head to it (Plan
+    /// §11.11.7).
+    ///
     /// # Safety
     ///
     /// The cells are live.
     pub(crate) unsafe fn store_durable(&mut self) -> Result<Option<Retired>, StoreError> {
         let log = self;
+        if log.mixed {
+            return Err(StoreError::MixedStores);
+        }
+        if log.writes.is_empty() {
+            // Every read was checked against the start: nothing to do.
+            return Ok(Some(Vec::new()));
+        }
         let store = log.dur_store.clone().expect("durable writes have a store");
         // The latest write of each cell, in address order.
         let mut cells: Vec<usize> = (0..log.writes.len()).collect();
@@ -578,8 +597,38 @@ impl TxLog {
                 read: access.read,
             });
         }
+        // The descriptors the moved heads name that no commit stored
+        // yet, each once.
+        {
+            let descriptors = store
+                .descriptors
+                .lock()
+                .expect("a poisoned descriptor table");
+            for head in &batch.heads {
+                if !batch
+                    .descriptors
+                    .iter()
+                    .any(|(id, _)| *id == head.descriptor)
+                    && let Some(bytes) = descriptors.pending(head.descriptor)
+                {
+                    batch.descriptors.push((head.descriptor, bytes));
+                }
+            }
+        }
+        let carried: Vec<_> = batch.descriptors.iter().map(|(id, _)| *id).collect();
         let head_version = match store.commit(batch) {
-            Ok(CommitOutcome::Committed { version }) => version,
+            Ok(CommitOutcome::Committed { version }) => {
+                if !carried.is_empty() {
+                    let mut descriptors = store
+                        .descriptors
+                        .lock()
+                        .expect("a poisoned descriptor table");
+                    for id in carried {
+                        descriptors.mark_stored(id);
+                    }
+                }
+                version
+            }
             Ok(CommitOutcome::Conflict { .. }) => {
                 unlock(&locked, log);
                 return Ok(None);

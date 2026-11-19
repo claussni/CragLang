@@ -84,6 +84,7 @@
 
 pub mod protocol;
 pub mod release;
+pub mod schema;
 pub mod wire;
 
 /// Offset of `stack_limit` in the task context, in bytes. It is the first

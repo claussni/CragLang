@@ -82,6 +82,7 @@ mod signals;
 pub mod stack;
 mod stdio;
 mod stm;
+pub mod store;
 mod stream;
 pub mod stress;
 mod strings;

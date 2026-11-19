@@ -142,3 +142,39 @@ Format:
 - Alternatives: treating `DescriptorId(0)` as the raw-words schema of
   the old `slot_words` (compatibility code for files nobody has).
 - By: maintainer, 2026-11-19 (recorded by test-author)
+
+## 2026-11-19: Slot table, structural choices of the implementation
+- Context: plan `slot-table` (Plan §11.11.7; Spec §21.4, §21.6, §21.8),
+  where the plan leaves the structure open.
+- Decision:
+  - `SlotSchema::decode` reports an unknown format byte, and bytes
+    behind the name, as a new `crag_abi::wire::Malformed::Format`
+    (`Short` and `NotUtf8` say something else). A stored descriptor is
+    exactly what `encode` wrote.
+  - The slot table prunes dead `Weak`s on lookup and sweeps them when
+    the table doubled; `DurCell` has no `Drop` (the plan allows either;
+    a `Drop` that locks the table could run under the table's lock).
+  - The descriptor table of a `DurStore` is read from the backend at the
+    first open of a slot, not in `DurStore::new`, which returns no
+    error. It keys a schema's id by the exact stored bytes; `open_slot`
+    compares type hash and fingerprint only. A stored descriptor that
+    does not decode fails the slots whose heads name it (`StoreFault`),
+    not the store. An id the table does not hold is looked up in the
+    backend before it is a `StoreFault`.
+  - `revalidate` starts over as a probe: when the head is gone or moved
+    it answers `Empty` or `Check` like `open_slot` with
+    `SlotDefault::Probe`.
+  - `DurStore::slot_words` opens with the fixed schema of type hash
+    zero, fingerprint zero and name "two raw words"; its key is the
+    stored key as given.
+  - `FaultStore` gets `Fault::Descriptors` (the plan's "injectable").
+  - `TxLog::write_dur` returns nothing: the one-store violation is
+    recorded (`mixed`) and `TxLog::store_durable` returns `MixedStores`,
+    also for a block that only read. The fibers' `commit`
+    (`stm.rs`, status `TX_OK`/`TX_CONFLICT`) is unchanged: no durable
+    access reaches it before plan `dur-access`, which gives the entry
+    points their `StoreError` results.
+- Alternatives: a `Drop` on `DurCell`; loading descriptors in
+  `DurStore::new` with a `Result`; a status code for `MixedStores` in
+  the fibers' commit now (an ABI change outside this plan).
+- By: implementer, 2026-11-19
