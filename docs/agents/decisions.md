@@ -30,3 +30,115 @@ Format:
 - Alternatives: our own id accessor in `crag-db`. That is more code for
   the same coupling, since the ids are Salsa's either way.
 - By: setup
+
+## 2026-11-18: The stored type descriptor is `crag_abi::schema::SlotSchema`
+- Context: plan `slot-table` (Plan §11.11.7 "TypeDescriptor { ty:
+  CanonicalType, conditions: [u8; 32] }", Spec §21.2 "it is the schema
+  of the slot", §21.8). `crag_abi::TypeDescriptor` (a box's layout for
+  the runtime) and `crag_backend::layout::type_descriptor` already use
+  the name.
+- Decision: the descriptor a store records per slot value type is
+  `SlotSchema { ty: [u8; 16], conditions: [u8; 32], name: String }` in
+  a new module `crates/crag-abi/src/schema.rs`, with its byte format
+  (`encode`/`decode`). `ty` is `crag_types::type_hash` of the declared
+  type, `conditions` the condition fingerprint, `name` the type as the
+  REPL shows it (for errors and `slots`). Its stored id stays
+  `crag_dur::DescriptorId`. It lives in `crag-abi` because the backend
+  writes the bytes and the runtime reads them, and `crag-abi` is the one
+  crate both may depend on (`xtask/layers.toml`: the backend may not
+  depend on `crag-dur`, the runtime may not reach `crag-types`).
+- Alternatives: `StoredType` (says less than the spec's own word,
+  schema); `TypeDescriptor` in `crag-dur` (a second `TypeDescriptor` in
+  the runtime's dependency graph, and the backend could not build it);
+  a Rust type in `crag-runtime` (the backend could not build it).
+- By: planner (proposed in `docs/agents/plans/slot-table.md`; pending
+  maintainer approval)
+
+## 2026-11-18: Slots and the Store resource: maintainer answers for Plan §11.11.7
+- Context: plans `slot-table`, `resource-forms`, `std-store`,
+  `dur-access` (Plan §11.11.7; Spec §21.1–§21.8, Chapter 23). Answers
+  the open questions of those plans' first drafts.
+- Decision:
+  - The entry above (`crag_abi::schema::SlotSchema`, id
+    `crag_dur::DescriptorId`) is approved.
+  - Opening a slot whose key holds nothing writes nothing; the default
+    and the descriptor reach the store with the first commit (§21.4
+    leaves it open).
+  - `KeyTypeClash` holds only while a binding of the first value type
+    is alive in the process (the Plan's `Weak<DurCell>` entry).
+  - One slot table per `DurStore` (keys are per store), standing for the
+    Plan's per-process table.
+  - A runtime one-store violation is recorded at the access and returned
+    by the commit as `MixedStores` (§21.6), not at the access as the
+    Plan words it.
+  - A durable cell is told from a ref cell by a reserved type index,
+    `crag_abi::DUR_CELL_INDEX`, in the header-shaped word before its
+    cell, so the ref entry points keep their signatures.
+  - Slot value types are, for now, those `ref_storage` holds without
+    references; any other is E0901 at compile time.
+  - The commit's wait for the store's writer may block the worker
+    thread for now; suspending the fiber is a follow-up.
+  - The condition fingerprint covers the names and normalized texts of
+    the conditions of every declared type reachable from the value
+    type, not the bodies of functions they call.
+  - `SchemaMismatch.stored`/`declared` and `NoMigration.stored` hold
+    type names as the REPL shows them.
+  - `memory()` is not `io` (§21.3 declares `fn memory() -> Store`);
+    `open`, `slot` and `close` are.
+  - `StoreError` and its members stay in the prelude
+    (`std/core.crag`).
+  - `Store` is a real resource type (Chapter 23); a forgotten `close`
+    is a compile error. The Chapter 23 parts it needs are built first,
+    in plan `resource-forms`. Shipping `Store` as a plain handle was
+    rejected.
+  - `close(s: Store) -> () | CloseError`, the `Closable` form's consume
+    function (§23.2); a failed final sync is a `CloseError`.
+  - The `Dispose` backstop `abandonStore` runs only on a trap or
+    cancellation (§23.6): a best-effort final sync, then release; a
+    failed sync emits a signal (§13.3).
+  - §21.1's `close(s) -> () | StoreError` and §21.3's "the store closes
+    in its `Immediate` `Dispose` handler" go to the maintainer as a spec
+    proposal; the plans follow the answers above.
+- Alternatives: as listed in the plans' first drafts (writing the
+  default at once; `KeyTypeClash` for the life of the process; failing
+  the access on a second store; separate `rt_dur_*` entry points;
+  `Store` as a plain handle until Chapter 23).
+- By: maintainer, 2026-11-18 (recorded by planner)
+
+## 2026-11-18: `CloseError`, `abandonStore`'s signal, and one `else` form
+- Context: plans `resource-forms`, `std-store`, `else-binding`
+  (Spec §7.1.1, §19 table, §23.2, §23.8 item 6). Answers the second
+  round of open questions.
+- Decision:
+  - `pub type CloseError(..Error, message: Str)` in `std.resource` (the
+    spec lists the type there without fields).
+  - When `abandonStore`'s best-effort final sync fails it emits
+    `ReleaseFailed(resource: "Store", error: <the CloseError>)`.
+  - The `else` part of a binding has one form, the spec's `else name {
+    … }` (§7.1.1, doc revs 863–873), besides plain `else { … }`. The
+    closure form `else { rest -> … }` (compiler since commit 769d7f0,
+    2026-10-28) becomes a lowering error, E0215, whose message shows the
+    new form. Built by plan `else-binding`, ordered before
+    `resource-forms`; `let`, `var`, `ref`, `ext` and `dur` share one
+    parse and lowering path.
+- Alternatives: keeping both `else` forms (rejected: the spec has one,
+  and says why: the `else` part is not a closure); `CloseError` as a
+  distinct parent with members (no member is needed yet);
+  `StoreSyncFailed` for the backstop's failure (that signal is for a
+  `Buffered` sync failing after a commit returned, §21.7).
+- By: maintainer, 2026-11-18 (recorded by planner)
+
+## 2026-11-19: Stores written before the slot table do not open
+- Context: plan `slot-table` (Plan §11.11.7; `open_slot` step 3:
+  "`DescriptorId(0)` or an unknown id → `StoreFault`"). Until this plan
+  `DurStore::slot_words` committed heads with `DescriptorId(0)`
+  (`crates/crag-runtime/src/dur.rs`), so a store file written by that
+  code has no stored descriptor for its slots.
+- Decision: opening a slot whose head names `DescriptorId(0)` or an id
+  with no stored descriptor returns `StoreFault`. No compatibility code
+  reads such stores: M8 is unreleased, so none exist outside tests.
+  Tested by `a_head_without_a_stored_descriptor_is_a_store_fault`
+  (`crates/crag-runtime/tests/slots.rs`).
+- Alternatives: treating `DescriptorId(0)` as the raw-words schema of
+  the old `slot_words` (compatibility code for files nobody has).
+- By: maintainer, 2026-11-19 (recorded by test-author)
