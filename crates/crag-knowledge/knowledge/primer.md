@@ -79,4 +79,7 @@ function whose first parameter accepts `x` is callable with a dot.
 There is no `if let` and no `??`. `a?.b` gives `Empty` when `a` is
 `Empty`; `.then { v -> … }` applies a closure to a result's successes
 and passes its errors and `Empty` through; `orElse` gives an option a
-fallback; and `let v: Int = e else { return d }` binds or leaves.
+fallback; and `let v: Int = e else { return d }` binds or leaves. To
+receive the unmatched value, name it between `else` and the block:
+`let v: Int = e else rest { return rest }`. The `else` part is a block,
+never a closure: `else { rest -> … }` is an error.

@@ -143,6 +143,18 @@ pub fn lower_message(db: &dyn Db, error: &LowerError) -> (Range<u32>, String) {
                 false => "only a `dur` binding takes an `else` part here".into(),
             },
         ),
+        LowerError::ClosureElse { name, range } => {
+            let fix = match name {
+                Some(name) => format!("`else {name} {{ … }}`"),
+                None => "`else { … }`".into(),
+            };
+            (
+                range.clone(),
+                format!(
+                    "the `else` part is a block, not a closure: drop the arrow and write {fix}"
+                ),
+            )
+        }
     }
 }
 
@@ -188,5 +200,6 @@ pub fn lower_code(error: &LowerError) -> DiagCode {
         LowerError::ExpectedValue { .. } => crag_diag::EXPECTED_VALUE,
         LowerError::Marker { .. } => crag_diag::MISPLACED_MARKER,
         LowerError::BindElse { .. } => crag_diag::BIND_ELSE,
+        LowerError::ClosureElse { .. } => crag_diag::CLOSURE_ELSE,
     }
 }

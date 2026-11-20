@@ -211,3 +211,25 @@ Format:
   closure (it type-checks only by accident and never runs); refusing
   only closures with parameters (the plan's first version).
 - By: maintainer, 2026-11-20 (recorded by planner)
+
+## 2026-11-20: A received tree's `else` remainder must be a name
+- Context: plan `else-binding` (Spec §7.1.1, Appendix D.2). The plan's
+  file list does not name `crates/crag-receive/src/check.rs`, which
+  prints a received tree's `LetElse` back as source and wrote the
+  closure form `else { pat ->`, now E0215.
+- Decision: the receiver prints `else lN {` when the tree's `rest` is a
+  `Bind` without a sub-pattern, and refuses the tree ("an `else` part
+  whose remainder is not a name") for any other pattern there: such a
+  tree has no source form under `"else" name? block`. The wire shape
+  (`rest` as an optional pattern) is unchanged; lowering now only
+  produces a plain binding for it.
+  Also: the parser reports "expected a block" when a name follows
+  `else` and no `{` does, and "expected a name or a block" otherwise;
+  a closure parameter with a type annotation (`else { e: T -> … }`)
+  still counts as a plain name for the fix shown by E0215; the refused
+  closure lowers to a missing expression, so no "must leave" error
+  follows E0215.
+- Alternatives: narrowing the wire field to a local index (a wire
+  format change outside this plan); printing any pattern after `else`
+  and letting the re-check fail with a syntax error.
+- By: implementer, 2026-11-20

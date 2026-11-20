@@ -1000,8 +1000,9 @@ impl<'a> Printer<'a> {
         concat(docs)
     }
 
-    /// `let pattern = value`, or a `dur` binding, with an `else` part
-    /// that moves to the next line when the whole does not fit.
+    /// `let pattern = value`, or a `dur` binding, with an `else` part.
+    /// `else name {` stays on the binding's line (§20.9); when the whole
+    /// does not fit, the break comes inside the block.
     fn let_decl(&mut self, node: &SyntaxNode, cx: Cx) -> Doc {
         let elements = elements(node);
         let split = elements

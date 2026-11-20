@@ -131,6 +131,15 @@ pub enum LowerError<'db> {
         ext: bool,
         range: Range<u32>,
     },
+    /// A closure literal written as the `else` part of a binding (§7.1.1,
+    /// Appendix D.2). `name` is the closure's single plain-name parameter,
+    /// for the fix `else name { … }`; it is `None` for a closure without
+    /// parameters (the fix is `else { … }`) and for any other parameter
+    /// list.
+    ClosureElse {
+        name: Option<String>,
+        range: Range<u32>,
+    },
 }
 
 pub(crate) struct Lowerer<'a, 'db> {
@@ -742,24 +751,27 @@ impl<'a, 'db> Lowerer<'a, 'db> {
         })
     }
 
-    /// The `else` part of a `let`: a block, or `{ rest -> … }`, whose
-    /// parameter receives the unmatched value. Neither is a closure: its
-    /// `return` leaves the function (§7.1.1).
+    /// The `else` part of a binding, a `LetElse` node: `else { … }`, or
+    /// `else rest { … }`, whose name receives the unmatched value. The
+    /// block is not a closure: its `return` leaves the function (§7.1.1).
+    /// A closure literal in the block's place is an error (Appendix D.2)
+    /// and is not lowered.
     fn otherwise(&mut self, node: &SyntaxNode) -> (Option<PatId>, ExprId) {
-        let Some(list) = child(node, S::ClosureParams).filter(|_| node.kind() == S::Closure) else {
-            return (None, self.boundary(node));
+        let body = node.children().next();
+        if let Some(closure) = body.as_ref().filter(|n| n.kind() == S::Closure) {
+            self.errors.push(LowerError::ClosureElse {
+                name: closure_parameter_name(closure),
+                range: closure.range(),
+            });
+            return (None, self.alloc_expr(Expr::Missing, closure.range()));
+        }
+        let Some(name) = ident(node) else {
+            return (None, self.boundary_or_missing(body.as_ref(), node));
         };
         self.scoped(|this| {
-            let param = list.children().next();
-            let rest = param.map(|param| {
-                let pattern = param.children().next();
-                this.pattern_or_missing(pattern.as_ref(), &param, BindingKind::Let)
-            });
-            let statements = node
-                .children()
-                .filter(|n| n.kind() != S::ClosureParams)
-                .collect();
-            (rest, this.block(node, statements))
+            let binding = this.bind_token(&name, BindingKind::Let);
+            let rest = this.alloc_pat(Pat::Bind { binding, sub: None }, name.range());
+            (Some(rest), this.boundary_or_missing(body.as_ref(), node))
         })
     }
 
@@ -799,7 +811,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
                 let value = self.boundary_or_missing(nodes.next().as_ref(), node);
                 // Only a `dur` binding takes an `else` part (§21.2); for
                 // an `ext` it waits for its component (§23.3.1).
-                let else_part = child(node, S::LetElse).and_then(|n| n.children().next());
+                let else_part = child(node, S::LetElse);
                 let otherwise = match (kind, else_part) {
                     (BindingKind::Dur, Some(n)) => Some(self.otherwise(&n)),
                     (_, Some(n)) => {
@@ -2082,6 +2094,17 @@ pub(crate) struct LetParts {
     pub otherwise: Option<SyntaxNode>,
 }
 
+/// The name of a closure's parameter, when it has exactly one and that is
+/// a plain name.
+fn closure_parameter_name(closure: &SyntaxNode) -> Option<String> {
+    let mut params = child(closure, S::ClosureParams)?.children();
+    let param = params.next().filter(|_| params.next().is_none())?;
+    let pattern = param.children().next()?;
+    let plain = pattern.kind() == S::NamePat && pattern.children().next().is_none();
+    let name = ident(&pattern).filter(|_| plain)?;
+    Some(name.text().to_string())
+}
+
 pub(crate) fn let_parts(node: &SyntaxNode) -> LetParts {
     let mut parts = LetParts {
         pattern: None,
@@ -2098,7 +2121,7 @@ pub(crate) fn let_parts(node: &SyntaxNode) -> LetParts {
                 _ => {}
             },
             crag_syntax::SyntaxElement::Node(child) => match (child.kind(), after) {
-                (S::LetElse, _) => parts.otherwise = child.children().next(),
+                (S::LetElse, _) => parts.otherwise = Some(child),
                 (_, None) => parts.pattern = Some(child),
                 (_, Some(T::Colon)) => parts.ty = Some(child),
                 _ => parts.value = Some(child),

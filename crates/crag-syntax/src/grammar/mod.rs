@@ -425,15 +425,26 @@ pub(crate) fn let_decl(p: &mut Parser) {
     }
     p.expect(T::Equals, "`=`");
     expr(p);
-    if p.at(T::Else) {
-        p.start(S::LetElse);
-        p.bump();
-        if p.at(T::LBrace) {
-            expr(p);
-        } else {
-            p.error("expected a block or a closure");
-        }
-        p.finish_node();
+    else_part(p);
+    p.finish_node();
+}
+
+/// The `else` part of a binding, `"else" name? block` (§7.1.1, Appendix
+/// D.2): the name receives the unmatched value. A closure in the block's
+/// place parses, so that lowering can name it.
+fn else_part(p: &mut Parser) {
+    if !p.at(T::Else) {
+        return;
+    }
+    p.start(S::LetElse);
+    p.bump();
+    let named = p.eat(T::Ident);
+    if p.at(T::LBrace) {
+        expr(p);
+    } else if named {
+        p.error("expected a block");
+    } else {
+        p.error("expected a name or a block");
     }
     p.finish_node();
 }
@@ -449,16 +460,7 @@ fn binding(p: &mut Parser, kind: S) {
     }
     p.expect(T::Equals, "`=`");
     expr(p);
-    if p.at(T::Else) {
-        p.start(S::LetElse);
-        p.bump();
-        if p.at(T::LBrace) {
-            expr(p);
-        } else {
-            p.error("expected a block or a closure");
-        }
-        p.finish_node();
-    }
+    else_part(p);
     p.finish_node();
 }
 
