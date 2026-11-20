@@ -1653,7 +1653,7 @@ fn dur_bindings_are_typed() {
     // in `let … else`, and the binding is the cell, of type `Dur[T]`.
     // An `atomic` block that touches a `dur` adds `StoreError` (§21.7).
     let text = "fn f(s: Slot[Int] | StoreError) -> () | StoreError {
-  dur n: Int = s else { e -> return e }
+  dur n: Int = s else e { return e }
   let v = n.use()
   let doubled = n.use { x -> x * 2 }
   let r = atomic { n.update { x -> x + 1 } }
@@ -1670,7 +1670,7 @@ fn dur_bindings_are_checked() {
     // §21.2: the annotation is required; without `else` the initializer
     // must be exactly the slot; the slot's value type is invariant.
     let text = "fn f(s: Slot[Int] | StoreError) -> () | StoreError {
-  dur a = s else { e -> return e }
+  dur a = s else e { return e }
   dur b: Int = s
 }";
     assert_eq!(
@@ -1691,8 +1691,8 @@ type StoreB
 fn slot(s: StoreA, v: Slot[Int] | StoreError) -> Slot[Int] | StoreError { v }
 fn slot(s: StoreB, v: Slot[Int] | StoreError) -> Slot[Int] | StoreError { v }
 fn f(a: StoreA, b: StoreB, va: Slot[Int] | StoreError, vb: Slot[Int] | StoreError) -> () | StoreError {
-  dur x: Int = a.slot(va) else { e -> return e }
-  dur y: Int = b.slot(vb) else { e -> return e }
+  dur x: Int = a.slot(va) else e { return e }
+  dur y: Int = b.slot(vb) else e { return e }
   atomic {
     x.update { v -> v + 1 }
     y.update { v -> v + 1 }
@@ -2271,5 +2271,54 @@ let double: ((Int) -> Int is Pure) = { n -> n + n }";
             "`{ n -> n + 1 }`: a module-level binding holds only Solid values, and this is not: \
              (Int) -> Int is not Solid: it is a function that is not `is Pure`",
         ]
+    );
+}
+
+#[test]
+fn the_named_else_part_binds_the_narrowed_remainder() {
+    // §7.1.1: "`else rest { … }` binds `rest`, narrowed to the members
+    // the pattern did not match"; the example
+    // `let u: User = lookup(id) else rest { return rest }  // rest: NotFound | DbError`.
+    let text = "type NotFound
+type Timeout
+fn f(r: Int | NotFound | Timeout) -> Int | NotFound | Timeout {
+  let k: Int = r else rest { return rest }
+  k
+}
+fn g(r: Int | NotFound | Timeout) -> Int {
+  let k: Int = r else rest {
+    return case rest {
+      NotFound -> 0
+      Timeout -> 1
+    }
+  }
+  k
+}";
+    let bindings = ok(text);
+    assert_eq!(bindings.len(), 2, "{bindings:?}");
+    for body in &bindings {
+        assert!(body.contains("rest: NotFound | Timeout, "), "{body}");
+        assert!(body.contains("k: Int, "), "{body}");
+    }
+    // The name is bound in the `else` part only.
+    let text = "type NotFound
+fn f(r: Int | NotFound) -> Int {
+  let k: Int = r else rest { return 0 }
+  let again = rest
+  k
+}";
+    assert_ne!(errors(text), Vec::<String>::new());
+    // "it must leave ... The compiler rejects an `else` part that can
+    // complete normally", with a name as without.
+    let text = "type NotFound
+fn f(r: Int | NotFound) -> Int {
+  let k: Int = r else rest { 5 }
+  k
+}";
+    let found = errors(text);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].ends_with("the `else` of a `let … else` must leave"),
+        "{found:?}"
     );
 }

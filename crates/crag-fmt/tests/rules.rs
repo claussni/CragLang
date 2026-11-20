@@ -178,3 +178,38 @@ fn markers_required_of_type_parameters() {
         "type Box[T](v: T) where T is not Secret is Solid\n",
     );
 }
+
+#[test]
+fn the_name_of_an_else_part_stands_between_else_and_its_block() {
+    // §7.1.1: "name it between `else` and the block: `else rest { … }`",
+    // written with single spaces as in every example of the spec.
+    check(
+        "fn g() -> Int {\n  let x: Int = f() else   e   {return e}\n  x\n}\n",
+        "fn g() -> Int {\n  let x: Int = f() else e { return e }\n  x\n}\n",
+    );
+    check(
+        "fn g() -> Int {\n  let x: Int = f() else{return 0}\n  x\n}\n",
+        "fn g() -> Int {\n  let x: Int = f() else { return 0 }\n  x\n}\n",
+    );
+    check(
+        "fn g() {\n  dur n: Int = db.slot(K, 0) else e{return e}\n  n\n}\n",
+        "fn g() {\n  dur n: Int = db.slot(K, 0) else e { return e }\n  n\n}\n",
+    );
+}
+
+#[test]
+fn a_named_else_part_moves_to_its_own_line_when_the_whole_does_not_fit() {
+    // §20.9: "a continuation line is one level deeper. The line length
+    // threshold is 100 columns: a construct is broken only when it does
+    // not fit"; §2.3: a line that begins with `else` continues the
+    // previous one. The layout is that of the §21.2 example:
+    //   dur users: Map[UserId, User] = db.slot(UsersKey, [:])
+    //     else e { return e }
+    let head = "  let theFirstRegisteredUserOfTheWholeSystem: User = \
+                lookupTheFirstRegisteredUserOfTheWholeSystem";
+    assert!(head.len() < 100 && head.len() > 80);
+    check(
+        &format!("fn g() -> User {{\n{head} else e {{ return e }}\n  u\n}}\n"),
+        &format!("fn g() -> User {{\n{head}\n    else e {{ return e }}\n  u\n}}\n"),
+    );
+}

@@ -1,0 +1,111 @@
+// Conformance: Specification §7.1.1, `let … else`, and the return
+// targets of §7.1 as they apply to its `else` part.
+
+import std.test
+
+type NotFound
+type DbError(code: Int)
+type User(name: Str)
+
+fn lookup(id: Int) -> User | NotFound | DbError {
+  if id == 1 { return User(name: "ada") }
+  if id == 2 { NotFound } else { DbError(code: 7) }
+}
+
+fn find(id: Int) -> User | NotFound | DbError {
+  let u: User = lookup(id) else rest { return rest }
+  u
+}
+
+fn code(id: Int) -> Int {
+  let u: User = lookup(id) else rest {
+    return case rest {
+      NotFound -> 0
+      d: DbError -> d.code
+    }
+  }
+  1
+}
+
+fn seven(id: Int) -> Int {
+  let u: User = lookup(id) else rest { return 7 }
+  1
+}
+
+fn firstUnknown(ids: List[Int]) -> Int {
+  for id in ids {
+    let u: User = lookup(id) else rest { return id }
+  }
+  0
+}
+
+fn throughClosure(id: Int) -> Int {
+  let probe = { n: Int ->
+    let u: User = lookup(n) else rest { return 7 }
+    1
+  }
+  probe(id) + 100
+}
+
+fn plain(id: Int) -> Int {
+  let u: User = lookup(id) else { return 0 }
+  1
+}
+
+// "To receive the unmatched value, name it between else and the block:
+// else rest { … } binds rest"; the example
+// "let u: User = lookup(id) else rest { return rest }".
+test "7.1.1 else rest binds the unmatched value" {
+  assertEqual(find(2), NotFound)
+  assertEqual(find(3), DbError(code: 7))
+}
+
+// "A let with else binds only when the value matches its pattern;
+// otherwise the else part runs"
+test "7.1.1 the else part does not run when the pattern matches" {
+  assertEqual(find(1), User(name: "ada"))
+  assertEqual(seven(1), 1)
+}
+
+// "else rest { … } binds rest, narrowed to the members the pattern did
+// not match"; the example's comment "rest: NotFound | DbError". The case
+// in `code` has no arm for User, and a case must cover its subject.
+test "7.1.1 rest is narrowed to the members the pattern did not match" {
+  assertEqual(code(2), 0)
+  assertEqual(code(3), 7)
+  assertEqual(code(1), 1)
+}
+
+// "The else part is not a closure, so a return in it ends the enclosing
+// return target (§7.1), usually the function"
+test "7.1.1 a return in the else part ends the enclosing function" {
+  assertEqual(seven(2), 7)
+  assertEqual(seven(3), 7)
+}
+
+// §7.1: "Every other block is transparent to return: ... for bodies, the
+// else part of let … else (§7.1.1) ... A return in them passes through
+// to the nearest target around them." and "A for body is not a return
+// target: return there ends the target around the loop, usually the
+// enclosing fn, not only the iteration."
+test "7.1 a return in an else part inside a for body ends the function" {
+  assertEqual(firstUnknown([1, 2, 3]), 2)
+  assertEqual(firstUnknown([1, 1]), 0)
+}
+
+// §7.1: "return expr ends the innermost enclosing return target with
+// that value ... The return targets are exactly the blocks whose opening
+// shows a marker: a fn body, a closure (the arrow inside its braces ...)".
+// The else part sits in a closure here, so its return ends the closure
+// and the function goes on.
+test "7.1 a return in an else part inside a closure ends the closure" {
+  assertEqual(throughClosure(2), 107)
+  assertEqual(throughClosure(1), 101)
+}
+
+// "The else part is a block."; the example
+// "let port: Int = Int.parse(portText) else { return defaultPort }".
+test "7.1.1 the else part is a block" {
+  assertEqual(plain(2), 0)
+  assertEqual(plain(1), 1)
+}
