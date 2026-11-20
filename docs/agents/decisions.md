@@ -178,3 +178,36 @@ Format:
   `DurStore::new` with a `Result`; a status code for `MixedStores` in
   the fibers' commit now (an ABI change outside this plan).
 - By: implementer, 2026-11-19
+
+## 2026-11-20: A long `else` part breaks inside its block
+- Context: plan `else-binding` (Spec §7.1.1, §20.9). The plan claimed
+  the formatter "still moves" a long `else` part to its own line; it
+  does not, and §20.9 says "`{` stays on the line that opens it".
+- Decision: `else name {` and plain `else {` stay on the line of the
+  binding they belong to. When the whole does not fit in 100 columns,
+  the formatter breaks inside the block, as it already does for the
+  plain form. The test
+  `a_named_else_part_moves_to_its_own_line_when_the_whole_does_not_fit`
+  (`crates/crag-fmt/tests/rules.rs`) is replaced by one that expects
+  the break inside the block.
+- Alternatives: moving the `else` part to a continuation line, as the
+  §21.2 example's source is laid out (rejected: that example is source,
+  not the formatter's rule, and it would put the line break before
+  `else` rather than inside the block `{` opens).
+- By: maintainer, 2026-11-20 (recorded by planner)
+
+## 2026-11-20: Any closure after `else` is E0215
+- Context: plan `else-binding` (Spec §7.1, §7.1.1, Appendix D.2). The
+  plan refused only a closure with parameters (`else { rest -> … }`).
+- Decision: any closure literal written as the `else` part of a
+  binding, including the parameterless `else { -> … }`, is E0215.
+  Appendix D.2 allows only `"else" name? block`, and a closure is a
+  value and its own return target (§7.1), so it would never run as the
+  else part. The fix drops the arrow: `else { … }`, or `else name { … }`
+  when the closure had a parameter. `LowerError::ClosureElse.name` stays
+  `Option<String>`: `Some` for a single plain-name parameter, `None`
+  otherwise, including no parameter.
+- Alternatives: accepting `else { -> … }` as a block whose value is a
+  closure (it type-checks only by accident and never runs); refusing
+  only closures with parameters (the plan's first version).
+- By: maintainer, 2026-11-20 (recorded by planner)

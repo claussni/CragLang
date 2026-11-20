@@ -446,6 +446,23 @@ fn the_closure_form_of_the_else_part_is_an_error() {
 }
 
 #[test]
+fn a_parameterless_closure_as_the_else_part_is_an_error_without_a_name() {
+    // Appendix D.2: `("else" name? block)?`; §7.1: "The return targets
+    // are exactly the blocks whose opening shows a marker: a `fn` body, a
+    // closure (the arrow inside its braces: `{ x -> … }`, `{ -> … }`)";
+    // §7.1.1: "The `else` part is not a closure". Decision 2026-11-20:
+    // any closure literal after `else` is the error, and it carries no
+    // name when the closure has no parameter.
+    let (_, errors) =
+        lower("fn f() -> Int {\n  let name: Str = parse(\"x\") else { -> return 0 }\n  0\n}");
+    assert_eq!(errors, ["line 2: closure else _"]);
+    // §21.2: "The `else` part follows §7.1.1", on a `dur` binding.
+    let (_, errors) =
+        lower("fn f() -> Int {\n  dur n: Int = parse(\"x\") else { -> return 0 }\n  0\n}");
+    assert_eq!(errors, ["line 2: closure else _"]);
+}
+
+#[test]
 fn only_the_form_of_the_else_part_changed_on_other_bindings() {
     // Appendix D.2: "else: ext and dur only"; a `var` or `ref` with the
     // named form is still refused for having an `else` part at all.

@@ -106,6 +106,41 @@ fn the_closure_form_on_dur_is_e0215() {
     assert!(message.is_some_and(|m| m.contains("else e {")), "{found:?}");
 }
 
+/// The message of the E0215 among `found`, for a closure without
+/// parameters: it shows the plain form `else {`.
+fn shows_the_plain_form(found: &[(String, String)]) {
+    assert!(!codes(found).contains(&"E0001"), "{found:?}");
+    let message = found
+        .iter()
+        .find(|(code, _)| code == "E0215")
+        .map(|(_, message)| message.as_str());
+    assert!(message.is_some_and(|m| m.contains("else {")), "{found:?}");
+}
+
+#[test]
+fn a_parameterless_closure_on_let_is_e0215() {
+    // Appendix D.2: `("else" name? block)?`; §7.1: "The return targets
+    // are exactly the blocks whose opening shows a marker: a `fn` body, a
+    // closure (the arrow inside its braces: `{ x -> … }`, `{ -> … }`)";
+    // §7.1.1: "The `else` part is not a closure, so a `return` in it ends
+    // the enclosing return target". Decision 2026-11-20: any closure
+    // literal after `else` is E0215; without a parameter the fix shows
+    // `else {`.
+    let source = format!(
+        "{TYPES}fn find(id: Int) -> Int {{\n  \
+         let u: User = lookup(id) else {{ -> return 0 }}\n  1\n}}\n"
+    );
+    shows_the_plain_form(&diagnose("else-let-bare-closure", &source));
+}
+
+#[test]
+fn a_parameterless_closure_on_dur_is_e0215() {
+    // §21.2: "The `else` part follows §7.1.1", so the same error.
+    let source = "fn f(s: Slot[Int] | StoreError) -> Int {\n  \
+                  dur n: Int = s else { -> return 0 }\n  0\n}\n";
+    shows_the_plain_form(&diagnose("else-dur-bare-closure", source));
+}
+
 #[test]
 fn a_named_else_part_on_var_or_ref_is_still_e0806() {
     // Appendix D.2: `varDecl = "var" name (":" type)? "=" expr` has no
