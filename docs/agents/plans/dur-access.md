@@ -20,6 +20,26 @@ body." The writer handoff of Plan §11.11.4 blocks the worker thread
 while it waits (`crates/crag-runtime/src/dur.rs:130-145`); the
 maintainer left suspending the fiber as a follow-up.
 
+One `DurStore` per backend (architect-reviewer note on
+`slot-table.md`): two `DurStore`s over one backend would each own a
+`DescriptorTable` and a `SlotTable` (`crates/crag-runtime/src/dur.rs:59-69`),
+so both would store a record for one schema, and an equal key would get
+two cells, against §21.4 "Two bindings of an equal key with the same
+value type in one process are the same durable state." The spec settles
+which fix: §21.3 "a process opens a given file at most once", so the
+plan holds one `DurStore` per backend and does not deduplicate
+descriptors on store. Generated code reaches `DurStore::new` only
+through `rt_store_open` (`LmdbStore::open` refuses a held file with
+`AlreadyOpen`, `crates/crag-dur/src/lmdb.rs:147-151`) and
+`rt_store_memory` (a fresh `MemStore` each call), and `rt_store_close`
+releases the backend before a later open of the file can succeed
+(`std-store.md`). `DurStore::new`'s doc comment states the rule for
+tools and tests (one live `DurStore` per backend; rewrapping after the
+first is dropped, as the restart tests do, is fine). Reading a store
+whose file already holds one schema under two ids stays harmless:
+`DescriptorTable::learn` (`crates/crag-runtime/src/store.rs:124`)
+takes the lower id.
+
 ## Task
 
 Let generated code write `dur` bindings: `update`, `swap` and `empty` of
@@ -71,6 +91,7 @@ program versions. Milestone M8, Plan §11.11.7 "Wiring", bullets 3–4.
 | `crates/crag-abi/src/lib.rs`, `runtime_fn.rs:333-412` | crag-abi | A status `REF_STORE_ERROR` of `rt_ref_commit`/`rt_ref_swap` and `TX_STORE_ERROR` of `rt_tx_commit`, the error left for generated code as `rt_store_slot` leaves it (`std-store.md`). Docs of those entries updated. |
 | `crates/crag-backend/src/lower/intrinsic.rs:68-80`, `:1088-1097` | crag-backend | The `Dur` cell address (from `std-store.md`) for commit and swap; the new statuses. |
 | `crates/crag-runtime/src/refs.rs` | crag-runtime | `rt_ref_commit`, `rt_ref_swap` on a durable cell (`DUR_CELL_INDEX`) commit as `DurCell::update` does (`dur.rs:235`): a headless log, `store_durable`, rerun on conflict. |
+| `crates/crag-runtime/src/dur.rs:78` | crag-runtime | `DurStore::new`'s doc: one live `DurStore` per backend (§21.3), see above. No registry. |
 | `crates/crag-runtime/src/stm.rs:335-368`, `:406` | crag-runtime | `rt_tx_write` on a durable cell goes to `write_dur`; `commit` takes `store_durable` when the log has durable writes, and returns the `MixedStores` flag of `slot-table.md` for any block. |
 
 Layers: no new edge.
@@ -166,6 +187,12 @@ Rust, `crates/crag-driver/tests/store.rs`:
   returns a `CloseError`; in `abandonStore` the failure emits the signal
   `ReleaseFailed(resource: "Store", error: CloseError(…))` (maintainer,
   2026-11-18).
+- §21.3 "a process opens a given file at most once", with writes: a
+  program opens a temp file, writes a slot of a fresh schema, and while
+  it holds the store a second `open` of the file reaches `else` with
+  `AlreadyOpen`; after `close` the second open succeeds, reads the
+  value, writes again, and the file holds that schema's descriptor
+  once (checked on the backend's `descriptors()` after the run).
 - §21.1 "never as a trap": with a `FaultStore`-backed store (through a
   driver test hook, if one exists; else a `crag-runtime` test of the
   entry point) a failing commit makes `update` return `StoreFault`.
