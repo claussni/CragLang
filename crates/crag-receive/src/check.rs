@@ -720,8 +720,12 @@ impl Printer {
                 let pat = self.pat(field(v, "pat")?)?;
                 let ty = typed(self, v)?;
                 let value = self.expr(field(v, "value")?, depth)?;
+                // `else name { … }` (§7.1.1): the remainder is a name.
                 let head = match option(field(v, "rest")?) {
-                    Some(rest) => format!("{{ {} ->", self.pat(rest)?),
+                    Some(rest) if kind(rest) == "Bind" && option(field(rest, "sub")?).is_none() => {
+                        format!("{} {{", self.pat(rest)?)
+                    }
+                    Some(_) => return Err("an `else` part whose remainder is not a name".into()),
                     None => "{".into(),
                 };
                 let body = self.statements(field(v, "otherwise")?, depth + 1)?;

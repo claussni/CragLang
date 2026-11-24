@@ -135,7 +135,7 @@ bullets 1–3.
 
 | Path | Crate | Change |
 | --- | --- | --- |
-| `std/store.crag` (new) | std | `import std.resource`; `type RuntimeStore`; `pub opaque type Store(handle: RuntimeStore) is { Closable, Immediate } on Dispose abandonStore`; tags `Full`, `Flush`, `Buffered`, `Now`, `OnRead`; `pub type Durability`; `Migrate[T]` as §21.8 declares it; acquirers `open`, `memory`; consume `close(s: Store) -> () \| CloseError`; `abandonStore` (best-effort sync, release, `emit ReleaseFailed(resource: "Store", error: CloseError(message: …))` on failure); both `slot`s, written in Crag over private body-less intrinsics `storeOpen`, `storeMemory`, `storeSlot[K, T]`, `storeSlotWord[T]`, `storeStored[T]`, `storeValid[T]`, `storeRevalidate[K, T]`, `storeClose`, `storeAbandon`, `storeText`. The `Lazy[T]` overload probes first and forces the default only on `Empty`. |
+| `std/store.crag` (new) | std | `import std.resource`; `type RuntimeStore`; `pub opaque type Store(handle: RuntimeStore) is { Closable, Immediate } on Dispose abandonStore`; tags `Full`, `Flush`, `Buffered`, `Now`, `OnRead`; `pub type Durability`; `Migrate[T]` as §21.8 declares it; acquirers `open`, `memory`; consume `close(s: Store) -> () \| CloseError`; `abandonStore` (best-effort sync, release, `emit ReleaseFailed(resource: "Store", error: CloseError(message: …))` on failure); both `slot`s, written in Crag over private body-less intrinsics `storeOpen`, `storeMemory`, `storeSlot[K, T]`, `storeSlotWord[T]`, `storeStored[T]`, `storeValid[T]`, `storeRevalidate[K, T]`, `storeClose`, `storeAbandon`, `storeText`. The `Lazy[T]` overload probes first and forces the default only on `Empty`. After a passed `storeValid`, both `slot` bodies handle every outcome of `storeRevalidate`, not just words: `revalidate` (`crates/crag-runtime/src/store.rs:261`) opens as a probe, so it returns `Opened::Empty` when the slot's head vanished since the `Check`, and `Check` again when the head moved. On the empty status the body computes the default (the `Lazy[T]` overload forces it there) and re-opens with `storeSlot` and the default's words (`SlotDefault::Words`); on `Check` it re-runs the check, as after the first open. |
 | `crates/crag-types/src/ty.rs`, `def.rs:74`, `marker.rs:228` | crag-types | `Builtin::RuntimeStore` (module `std.store`), not `Solid`, not `Storable`, as `RuntimeSocket`. |
 | `crates/crag-types/src/effect.rs:243` | crag-types | `std.store`'s intrinsics are `io`, except `storeMemory` (maintainer: `memory()` is not `io`). |
 | `crates/crag-types/src/canonical.rs` | crag-types | `condition_fingerprint(db, program, ty) -> [u8; 32]` (tracked): blake3 over the names and `Condition::text` of the conditions of every declared type reachable from `ty` through fields, parents, union members and type arguments, in `type_hash` order. |
@@ -251,6 +251,16 @@ Rust, `crates/crag-driver/tests/store.rs` (new):
   type, is equal when only whitespace in the condition differs, and is
   equal when only the body of a function the condition calls differs
   (maintainer answer); `type_hash` is equal in all.
+- §21.4 "The default is used only when the key holds nothing", on the
+  re-check path: the slot's head is removed between the `Check` and
+  `revalidate` (on the backend directly, since `remove` is out of
+  scope) → `rt_store_revalidate` gives the empty status, and the `slot`
+  body binds a cell of the default (the `Lazy[T]` overload forcing it
+  only then) instead of trapping or reading stale words. A
+  `crates/crag-runtime/tests/slots.rs` case pins `revalidate` →
+  `Opened::Empty` for a removed head; the `slot` body's branch is covered
+  through a driver test hook, if one exists, else by that runtime test
+  plus a review of `std/store.crag`.
 - `Entry::Valid`: a value of `type Percent = Int where this >= 0 and
   this <= 100` passes for 50 and fails for 150; a record with a
   `Percent` field fails when the field does.

@@ -30,7 +30,7 @@ type Pair[T](left: T, right: T = 0, ..Base)
 fn main(xs: List[Int], m: Map[Str, Int]) -> Int where T is Num {
   var total = 0
   for (k, v) in m { total = total + v }
-  let name: Str = parse("x") else { e -> return e }
+  let name: Str = parse("x") else e { return e }
   let r = xs.map { x -> x + 1 }.filter { x -> x > 2 }.sum()
   let text = "sum {total * 2} of {name}"
   let grid = [1, 2; 3, 4]

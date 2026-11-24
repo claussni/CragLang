@@ -178,3 +178,58 @@ Format:
   `DurStore::new` with a `Result`; a status code for `MixedStores` in
   the fibers' commit now (an ABI change outside this plan).
 - By: implementer, 2026-11-19
+
+## 2026-11-20: A long `else` part breaks inside its block
+- Context: plan `else-binding` (Spec §7.1.1, §20.9). The plan claimed
+  the formatter "still moves" a long `else` part to its own line; it
+  does not, and §20.9 says "`{` stays on the line that opens it".
+- Decision: `else name {` and plain `else {` stay on the line of the
+  binding they belong to. When the whole does not fit in 100 columns,
+  the formatter breaks inside the block, as it already does for the
+  plain form. The test
+  `a_named_else_part_moves_to_its_own_line_when_the_whole_does_not_fit`
+  (`crates/crag-fmt/tests/rules.rs`) is replaced by one that expects
+  the break inside the block.
+- Alternatives: moving the `else` part to a continuation line, as the
+  §21.2 example's source is laid out (rejected: that example is source,
+  not the formatter's rule, and it would put the line break before
+  `else` rather than inside the block `{` opens).
+- By: maintainer, 2026-11-20 (recorded by planner)
+
+## 2026-11-20: Any closure after `else` is E0215
+- Context: plan `else-binding` (Spec §7.1, §7.1.1, Appendix D.2). The
+  plan refused only a closure with parameters (`else { rest -> … }`).
+- Decision: any closure literal written as the `else` part of a
+  binding, including the parameterless `else { -> … }`, is E0215.
+  Appendix D.2 allows only `"else" name? block`, and a closure is a
+  value and its own return target (§7.1), so it would never run as the
+  else part. The fix drops the arrow: `else { … }`, or `else name { … }`
+  when the closure had a parameter. `LowerError::ClosureElse.name` stays
+  `Option<String>`: `Some` for a single plain-name parameter, `None`
+  otherwise, including no parameter.
+- Alternatives: accepting `else { -> … }` as a block whose value is a
+  closure (it type-checks only by accident and never runs); refusing
+  only closures with parameters (the plan's first version).
+- By: maintainer, 2026-11-20 (recorded by planner)
+
+## 2026-11-20: A received tree's `else` remainder must be a name
+- Context: plan `else-binding` (Spec §7.1.1, Appendix D.2). The plan's
+  file list does not name `crates/crag-receive/src/check.rs`, which
+  prints a received tree's `LetElse` back as source and wrote the
+  closure form `else { pat ->`, now E0215.
+- Decision: the receiver prints `else lN {` when the tree's `rest` is a
+  `Bind` without a sub-pattern, and refuses the tree ("an `else` part
+  whose remainder is not a name") for any other pattern there: such a
+  tree has no source form under `"else" name? block`. The wire shape
+  (`rest` as an optional pattern) is unchanged; lowering now only
+  produces a plain binding for it.
+  Also: the parser reports "expected a block" when a name follows
+  `else` and no `{` does, and "expected a name or a block" otherwise;
+  a closure parameter with a type annotation (`else { e: T -> … }`)
+  still counts as a plain name for the fix shown by E0215; the refused
+  closure lowers to a missing expression, so no "must leave" error
+  follows E0215.
+- Alternatives: narrowing the wire field to a local index (a wire
+  format change outside this plan); printing any pattern after `else`
+  and letting the re-check fail with a syntax error.
+- By: implementer, 2026-11-20

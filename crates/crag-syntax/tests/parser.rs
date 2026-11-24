@@ -67,7 +67,7 @@ test "addition works" {
   total = total + a
   ref counter = 0
   ext shared = 1
-  dur hits: Int = db.slot(HitsKey, 0) else { e -> return e }
+  dur hits: Int = db.slot(HitsKey, 0) else e { return e }
   let names = people
     .filter { p -> p.age >= 18 }
     .map { p -> p.name }
@@ -478,8 +478,69 @@ fn dur_bindings_take_an_else_part() {
     // §21.2: `dur` is the fifth binding kind; only it takes the `else`
     // part here, typed later as in `let … else`.
     assert_eq!(
-        expr("dur n: Int = s else { e -> return e }"),
-        "(RefDecl dur n : (NamedType Int) = (NameRef s) (LetElse else (Closure { \
-         (ClosureParams (ClosureParam (NamePat e))) -> (ReturnStmt return (NameRef e)) })))"
+        expr("dur n: Int = s else e { return e }"),
+        "(RefDecl dur n : (NamedType Int) = (NameRef s) \
+         (LetElse else e (Block { (ReturnStmt return (NameRef e)) })))"
+    );
+}
+
+#[test]
+fn the_else_part_is_a_block_with_an_optional_name_before_it() {
+    // §7.1.1: "The `else` part is a block. To receive the unmatched
+    // value, name it between `else` and the block: `else rest { … }`";
+    // Appendix D.2: `letDecl = "let" pattern (":" type)? "=" expr
+    // ("else" name? block)?`.
+    assert_eq!(
+        expr("let u: User = v else { return }"),
+        "(LetDecl let (NamePat u) : (NamedType User) = (NameRef v) \
+         (LetElse else (Block { (ReturnStmt return) })))"
+    );
+    assert_eq!(
+        expr("let u: User = v else rest { return rest }"),
+        "(LetDecl let (NamePat u) : (NamedType User) = (NameRef v) \
+         (LetElse else rest (Block { (ReturnStmt return (NameRef rest)) })))"
+    );
+    // §2.3: a line that begins with `else` continues the previous one,
+    // as the §21.2 example is laid out.
+    assert_eq!(
+        expr("dur n: Int = s\n  else e { return e }"),
+        "(RefDecl dur n : (NamedType Int) = (NameRef s) \
+         (LetElse else e (Block { (ReturnStmt return (NameRef e)) })))"
+    );
+}
+
+#[test]
+fn the_closure_form_of_the_else_part_still_parses() {
+    // Plan `else-binding`: a closure after `else` is not a syntax error;
+    // lowering names it (E0215), so its message can show the new form.
+    assert_eq!(
+        errors("fn f() { let u: User = v else { e -> return e } }"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        errors("fn f() { dur n: Int = s else { e -> return e } }"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn only_a_name_or_a_block_follows_else() {
+    // Appendix D.2: `"else" name? block`.
+    assert_eq!(
+        errors("fn f() { let u: User = v else 1 { return 0 } }")[0],
+        "expected a name or a block"
+    );
+    assert_eq!(
+        errors("fn f() { dur n: Int = s else 1 { return 0 } }")[0],
+        "expected a name or a block"
+    );
+    // A name alone is not an `else` part: the block is required.
+    assert_ne!(
+        errors("fn f() {\n  let u: User = v else e\n  u\n}"),
+        Vec::<String>::new()
+    );
+    assert_ne!(
+        errors("fn f() {\n  dur n: Int = s else e\n  n\n}"),
+        Vec::<String>::new()
     );
 }

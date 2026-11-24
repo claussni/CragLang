@@ -160,8 +160,11 @@ fn collection_types_construct_empty_collections() {
 
 #[test]
 fn let_else_passes_the_unmatched_value_on() {
-    // §7.1.1: `else { rest -> … }` receives what the pattern does not
-    // match, narrowed, and its `return` leaves the function.
+    // §7.1.1: "`else rest { … }` binds `rest`, narrowed to the members
+    // the pattern did not match. The `else` part is not a closure, so a
+    // `return` in it ends the enclosing return target (§7.1), usually
+    // the function"; and "The compiler rejects an `else` part that can
+    // complete normally".
     let mut r = repl();
     eval(&mut r, "type NotFound");
     eval(&mut r, "type DbError(code: Int)");
@@ -172,7 +175,7 @@ fn let_else_passes_the_unmatched_value_on() {
     );
     eval(
         &mut r,
-        "fn code(id: Int) -> Int {\n  let u: User = lookup(id) else { e ->\n    return case e {\n      NotFound -> 0\n      d: DbError -> d.code\n    }\n  }\n  1\n}",
+        "fn code(id: Int) -> Int {\n  let u: User = lookup(id) else e {\n    return case e {\n      NotFound -> 0\n      d: DbError -> d.code\n    }\n  }\n  1\n}",
     );
     assert_eq!(eval(&mut r, "code(1)"), "1\n");
     assert_eq!(eval(&mut r, "code(2)"), "0\n");
@@ -180,7 +183,7 @@ fn let_else_passes_the_unmatched_value_on() {
     assert!(
         eval(
             &mut r,
-            "fn bad(id: Int) -> Int {\n  let u: User = lookup(id) else { rest -> 5 }\n  1\n}"
+            "fn bad(id: Int) -> Int {\n  let u: User = lookup(id) else rest { 5 }\n  1\n}"
         )
         .contains("must leave")
     );

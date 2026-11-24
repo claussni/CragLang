@@ -178,3 +178,68 @@ fn markers_required_of_type_parameters() {
         "type Box[T](v: T) where T is not Secret is Solid\n",
     );
 }
+
+#[test]
+fn the_name_of_an_else_part_stands_between_else_and_its_block() {
+    // §7.1.1: "name it between `else` and the block: `else rest { … }`",
+    // written with single spaces as in every example of the spec.
+    check(
+        "fn g() -> Int {\n  let x: Int = f() else   e   {return e}\n  x\n}\n",
+        "fn g() -> Int {\n  let x: Int = f() else e { return e }\n  x\n}\n",
+    );
+    check(
+        "fn g() -> Int {\n  let x: Int = f() else{return 0}\n  x\n}\n",
+        "fn g() -> Int {\n  let x: Int = f() else { return 0 }\n  x\n}\n",
+    );
+    check(
+        "fn g() {\n  dur n: Int = db.slot(K, 0) else e{return e}\n  n\n}\n",
+        "fn g() {\n  dur n: Int = db.slot(K, 0) else e { return e }\n  n\n}\n",
+    );
+}
+
+/// The head of a binding of 81 to 91 columns: with ` else e {` or
+/// ` else {` it fits in 100 columns, with the whole `else` part it does not.
+const LONG_HEAD: &str = "  let theFirstRegisteredUserOfTheSystem: User = \
+                         lookupTheFirstRegisteredUserOfTheSystem";
+
+#[test]
+fn a_named_else_part_that_does_not_fit_breaks_inside_its_block() {
+    // §20.9: "`{` stays on the line that opens it"; "The line length
+    // threshold is 100 columns: a construct is broken only when it does
+    // not fit"; "a continuation line is one level deeper". Decision
+    // 2026-11-20: `else name {` stays on the binding's line and the break
+    // comes inside the block, not before `else`.
+    let head = LONG_HEAD;
+    assert!(head.len() + " else e {".len() <= 100);
+    assert!(head.len() + " else e { return e }".len() > 100);
+    let expected = format!("fn g() -> User {{\n{head} else e {{\n    return e\n  }}\n  u\n}}\n");
+    check(
+        &format!("fn g() -> User {{\n{head} else e {{ return e }}\n  u\n}}\n"),
+        &expected,
+    );
+    // The same from a source that breaks before `else`, as the §21.2
+    // example is laid out: that is source, not the formatter's rule.
+    check(
+        &format!("fn g() -> User {{\n{head}\n    else e {{ return e }}\n  u\n}}\n"),
+        &expected,
+    );
+}
+
+#[test]
+fn a_plain_else_part_that_does_not_fit_breaks_inside_its_block() {
+    // §20.9: "`{` stays on the line that opens it"; "a construct is
+    // broken only when it does not fit". Decision 2026-11-20: plain
+    // `else {` stays on the binding's line as well.
+    let head = LONG_HEAD;
+    assert!(head.len() + " else {".len() <= 100);
+    assert!(head.len() + " else { return anon }".len() > 100);
+    let expected = format!("fn g() -> User {{\n{head} else {{\n    return anon\n  }}\n  u\n}}\n");
+    check(
+        &format!("fn g() -> User {{\n{head} else {{ return anon }}\n  u\n}}\n"),
+        &expected,
+    );
+    check(
+        &format!("fn g() -> User {{\n{head}\n    else {{ return anon }}\n  u\n}}\n"),
+        &expected,
+    );
+}

@@ -88,6 +88,10 @@ fn lower(text: &str) -> (Vec<String>, Vec<String>) {
                     },
                     range,
                 ),
+                LowerError::ClosureElse { name, range } => (
+                    format!("closure else {}", name.as_deref().unwrap_or("_")),
+                    range,
+                ),
             };
             errors.push(format!("line {}: {what}", line(range.start)));
         }
@@ -401,4 +405,69 @@ fn functions_and_function_types_are_marked_pure() {
         bodies[0],
         "(params g$0: ((Int) -> Int is Pure) h$1: ((Int) -> Int)) -> Int is Pure {1}"
     );
+}
+
+#[test]
+fn the_named_else_part_binds_the_remainder() {
+    // §7.1.1: "name it between `else` and the block: `else rest { … }`
+    // binds `rest`". The name is in scope in the block and nowhere else.
+    let (bodies, errors) =
+        lower("fn f() -> Int {\n  let name: Str = parse(\"x\") else rest { return rest }\n  0\n}");
+    assert_eq!(errors, Vec::<String>::new());
+    let body = &bodies[0];
+    let at = body.find("rest$").expect(body);
+    let binding: String = body[at..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ')')
+        .collect();
+    assert!(body.contains(&format!("(return {binding})")), "{body}");
+    let (_, errors) =
+        lower("fn f() -> Int {\n  let name: Str = parse(\"x\") else rest { return 0 }\n  rest\n}");
+    assert_eq!(errors, ["line 3: unresolved rest"]);
+    // §21.2: "The `else` part follows §7.1.1", on a `dur` binding.
+    let (bodies, errors) =
+        lower("fn f() -> Int {\n  dur n: Int = parse(\"x\") else e { return e }\n  0\n}");
+    assert_eq!(errors, Vec::<String>::new());
+    assert!(bodies[0].contains("(return e$"), "{}", bodies[0]);
+}
+
+#[test]
+fn the_closure_form_of_the_else_part_is_an_error() {
+    // §7.1.1: "The `else` part is not a closure"; decision 2026-11-18:
+    // the closure form `else { rest -> … }` is a lowering error that
+    // carries the parameter's name, for a message showing `else rest {`.
+    let (_, errors) = lower(
+        "fn f() -> Int {\n  let name: Str = parse(\"x\") else { rest -> return rest }\n  0\n}",
+    );
+    assert_eq!(errors, ["line 2: closure else rest"]);
+    let (_, errors) =
+        lower("fn f() -> Int {\n  dur n: Int = parse(\"x\") else { e -> return e }\n  0\n}");
+    assert_eq!(errors, ["line 2: closure else e"]);
+}
+
+#[test]
+fn a_parameterless_closure_as_the_else_part_is_an_error_without_a_name() {
+    // Appendix D.2: `("else" name? block)?`; §7.1: "The return targets
+    // are exactly the blocks whose opening shows a marker: a `fn` body, a
+    // closure (the arrow inside its braces: `{ x -> … }`, `{ -> … }`)";
+    // §7.1.1: "The `else` part is not a closure". Decision 2026-11-20:
+    // any closure literal after `else` is the error, and it carries no
+    // name when the closure has no parameter.
+    let (_, errors) =
+        lower("fn f() -> Int {\n  let name: Str = parse(\"x\") else { -> return 0 }\n  0\n}");
+    assert_eq!(errors, ["line 2: closure else _"]);
+    // §21.2: "The `else` part follows §7.1.1", on a `dur` binding.
+    let (_, errors) =
+        lower("fn f() -> Int {\n  dur n: Int = parse(\"x\") else { -> return 0 }\n  0\n}");
+    assert_eq!(errors, ["line 2: closure else _"]);
+}
+
+#[test]
+fn only_the_form_of_the_else_part_changed_on_other_bindings() {
+    // Appendix D.2: "else: ext and dur only"; a `var` or `ref` with the
+    // named form is still refused for having an `else` part at all.
+    let (_, errors) = lower("fn f() -> Int {\n  var x = 1 else e { return e }\n  x\n}");
+    assert_eq!(errors, ["line 2: no else on this binding"]);
+    let (_, errors) = lower("fn f() -> Int {\n  ref x = 1 else e { return e }\n  0\n}");
+    assert_eq!(errors, ["line 2: no else on this binding"]);
 }

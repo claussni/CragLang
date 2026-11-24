@@ -616,14 +616,14 @@ pub enum Stmt {
         value: ExprId,
     },
     /// `let pat: T = value else …` (§7.1.1): binds when the value matches,
-    /// with `T` as a type test, and otherwise runs `otherwise`, a block or
-    /// a closure of the unmatched value, which must leave.
+    /// with `T` as a type test, and otherwise runs `otherwise`, a block
+    /// that must leave; `else rest { … }` names the unmatched value.
     LetElse {
         pat: PatId,
         ty: Option<TypeRefId>,
         value: ExprId,
-        /// The pattern of `else { rest -> … }`, which receives the value
-        /// the pattern does not match (§7.1.1).
+        /// The name of `else rest { … }`, which receives the value the
+        /// pattern does not match (§7.1.1).
         rest: Option<PatId>,
         otherwise: ExprId,
     },
@@ -633,9 +633,9 @@ pub enum Stmt {
         ty: Option<TypeRefId>,
         value: ExprId,
         /// The `else` part of a `dur` binding (§21.2), as in `let … else`
-        /// (§7.1.1): the pattern of `else { rest -> … }`, which receives
-        /// the value that is not the `Slot[T]` member, and the block or
-        /// closure, which must leave.
+        /// (§7.1.1): the name of `else rest { … }`, which receives the
+        /// value that is not the `Slot[T]` member, and the block, which
+        /// must leave.
         otherwise: Option<(Option<PatId>, ExprId)>,
     },
     /// `name = value` on a `var` (§5.2).
