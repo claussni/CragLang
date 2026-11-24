@@ -30,10 +30,14 @@ tty=; [ -t 0 ] && [ -t 1 ] && tty=-it
 # the files it writes stay the user's. SELinux labels would hide the
 # mounted tree from the container, so labelling is off for this run.
 userns=; docker --version 2>/dev/null | grep -qi podman && userns=--userns=keep-id
+# In a git worktree, .git is a file pointing into the main repository's
+# .git, outside $root; mount that too, so git works in the container.
+common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+case "$common" in "$root"/*) common= ;; esac
 exec docker run --rm $tty $userns \
   --security-opt label=disable \
   --user "$(id -u):$(id -g)" \
-  -v "$root:$root" -w "$PWD" \
+  -v "$root:$root" ${common:+-v} ${common:+"$common:$common"} -w "$PWD" \
   -e CARGO_HOME="$root/.cargo-home" \
   -e CRAG_TORTURE -e CRAG_JITTER -e CRAG_FLAT -e CRAG_OPT -e CRAG_HOT -e CRAG_DIAG -e CRAG_FUZZ -e CRAG_FUZZ_SEED \
   -e RUSTFLAGS -e CARGO_TARGET_DIR -e LOOM_MAX_PREEMPTIONS -e XTASK_BASE \
