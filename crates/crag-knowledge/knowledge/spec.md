@@ -1,6 +1,6 @@
 # The Crag Language Specification — Working Draft
 
-Exported from the working draft on 2026-11-05.
+Exported from the working draft on 2026-11-24.
 
 This is working draft 0.1 of Crag, a fast, type-safe, REPL-friendly language: immutable by default, structurally typed, statically dispatched, with strictly structured concurrency. It records every design decision taken so far; syntax marked *provisional* is a placeholder until settled.
 
@@ -22,7 +22,7 @@ This is working draft 0.1 of Crag, a fast, type-safe, REPL-friendly language: im
 14. Modules and packages — imports, merging, versions
 15. Runtime I/O — abstract I/O types, cryptography
 16. Foreign function interface — C imports, pointers, threading, native versions
-17. The REPL — discovery, rebind
+17. The REPL — discovery, rebind, evaluation context
 18. Introspection and code transport — generics over fields, type functions, compile-time evaluation, `Expr`, codecs
 19. The standard library — compiler-owned types, the prelude, module layout
 20. Runtime and tooling — processes, hot reload, debugger, registries, commands, release builds, agent server
@@ -342,9 +342,9 @@ The same complete type is what code transport checks received values against (§
 
 #### 3.6.3 Never
 
-`Never` is the empty union: it has no members and no values. Like any contained member it is absorbed, so `T | Never` is `T`. It is the return type of a function that never returns normally, such as one that always traps or runs a loop without end.
+`Never` is not a type: it has no values and never appears in a union, a type argument or a binding's type. It is a compiler-known marker, like `Pure` (§3.14), stating that a function never returns normally: it always traps, leaves through another `is Never` call, or runs a loop without end. It is written in place of the result type, in a declaration and in a function type alike: `fn fail(msg: Str) is Never`, `((Str) is Never)`.
 
-`Never` is always written, never inferred. The compiler checks a declared `Never` conservatively: a path that returns normally is an error. It never has to prove termination.
+`is Never` is always written, never inferred. The compiler checks it conservatively: a path that returns normally is an error. It never has to prove termination. Since traps and non-termination are not effects (§3.14), it combines with other markers: `is { Pure, Never }`.
 
 ### 3.7 Function types
 
@@ -490,7 +490,7 @@ fn tally(xs: List[Int]) -> Int {
 - A function that is not `pub` may leave its whole return type to inference.
 - A recursive function, and each member of a group of mutually recursive functions, states its success type.
 - Recursion is judged by what inference needs, not by which calls run. Functions form a recursive group when inferring their success types depends on each other, including through every overload the return-type filter must compare (§5.6.1), even one the call does not choose. As in any recursive group, each member states its success type, even where one written type would already break the cycle; the diagnostic names every member missing one and the call that links them.
-- Closure parameters and `let` bindings are inferred from context. Bounds (§4.2) and `Never` (§3.6) are always written.
+- Closure parameters and `let` bindings are inferred from context. Bounds (§4.2) and the marker `is Never` (§3.6.3) are always written.
 
 #### 3.13.2 How inference runs
 
@@ -499,6 +499,8 @@ Inference is local and bidirectional. An expected type flows down into an expres
 The error unions of a recursive group are inferred by fixpoint: they start empty and grow by the errors the bodies produce until nothing changes. Members only accumulate from a finite set of declared types, so this terminates. The effects of a recursive group are inferred the same way, starting from none; there are only three effects (§3.14).
 
 Where branches meet (`if`/`else`, `case` arms, several `return`s), the result is the union of the branch types, absorbed as in §3.6. There is never a least common parent.
+
+A branch that always leaves (by `return`, a trap, or a call of an `is Never` function) adds no type to that union. In `if c { 1 } else { return e }` the `if` has type `Int`, while `e`'s type joins the function's result (§7.1); a bare `return` gives the function `()`. If every branch leaves, the whole construct leaves.
 
 #### 3.13.3 Subtyping
 
@@ -950,6 +952,8 @@ let double = { n -> n * 2 }
 let evens = xs.filter { n -> n % 2 == 0 }
 ```
 
+The body is a sequence of statements and may span several lines. It is evaluated like a block (§6.1): the closure's value is its last expression, so no `return` is needed. `return` only exits early (§7.1).
+
 #### 6.4.1 Capture rules
 
 1. A closure may read captured `let` and `var` bindings.
@@ -1133,31 +1137,42 @@ fn describe(v: Int | NotFound) -> Str {
 }
 ```
 
-`return expr` exits the innermost enclosing `fn`, closure literal or `atomic` block with that value; `return` alone returns `()`. In a closure it is always a local return: it ends the closure, never the function around it. The else part of let … else (§7.1.1) is the exception: a return there leaves the enclosing function.
+`return expr` ends the innermost enclosing *return target* with that value; `return` alone returns `()`. The return targets are exactly the blocks whose opening shows a marker: a `fn` body, a closure (the arrow inside its braces: `{ x -> … }`, `{ -> … }`), a `lazy { … }` block and an `atomic { … }` block. Every other block is transparent to `return`: `if` and `else` branches, `case` arm bodies, `for` bodies, the `else` part of `let … else` (§7.1.1) and bare `{ … }` blocks. A `return` in them passes through to the nearest target around them. To see what a `return` ends, look outward for the nearest `fn`, `lazy`, `atomic` or arrow inside braces.
 
 ```
-let sizes = files.map { f ->
-  if f.isEmpty() { return 0 }
+fn label(v: Int | NotFound) -> Str {
+  if v is NotFound { return "missing" }  // passes through the if, ends label
+  case v {
+    0 -> {
+      log("zero")
+      return "none"  // passes through the arm, ends label
+    }
+    n: Int -> "value {n}"
+  }
+}
+
+let sizes = files.map { f ->  // List[Int], one size per file
+  if f.isEmpty() { return 0 }  // passes through the if, ends the closure
   f.size()
 }
 ```
 
 - The result type of a function or closure is the union of its `return` values and its last expression.
-- In a combinator branch, `return` ends that branch with a value.
-- A `lazy { … }` block counts as a closure.
-- A `for` body is not a closure: `return` there exits the enclosing `fn`.
+- In a combinator branch, `return` ends that branch with a value, since a branch is a closure.
+- A bare block still has a value, its last expression (§6.1); it is just not a return target.
+- A `for` body is not a return target: `return` there ends the target around the loop, usually the enclosing `fn`, not only the iteration.
 - In an `atomic` block, the returned value decides whether the transaction commits (§9.5.1).
 
 #### 7.1.1 `let … else`
 
-A `let` with `else` binds only when the value matches its pattern; otherwise the `else` part runs, and it must leave: by `return`, a trap, or a call that returns `Never`. The compiler rejects an `else` part that can complete normally, so the binding is never left unbound. With `else`, a type annotation on the pattern is a type test instead of a requirement. Without `else`, the pattern of a `let` must match every value of its type, and so must the pattern of a `for` (§7.3); a pattern that can fail is a compile error that names a value it misses.
+A `let` with `else` binds only when the value matches its pattern; otherwise the `else` part runs, and it must leave: by `return`, a trap, or a call of an `is Never` function. The compiler rejects an `else` part that can complete normally, so the binding is never left unbound. With `else`, a type annotation on the pattern is a type test instead of a requirement. Without `else`, the pattern of a `let` must match every value of its type, and so must the pattern of a `for` (§7.3); a pattern that can fail is a compile error that names a value it misses.
 
-The `else` part is a block, or a closure whose parameter receives the unmatched value, narrowed to the members the pattern did not match:
+The `else` part is a block. To receive the unmatched value, name it between `else` and the block: `else rest { … }` binds `rest`, narrowed to the members the pattern did not match. The `else` part is not a closure, so a `return` in it ends the enclosing return target (§7.1), usually the function:
 
 ```
 let name: Str = p.name else { return Empty }
 let port: Int = Int.parse(portText) else { return defaultPort }
-let u: User = lookup(id) else { rest -> return rest }  // rest: NotFound | DbError
+let u: User = lookup(id) else rest { return rest }  // rest: NotFound | DbError
 ```
 
 ### 7.2 `case`
@@ -1534,7 +1549,7 @@ Mutable foreign state (typically FFI handles) cannot be retried safely, so it is
 Accessing another `ext` inside an `ext` closure is a compile error, as reading a second ref is in an update closure (§9.5), so locks never nest and cannot deadlock. Accessing an `ext` inside an atomic block or update closure is a compile error too, since an attempt may rerun. A fiber waiting for the lock suspends without blocking its thread.
 
 ```
-ext db = openDb("app.sqlite") else { e -> return e }
+ext db = openDb("app.sqlite") else e { return e }
 let rows = db.use { h -> query(h, "select * from users") }
 case db.close() {
   _ -> ()   // release, as §23.3.4 requires; a close error is dropped
@@ -1595,7 +1610,7 @@ The suffix `Done` always means “finished, successfully or not”.
 let page: (user: User, posts: List[Post]) = all(
   user: { -> fetchUser(id) },
   posts: { -> fetchPosts(id) },
-) else { e -> return e }
+) else e { return e }
 show(page)
 
 let fastest = firstDone(
@@ -1847,7 +1862,7 @@ fn dashboard(id: Str) -> Dash | LoadError {
   let d: (user: User, posts: Posts) = all(
     user: { -> loadUser(id) },
     posts: { -> loadPosts(id) },
-  ) else { e -> return e }
+  ) else e { return e }
   Dash(user: d.user, posts: d.posts)
 }
 
@@ -2383,7 +2398,7 @@ pub type DbError(..Error, code: CInt)
 pub opaque type Db(handle: CPtr[DbHandle]) is { Closable, Immediate } on Dispose abandonDb
 
 fn openDb(path: Str) -> Db | DbError {
-  let name: CStr = CStr(path) else { u -> return DbError(code: -1) }
+  let name: CStr = CStr(path) else { return DbError(code: -1) }
   let r = sqlite3_open(name)
   if r.result == 0 { Db(handle: r.db) } else { DbError(code: r.result) }
 }
@@ -2440,6 +2455,16 @@ error: tax is already defined in this session; use :rebind
 crag> :rebind fn tax(x: Fixed[2]) -> Fixed[2] { (x * 0.07).roundHalfEven(to: 2) }
 rebound tax (1 dependent: gross)
 ```
+
+### 17.4 Evaluation context
+
+By default the session is a module of no package: it sees what the application sees and is exempt from the package's architectural rules (Chapter 22), so internal and restricted functions can be tried directly. This is the one place where the REPL differs from a source file, and it exists only for discovery.
+
+`:in module` sets an *evaluation context*. Input is then compiled as if it were written at the end of that module: it sees the module's imports and private declarations, follows its visibility, and is checked against every rule that applies to the module. A violation is the same diagnostic, with the same code, that checking the module gives. `:in` alone returns to the default. The prompt shows the context next to the target image, e.g. `scratch geo.shape>`.
+
+- Session bindings keep their values when the context changes. Each input is checked in the context current when it is entered.
+- A context changes only what input may see and use, never where it runs: `:target` still chooses the scratch or app image (§20.1).
+- Code moved from the session into a module is checked as part of that module, whatever context it was tried in.
 
 ## 18 Introspection and code transport
 
@@ -3311,7 +3336,7 @@ Commands that edit the manifest change only the lines they touch.
 - `:autoreload on` is its own confirmation and never prompts.
 - After `:package add`, the scratch image can use the package at once; the app gets it at the next reload.
 
-REPL-only commands: `:cd`, `:target`, `:pull`, `:restart scratch|app`, `:reload`, `:status`, `:autoreload`, `:rebind` (§17.3), `:edit`, the debugger commands (§20.3), :store (§21.10), :keys (§20.8.2), :resources and :close (§23.8), `:debug-pause` and `:help`.
+REPL-only commands: `:cd`, `:target`, `:pull`, `:restart scratch|app`, `:reload`, `:status`, `:autoreload`, `:rebind` (§17.3), `:edit`, the debugger commands (§20.3), :in (§17.4), :store (§21.10), :keys (§20.8.2), :resources and :close (§23.8), `:debug-pause` and `:help`.
 
 `:cd <directory>` takes the session to another directory, relative to the one it is in: it opens the project there, or none if the directory has no `package.crag`, and starts afresh, with a new scratch image and without the session's definitions. A running app stops, and the editor saves its buffers before it leaves. The images start in the new directory, so relative paths in programs are read from there. Alone, `:cd` shows the directory the session is in.
 
@@ -3566,7 +3591,7 @@ The primer is short and every entry links its spec section. It covers `pass` ins
 | Tool | Does | Changes state |
 | --- | --- | --- |
 | `check` | Type-checks a snippet, buffer or module; returns diagnostics with code, span, spec section and fix-its | No |
-| `eval` | Evaluates in the scratch image (§20.1) under a step limit and a memory limit (Ch. 18) | No |
+| `eval` | Evaluates in the scratch image (§20.1) under a step limit and a memory limit (Ch. 18), in a module's evaluation context when one is given (§17.4) | No |
 | `typeOf` | Inferred type, error union and effects of an expression | No |
 | `members` | Functions callable on a type through UFCS, as REPL completion lists them (Ch. 17) | No |
 | `searchStd` | Finds std and dependency functions by name or signature | No |
@@ -3577,6 +3602,8 @@ The primer is short and every entry links its spec section. It covers `pass` ins
 | `reload` | Reloads changed code into the app image (§20.2) | Yes |
 
 `eval` refuses code with the inferred `io` effect (§3.14) unless the user grants it for the session, by answering the server's confirmation or by starting it with `--allow-io`. `ref` and `signal` effects stay inside the scratch image. A trap, `StepLimit` or `MemoryLimit` comes back as a structured result, not a server error.
+
+**Evaluation context.** `eval` takes an optional `module` argument, the agent's counterpart of `:in` (§17.4). With it, the input sees exactly what that module sees and is checked against the module's architectural rules, so an agent finds a rule violation while trying code, before writing it into the module. Without it, `eval` runs in the exempt default session. The `crag-write-module` prompt tells agents to always pass the module they are working on, and to read `crag://project/rules/<module>` first; `crag://project/rules` lists all of the package's rules.
 
 **Diagnostics.** Every compiler diagnostic has a stable code that never changes meaning. The agent server, the language server and the REPL show the same code, and each code has a `crag://diagnostic/<code>` resource. Diagnostics are the main way agents learn the language, so their quality is part of conformance for the toolchain.
 
@@ -3603,7 +3630,7 @@ A `dur` binding is a ref whose latest version survives the process. Values are a
 
 ```
 dur users: Map[UserId, User] = db.slot(UsersKey, [:])
-  else { e -> return e }
+  else e { return e }
 ```
 
 - The type annotation is required: it is the schema of the slot. It names the value type `T`; the binding's type is `Dur[T]`, as `ref n: Int = 0` yields a `Ref[Int]`.
@@ -3851,8 +3878,9 @@ A test of an effect-restricted module therefore cannot do I/O; such tests belong
 
 A violation names the rule and the full chain that broke it, for example `shop.domain.order → shop.net.client → std.io (forbid shop.domain.* imports std.io)`. An effect violation names the call chain that brought the effect in, and a cycle error names the cycle.
 
-- The REPL session is exempt from rules, so internal and restricted functions can be tried directly. Code saved into a module of the package is checked like any other.
+- A REPL session without an evaluation context is exempt from rules, so internal and restricted functions can be tried directly. With `:in module` (§17.4) its input is checked against the rules of that module, and the agent server's `eval` takes a context whenever an agent works on a module (§20.10). Unsaved editor buffers are module code and are checked like saved files. Code saved into a module of the package is checked like any other.
 - `:help rules` in the REPL lists the package's rules and, for a module, the rules that apply to it.
+- The agent server serves the same lists as the resources `crag://project/rules` and `crag://project/rules/<module>` (§20.10).
 - `crag build` and `crag test` check rules; there is no separate command.
 
 ## 23 Linear resources
@@ -3918,7 +3946,7 @@ A function whose result type has a resource member is an *acquirer*. A resource 
 The initializer follows `let … else` (§7.1.1), as the initializer of a `dur` binding does (§21.2): the `else` part runs when the value is not the resource member, receives the remainder (the error members) and must leave. Without `else`, the initializer's type must have no other members. An ext initializer needs no annotation for this: its implicit pattern is the resource member, so the else part receives exactly the other members.
 
 ```
-ext f = File.open(path) else { e -> return e }
+ext f = File.open(path) else e { return e }
 // f: Ext[File]; the else part saw only the error members of File.open
 ```
 
@@ -3926,7 +3954,7 @@ An acquirer may also hand on a resource it owns. Naming an owned `ext` binding i
 
 ```
 fn openLogger(path: Path) -> Logger | OpenError {
-  ext f = File.open(path) else { e -> return e }
+  ext f = File.open(path) else e { return e }
   Logger(file: f, level: 1)    // moves f into the new Logger (§23.5.4)
 }
 ```
@@ -3970,8 +3998,8 @@ The owner releases a resource by calling a consume function on its binding, the 
 
 ```
 fn firstLine(path: Path) -> Str | Closed | OpenError | IoError | CloseError {
-  ext f = File.open(path) else { e -> return e }
-  let line: Str = f.use { h -> h.readLine() } else { e ->
+  ext f = File.open(path) else e { return e }
+  let line: Str = f.use { h -> h.readLine() } else e {
     case f.close() {
       _ -> ()        // this path must release too; a close error is dropped here
     }
@@ -4029,7 +4057,7 @@ A task owns the binding for its whole life, and other tasks reach it by sending 
 
 ```
 fn dbOwner(requests: Source[Str]) -> () | DbError | CloseError {
-  ext db = openDb("app.sqlite") else { e -> return e }
+  ext db = openDb("app.sqlite") else e { return e }
   for sql in requests {
     db.use { h -> h.exec(sql) }   // the only task that ever touches db; exec returns () here
   }
@@ -4346,7 +4374,7 @@ formDecl   = "pub"? "form" name typeParams (whereClause? "{" NL* (formFn (NL+ fo
                                            | "=" type ("|" type)*)
 formFn     = "consume"? name "(" params? ")" "->" type
 
-fnDecl     = "pub"? "final"? "fn" name typeParams? "(" params? ")" ("->" type isClause?)? (NL? whereClause)?   // is Pure: §3.14
+fnDecl     = "pub"? "final"? "fn" name typeParams? "(" params? ")" ("->" type isClause? | "is" "Never")? (NL? whereClause)?   // is Pure: §3.14; is Never: §3.6.3
              prefixClause? block?                     // no body: intrinsics in std only, §19.2
 prefixClause = "prefix" strLit
 params     = param ("," param)* ","?
@@ -4354,9 +4382,9 @@ param      = name ":" type ("=" expr)?                // a defaulted parameter i
 typeParams = "[" typeParam ("," typeParam)* "]"
 typeParam  = name (":" type)?
 
-letDecl    = "let" pattern (":" type)? "=" expr ("else" (block | closure))?   // §7.1.1
+letDecl    = "let" pattern (":" type)? "=" expr ("else" name? block)?   // §7.1.1
 varDecl    = "var" name (":" type)? "=" expr
-refDecl    = ("ref" | "ext" | "dur") name (":" type)? "=" expr ("else" (block | closure))?   // else: ext and dur only, §23.3.1, §21.2
+refDecl    = ("ref" | "ext" | "dur") name (":" type)? "=" expr ("else" name? block)?   // else: ext and dur only, §23.3.1, §21.2
 embedDecl  = "embed" name (":" type)? "from" strLit
 testDecl   = "test" strLit block                      // D.8 (7)
 ```
@@ -4444,7 +4472,7 @@ Whether a bare `name` is a type or a binding is decided by position (§6.9).
 
 ```
 type       = fnType | unionType
-fnType     = "(" (type ("," type)*)? ")" "->" type    // everything after -> is the result, §3.7
+fnType     = "(" (type ("," type)*)? ")" ("->" type | "is" "Never")   // everything after -> is the result, §3.7; is Never: §3.6.3
 unionType  = atomType ("|" atomType)*
 atomType   = name typeArgs? | "_" | "(" ")" | "(" type isClause? ")" | recordType   // ((A) -> B is Pure): §3.14
 typeArgs   = "[" typeArg ("," typeArg)* ("," isClause)? "]"   // trailing is: §11.4
