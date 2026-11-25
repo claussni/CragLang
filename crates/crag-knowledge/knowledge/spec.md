@@ -1,6 +1,6 @@
 # The Crag Language Specification — Working Draft
 
-Exported from the working draft on 2026-11-24.
+Exported from the working draft on 2026-11-25.
 
 This is working draft 0.1 of Crag, a fast, type-safe, REPL-friendly language: immutable by default, structurally typed, statically dispatched, with strictly structured concurrency. It records every design decision taken so far; syntax marked *provisional* is a placeholder until settled.
 
@@ -1161,6 +1161,7 @@ let sizes = files.map { f ->  // List[Int], one size per file
 - In a combinator branch, `return` ends that branch with a value, since a branch is a closure.
 - A bare block still has a value, its last expression (§6.1); it is just not a return target.
 - A `for` body is not a return target: `return` there ends the target around the loop, usually the enclosing `fn`, not only the iteration.
+- `break` ends the nearest enclosing `for` loop; `continue` ends the current iteration and goes on with the next element. Neither takes a value. Both pass through the same blocks as `return` and stop at a return target: a `break` or `continue` whose nearest `for` lies outside the enclosing `fn` body, closure, `lazy` or `atomic` block is a compile error, since that loop may no longer be running when the code runs.
 - In an `atomic` block, the returned value decides whether the transaction commits (§9.5.1).
 
 #### 7.1.1 `let … else`
@@ -3621,7 +3622,7 @@ A `dur` binding is a ref whose latest version survives the process. Values are a
 
 1. Persistence is a language feature, not a library type. Node identity, pinning, reclamation and the shared node cache live in the runtime's memory model, which no library can reach.
 2. Mutation stays visible (§1.1): durable state is its own binding kind, `dur`, with the compiler-owned type `Dur[T]`.
-3. Configuration belongs to a `Store` value, opened once and passed explicitly, the way an allocator is passed in Zig. A Store is a resource type (Chapter 23): Store.open and memory are acquirers, the scope that binds the store with ext owns it, and close(s) -> () | StoreError, its consume function, runs the final sync. Functions such as slot borrow it, and every dur binding of a store ends before its owner releases it. A binding names only the store it lives in.
+3. Configuration belongs to a `Store` value, opened once and passed explicitly, the way an allocator is passed in Zig. A Store is a resource type (Chapter 23): Store.open and memory are acquirers, the scope that binds the store with ext owns it, and close(s) -> () | CloseError, the consume function of its Closable form (§23.2), runs the final sync and reports a failed sync as a CloseError. Functions such as slot borrow it, and every dur binding of a store ends before its owner releases it. A binding names only the store it lives in.
 4. Every failure of the persistence layer reaches the program as an error value, never as a trap.
 
 ### 21.2 `dur` bindings and `Dur[T]`
@@ -3629,8 +3630,7 @@ A `dur` binding is a ref whose latest version survives the process. Values are a
 `dur` is the fifth binding kind. A `dur` binding has the compiler-owned type `Dur[T]`, as a `ref` has `Ref[T]` and an `ext` has `Ext[T]`. `Dur` is not a library type.
 
 ```
-dur users: Map[UserId, User] = db.slot(UsersKey, [:])
-  else e { return e }
+dur users: Map[UserId, User] = db.slot(UsersKey, [:]) else e { return e }
 ```
 
 - The type annotation is required: it is the schema of the slot. It names the value type `T`; the binding's type is `Dur[T]`, as `ref n: Int = 0` yields a `Ref[Int]`.
@@ -3656,9 +3656,9 @@ type Durability = Full | Flush | Buffered
 
 - `Store.open` is an `io` function in `std.store`, not in the prelude. Opening a file the process already holds returns `AlreadyOpen`.
 - `mapSize` reserves address space for the memory-mapped file; on 64-bit hosts it should be generous.
-- `durability` chooses when a commit is on disk: `Full` syncs data and meta page, `Flush` syncs data only, `Lazy` leaves syncing to the operating system.
+- `durability` chooses when a commit is on disk: `Full` syncs data and meta page, `Flush` syncs data only, `Buffered` leaves syncing to the operating system.
 - `Store.memory()` has the same semantics without a file, for tests.
-- Closing is lifecycle: the store closes in its `Immediate` `Dispose` handler (§11.5).
+- Closing is the consume function `close` (§21.1); a store that is never closed is a compile error (§23.2). `abandonStore`, the `Dispose` backstop, runs only on a trap or cancellation (§23.6): it attempts the final sync, then frees the store, and a failed sync emits a signal (§13.3).
 
 Further functions of `Store`:
 
@@ -4239,7 +4239,7 @@ The first draft of this chapter left these points open. They are now decided:
 | Declarations | `type` `form` `fn` `test` |
 | Modifiers | `pub` `opaque` `distinct` `final` |
 | Clauses | `is` `where` `on` |
-| Control | `if` `else` `case` `pass` `for` `in` `return` |
+| Control | `if` `else` `case` `pass` `for` `in` `return` `break` `continue` |
 | Effects | `emit` `atomic` `lazy` |
 | Modules | `import` `as` |
 | Operators | `and` `or` `not` |
@@ -4395,11 +4395,13 @@ A type and a declaration may be preceded by a comment that documents it (§2.2).
 
 ```
 block      = "{" NL* (stmt (NL+ stmt)*)? NL* "}"
-stmt       = letDecl | varDecl | refDecl | assign | forStmt | emitStmt | returnStmt | onStmt | fnDecl | expr                                   // local fn: §5.6.4
+stmt       = letDecl | varDecl | refDecl | assign | forStmt | emitStmt | returnStmt | breakStmt | continueStmt | onStmt | fnDecl | expr                                   // local fn: §5.6.4
 assign     = name "=" expr                            // var only, §5.2
 forStmt    = "for" pattern "in" expr block
 emitStmt   = "emit" ("ok" | "fail" | "retry")? expr
 returnStmt = "return" expr?
+breakStmt  = "break"                                  // innermost for, §7.1
+continueStmt = "continue"
 onStmt     = "on" type closure                       // signal or trap handler, §8.3.1, §11.3
 ```
 
