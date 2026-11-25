@@ -29,14 +29,17 @@ Decided by the maintainer (2026-11-18), followed here:
 - `DUR_CELL_INDEX` header discrimination; slot value types limited to
   `ref_storage` types, E0901 otherwise.
 - §21.1's "close(s) -> () | StoreError" and §21.3's "the store closes in
-  its `Immediate` `Dispose` handler" disagree with these answers; they go
-  to the maintainer as a spec proposal.
+  its `Immediate` `Dispose` handler" disagreed with these answers. Settled
+  2026-11-25: the spec now has `close(s) -> () | CloseError` (§21.1) and
+  closing as the consume function, with `abandonStore` as the trap and
+  cancellation backstop (§21.3).
 
 Noted, not asked:
 
 - §21.3's bullet "`Lazy` leaves syncing to the operating system"
-  disagrees with its declaration `Full | Flush | Buffered`; Plan ch. 12's
-  status chose `Buffered`, as `crag_dur::Durability` has it.
+  disagreed with its declaration `Full | Flush | Buffered`; Plan ch. 12's
+  status chose `Buffered`, as `crag_dur::Durability` has it. Settled
+  2026-11-25: the bullet now says `Buffered`.
 - Plan §11.11.7 cites "§23.8" for opaque resource types; the rules are
   §23.2–§23.3.
 - `encode_key` writes a boxed record key's own type index
