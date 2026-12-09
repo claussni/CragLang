@@ -14,8 +14,10 @@
 # You should have received a copy of the GNU General Public License along with
 # Crag. If not, see <https://www.gnu.org/licenses/>.
 
-# Builds and tests through ./cargo, so CI uses the toolchain pinned in the
-# Dockerfile. `cargo xtask check` runs every gate (docs/agents/README.md):
+# Builds and tests with the toolchain pinned in rust-toolchain.toml, which
+# rustup installs on the first cargo run; musl-tools brings the musl C
+# compiler the runtime archive needs (Plan §11.10.4, §11.11.2).
+# `cargo xtask check` runs every gate (docs/agents/README.md):
 # layers, placeholders, escapes, the duplication report, fmt, clippy and
 # the test suite with the conformance programs. The suite then runs again
 # tortured, so every fiber starts with the smallest stack and every call
@@ -38,16 +40,19 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            .cargo-home
+            ~/.cargo/registry
+            ~/.cargo/git
             target
-          key: cargo-${{ hashFiles('Dockerfile', 'Cargo.lock') }}
+          key: cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-
+      - name: Musl C compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Gates
-        run: ./cargo xtask check
+        run: cargo xtask check
         env:
           # The escapes gate measures the change from here.
           XTASK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - name: Test tortured
-        run: ./cargo test --workspace
+        run: cargo test --workspace
         env:
           CRAG_TORTURE: "1"

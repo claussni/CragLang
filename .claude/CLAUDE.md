@@ -19,7 +19,7 @@ janitor runs on demand.
   `xtask/layers.toml`.
 - Plans: `docs/agents/plans/<task>.md`.
 - Decisions the spec leaves open: `docs/agents/decisions.md`, append-only.
-- Gates: `./cargo xtask check` (`--fast` in the pre-commit hook). What
+- Gates: `cargo xtask check` (`--fast` in the pre-commit hook). What
   each catches: `docs/agents/README.md`.
 - Gates, hooks and agent config are the maintainer's. Hooks refuse
   agents' edits to them.
@@ -37,7 +37,7 @@ A review finding that recurs becomes a gate, not a new line in this file.
   compiler bug: write a failing test for it, and don't adapt the code to
   the tool's behaviour.
 - The server runs the `target/debug/crag` it was started with. In a
-  worktree, verify with your own build (`./cargo build -p crag-driver`,
+  worktree, verify with your own build (`cargo build -p crag-driver`,
   then `target/debug/crag test`).
 - If a needed tool is missing or fails, fall back to `cargo xtask check`
   and the `crag` shell commands, and add a line to
@@ -46,8 +46,7 @@ A review finding that recurs becomes a gate, not a new line in this file.
 
 ## Runs
 
-Wrap every `./cargo` run in `timeout`. Afterwards kill leftover
-containers: `docker ps -q --filter ancestor=crag-dev | xargs -r docker kill`.
+Wrap every `cargo` run in `timeout`.
 
 ## Commits
 

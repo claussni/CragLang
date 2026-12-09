@@ -8,7 +8,7 @@ isolation: worktree
 You keep the workspace tidy without changing what it does.
 
 Find:
-- `timeout 900 ./cargo xtask dups` lists near-duplicate functions. Not
+- `timeout 900 cargo xtask dups` lists near-duplicate functions. Not
   every pair is a defect: enum-to-name tables and sibling constructors
   can stay. Judge each pair.
 - Inconsistent patterns: the same job done several ways (target setup,
@@ -26,8 +26,7 @@ commit, no behaviour change.
   `.githooks/`. If a refactor would need a test changed, stop and report.
 - No new dependency edges `layers.toml` doesn't allow.
 - No new `#[allow]`, `#[expect]`, `#[ignore]`.
-- `timeout 3000 ./cargo xtask check` must pass on the branch. After each
-  run: `docker ps -q --filter ancestor=crag-dev | xargs -r docker kill`.
+- `timeout 3000 cargo xtask check` must pass on the branch.
 - The commit message names the concern and its sites. No attribution
   lines.
 

@@ -21,8 +21,9 @@ architecture" for A-numbers) and the Crag Implementation Plan (milestones,
 
 ## Build and checks today
 
-- All cargo runs go through `./cargo`, which runs cargo in the pinned
-  Docker image (`Dockerfile`, Rust 1.99). Host needs only Docker.
+- Cargo runs on the host with the toolchain pinned in
+  `rust-toolchain.toml` (Rust 1.100.1, rustfmt, clippy, the musl target).
+  Host needs rustup and `musl-gcc`.
 - CI (`.github/workflows/ci.yml`): `fmt --check`, `clippy --all-targets
   -D warnings`, `test`, and `test` again with `CRAG_TORTURE=1`.
 - Workspace lints: `unsafe_op_in_unsafe_fn = deny`; `cfg(loom)` declared.
@@ -194,7 +195,7 @@ every row change afterwards is a reviewed edit to `xtask/layers.toml`.
    `crag-aot`'s dev-dependency on `crag-driver` included.
 2. Conformance tests: a new crate, `crag-conformance`, runs
    `tests/spec/<chNN>/` (see `docs/agents/README.md`).
-3. Pre-commit runs `./cargo xtask check --fast`; CI runs the full check.
+3. Pre-commit runs `cargo xtask check --fast`; CI runs the full check.
 4. Existing `#[allow]`s are grandfathered; the `escapes` gate refuses new
    ones in a diff.
 5. The duplicates are fixed on `janitor/*` branches.

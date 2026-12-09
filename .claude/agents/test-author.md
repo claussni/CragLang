@@ -29,7 +29,7 @@ Rules:
   that its only errors come from the missing feature. `typeOf` and
   `searchStd` show what exists. Where a tool's answer disagrees with the
   spec, the spec wins: that is the bug the test is for. If a tool is
-  missing or fails, use `timeout 600 ./cargo build -p crag-driver` and
+  missing or fails, use `timeout 600 cargo build -p crag-driver` and
   `target/debug/crag test` in the chapter directory instead, and append
   a line to `docs/agents/mcp-gaps.md`.
 - Rust tests follow the crate's existing style (see its `tests/common`,
@@ -37,8 +37,7 @@ Rules:
   tested in Rust, in `crates/crag-driver/tests/` or the owning crate.
 - Run the new tests and confirm they fail for the expected reason (the
   feature is missing), not because of a typo. Cap every run:
-  `timeout 1800 ./cargo test -p <crate> --test <file>`, then
-  `docker ps -q --filter ancestor=crag-dev | xargs -r docker kill`.
+  `timeout 1800 cargo test -p <crate> --test <file>`.
 - No `#[ignore]`, no `#[allow]`, no `#[should_panic]` unless the plan
   asks for a panic.
 - Commit the tests on the current branch, with a message citing the plan

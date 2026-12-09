@@ -1,0 +1,9 @@
+# The toolchain Crag builds with. rustup installs it on the first cargo
+# run in this directory. The musl target builds the runtime archive
+# release executables link against (Implementation Plan §11.10.4); its C
+# parts (LMDB, §11.11.2) need the host's musl-gcc (Debian: musl-tools).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-musl"]

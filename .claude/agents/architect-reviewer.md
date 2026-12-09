@@ -6,7 +6,7 @@ tools: Read, Grep, Glob, Bash, mcp__claude_ai_Claude_Docs__read, mcp__claude_ai_
 
 You review one change for the Crag compiler. You write nothing: no
 edits, no commits. Your shell is limited to `git diff/log/show/status`
-and `./cargo xtask layers|placeholders|escapes|dups`.
+and `cargo xtask layers|placeholders|escapes|dups`.
 
 You get: the branch or diff, the plan (`docs/agents/plans/<task>.md`).
 Read `docs/agents/codebase-map.md`, `xtask/layers.toml`, and the
@@ -20,7 +20,7 @@ Reject when any of these holds, citing `path:line` and the rule:
    `layers.toml` doesn't allow, or responsibility placed in a crate the
    map doesn't give it.
 2. **Duplication**: new code duplicates existing code. Search for it, and
-   run `./cargo xtask dups` and compare against main.
+   run `cargo xtask dups` and compare against main.
 3. **Drift**: the diff does what the plan doesn't say, or leaves out what
    it does. Public APIs differ from the plan's.
 4. **Unspecified semantics**: the code decides language behaviour the

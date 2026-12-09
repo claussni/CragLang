@@ -142,7 +142,7 @@ if PROTECTED_WORDS.search(scan) and WRITES.search(scan):
 if agent == "architect-reviewer":
     allowed = re.compile(
         r"^(git\s+(diff|log|show|status|merge-base|rev-parse|branch|ls-files)\b"
-        r"|(timeout\s+\d+\s+)?\./cargo\s+xtask\s+(layers|placeholders|escapes|dups)\b"
+        r"|(timeout\s+\d+\s+)?cargo\s+xtask\s+(layers|placeholders|escapes|dups)\b"
         r"|cat\b|ls\b|grep\b|rg\b|head\b|tail\b|wc\b|sed\s+-n\b|find\b(?!.*(-delete|-exec)))"
     )
     redirect = re.compile(r"(?<![0-9&])>(?!&|\s*/dev/null)")

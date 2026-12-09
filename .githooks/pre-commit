@@ -3,18 +3,16 @@
 #
 # Runs the fast gates before every commit: layers, placeholders, escapes,
 # the duplication report, fmt and clippy. The test suite runs in CI
-# (`./cargo xtask check`). Enable once per clone:
+# (`cargo xtask check`). Enable once per clone:
 #
 #     git config core.hooksPath .githooks
 #
-# The run is capped at 20 minutes; on timeout the toolchain containers it
-# left are killed, since `timeout` stops only the docker client.
+# The run is capped at 20 minutes.
 root=$(git rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
-timeout 1200 ./cargo xtask check --fast
+timeout 1200 cargo xtask check --fast
 status=$?
 if [ "$status" -eq 124 ]; then
     echo "pre-commit: the gates took longer than 20 minutes" >&2
-    docker ps -q --filter ancestor=crag-dev | xargs -r docker kill >/dev/null
 fi
 exit "$status"
