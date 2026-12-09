@@ -43,36 +43,37 @@ The documents live as Claude Docs documents and are edited there.
 
 ## Build
 
-The toolchain is pinned in `Dockerfile` (Rust 1.99 with rustfmt and clippy).
-The `./cargo` wrapper builds that image on first use and runs cargo inside it,
-so only Docker is needed on the host.
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.1 with rustfmt,
+clippy and the `x86_64-unknown-linux-musl` target); rustup installs it on the
+first cargo run. The runtime archive holds C code, so the host also needs a
+musl C compiler, `musl-gcc` (Debian and Ubuntu: `apt install musl-tools`).
 
-    ./cargo build
-    ./cargo test
-    ./cargo clippy --all-targets
-    ./cargo fmt
+    cargo build
+    cargo test
+    cargo clippy --all-targets
+    cargo fmt
 
 Three settings stress the runtime: `CRAG_TORTURE=1` moves a fiber's stack
 at every stack check, `CRAG_JITTER=<seed>` adds random delays at every
 suspension point and wake, and the loom models check the lock-free parts
 under every interleaving that matters:
 
-    CRAG_TORTURE=1 ./cargo test
-    CRAG_JITTER=7 ./cargo test
+    CRAG_TORTURE=1 cargo test
+    CRAG_JITTER=7 cargo test
     RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom \
-        ./cargo test -p crag-runtime --release --lib loom_model
+        cargo test -p crag-runtime --release --lib loom_model
 
 The eval fuzz run feeds random programs — loops, deep recursion, large
 allocations, trapping arithmetic — through the agent server's `eval`;
 each must end in a structured outcome and leave the session answering.
 It runs 24 programs with the suite; more, or another sequence:
 
-    CRAG_FUZZ=200 CRAG_FUZZ_SEED=7 ./cargo test -p crag-driver --test eval_fuzz
+    CRAG_FUZZ=200 CRAG_FUZZ_SEED=7 cargo test -p crag-driver --test eval_fuzz
 
 `CRAG_OPT=1` compiles in the optimizing tier, with the MIR optimizer's
 passes and Cranelift's speed setting:
 
-    CRAG_OPT=1 ./cargo test
+    CRAG_OPT=1 cargo test
 
 Otherwise `crag run`, `crag test`, the REPL and the app the UI runs
 compile in the baseline tier and swap a function for optimized code once
@@ -80,25 +81,25 @@ it counted 10,000 calls and loop iterations; a breakpoint sends it back.
 `CRAG_HOT` sets that count; `CRAG_HOT=1` optimizes nearly everything that
 runs for more than a few milliseconds, and `CRAG_HOT=0` never optimizes:
 
-    CRAG_HOT=1 ./cargo test
+    CRAG_HOT=1 cargo test
 
 Release executables link the program's object with the runtime archive,
 `crag-rt` built for `x86_64-unknown-linux-musl`, statically and with the
 Rust toolchain's lld. The tests of `crag-aot` build the archive first;
 by hand:
 
-    ./cargo build -p crag-rt --release --target x86_64-unknown-linux-musl
+    cargo build -p crag-rt --release --target x86_64-unknown-linux-musl
 
 A program that runs received code with `run` of `std.transport` links
 with the archive that also holds the receiver, the compiler's front end
 and code generator, built by itself so that its features stay its own:
 
-    ./cargo build -p crag-rt-receive --release --target x86_64-unknown-linux-musl
+    cargo build -p crag-rt-receive --release --target x86_64-unknown-linux-musl
 
 The `crag` command works on the project in the current directory, a
 directory with a `package.crag` naming the package and its `main` module:
 
-    ./cargo build -p crag-driver
+    cargo build -p crag-driver
     cd my-project
     /path/to/target/debug/crag run [argument...]
     /path/to/target/debug/crag test [filter]

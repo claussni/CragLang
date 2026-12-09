@@ -24,7 +24,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crag_aot::{MAIN, Target, emit_object, link, receiving_archive, runtime_archive};
+use crag_aot::{MAIN, Target, emit_object, link};
 use crag_driver::{Project, check, main_instance};
 
 /// How long a build of the archive, or a run of an executable, may take.
@@ -75,31 +75,27 @@ fn main() {
 /// The runtime archive, built once for all the tests of this file.
 fn archive() -> PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT
-        .get_or_init(|| build_archive("crag-rt", runtime_archive))
-        .clone()
+    BUILT.get_or_init(|| build_archive("crag-rt")).clone()
 }
 
 /// The runtime archive with the receiver of code, built once.
 fn receiving() -> PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT
-        .get_or_init(|| build_archive("crag-rt-receive", receiving_archive))
+        .get_or_init(|| build_archive("crag-rt-receive"))
         .clone()
 }
 
 /// Builds the archive of a package for the host's target, by itself, so
-/// that no other package's features join its own.
-fn build_archive(
-    package: &str,
-    find: fn(Target) -> Result<PathBuf, crag_aot::LinkError>,
-) -> PathBuf {
-    let target = Target::host();
+/// that no other package's features join its own. Cargo reports where it
+/// put the archive.
+fn build_archive(package: &str) -> PathBuf {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut cargo = Command::new(env!("CARGO"));
     cargo
-        .args(["build", "--quiet", "-p", package, "--release", "--target"])
-        .arg(target.triple())
+        .args(["build", "--quiet", "-p", package, "--release"])
+        .args(["--message-format", "json-render-diagnostics", "--target"])
+        .arg(Target::host().triple())
         .current_dir(workspace);
     let out = run(cargo, BUILD_LIMIT);
     assert!(
@@ -107,7 +103,15 @@ fn build_archive(
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    find(target).unwrap()
+    let name = format!("lib{}.a", package.replace('-', "_"));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .flat_map(|message| message["filenames"].as_array().cloned().unwrap_or_default())
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .find(|file| file.file_name().is_some_and(|f| f == name.as_str()))
+        .unwrap_or_else(|| panic!("cargo built no {name}"))
 }
 
 /// Runs a command to its end within `limit`, killing it after.

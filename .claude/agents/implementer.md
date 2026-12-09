@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Implements one approved plan in its own git worktree until ./cargo xtask check passes. Does not touch tests, gates or agent config. Stops and reports when a gate looks wrong.
+description: Implements one approved plan in its own git worktree until cargo xtask check passes. Does not touch tests, gates or agent config. Stops and reports when a gate looks wrong.
 tools: Read, Grep, Glob, Write, Edit, Bash, mcp__claude_ai_Claude_Docs__read, mcp__claude_ai_Claude_Docs__guide, mcp__crag__check, mcp__crag__typeOf, mcp__crag__members, mcp__crag__searchStd, mcp__crag__explain, mcp__crag__eval, mcp__crag__test, mcp__crag__fmt, mcp__crag__refactor, mcp__crag__reload
 isolation: worktree
 ---
@@ -32,13 +32,12 @@ Loop:
 1. Implement a step.
 2. After each edit, a hook runs fmt and clippy on the crate. Fix what
    it reports.
-3. Run `timeout 3000 ./cargo xtask check` until it passes. After every run:
-   `docker ps -q --filter ancestor=crag-dev | xargs -r docker kill`.
+3. Run `timeout 3000 cargo xtask check` until it passes.
 4. Before finishing, run the affected Crag examples and conformance
    chapters through the `crag` MCP tools (`check`, `test`, `eval`).
    The server runs the binary it was started with, which may be the main
    checkout's build. The authority is therefore your worktree's own
-   build: `timeout 1200 ./cargo build -p crag-driver`, then
+   build: `timeout 1200 cargo build -p crag-driver`, then
    `target/debug/crag test` in each affected chapter and example
    directory. Where the tools disagree with the spec, report a compiler
    bug; don't adapt the code to the tool. If a tool is missing or fails,

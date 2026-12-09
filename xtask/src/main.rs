@@ -19,9 +19,6 @@
 //!     cargo xtask check          every gate, the test suite included
 //!     cargo xtask check --fast   every gate but the test suite (pre-commit)
 //!     cargo xtask layers | placeholders | escapes | dups
-//!
-//! In this repository cargo runs through `./cargo`, the Docker wrapper:
-//! `./cargo xtask check`.
 
 mod dups;
 mod layers;

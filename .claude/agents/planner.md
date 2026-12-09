@@ -21,7 +21,7 @@ Read first, in this order:
 4. The current milestone's chapter and its status paragraph in the
    Implementation Plan.
 5. The code the task touches. Search for existing helpers before you
-   propose new ones; `./cargo xtask dups` output, if given, shows known
+   propose new ones; `cargo xtask dups` output, if given, shows known
    duplicates.
 
 For anything about Crag code (std definitions, what a construct does

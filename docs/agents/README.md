@@ -33,11 +33,10 @@
 | `xtask/layers.toml` | The approved crate graph | maintainer only |
 | `tests/spec/<chapter>/` | Conformance programs | test-author |
 
-## Gates: `./cargo xtask check`
+## Gates: `cargo xtask check`
 
-All cargo runs go through `./cargo` (Docker). Wrap long runs in
-`timeout`, and afterwards kill leftover containers:
-`docker ps -q --filter ancestor=crag-dev | xargs -r docker kill`.
+Cargo runs on the host, with the toolchain pinned in
+`rust-toolchain.toml`. Wrap long runs in `timeout`.
 
 | Gate | Fails on |
 | --- | --- |
@@ -49,10 +48,10 @@ All cargo runs go through `./cargo` (Docker). Wrap long runs in
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings`. |
 | `test` | `cargo test --workspace`, including the conformance suite. Skipped with `--fast`, and skipped when an earlier gate failed. |
 
-- `./cargo xtask check --fast` runs from the pre-commit hook
+- `cargo xtask check --fast` runs from the pre-commit hook
   (`.githooks/pre-commit`; enable with `git config core.hooksPath .githooks`).
 - CI runs the full check, then the suite again with `CRAG_TORTURE=1`.
-- Single gates: `./cargo xtask layers|placeholders|escapes|dups`.
+- Single gates: `cargo xtask layers|placeholders|escapes|dups`.
 
 ## Conformance tests
 

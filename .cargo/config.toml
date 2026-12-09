@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# LMDB (crag-dur, Implementation Plan §11.11.2) is C, so the runtime
+# archive's musl build needs a musl C compiler.
+[env]
+CC_x86_64_unknown_linux_musl = "musl-gcc"

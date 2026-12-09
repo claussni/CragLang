@@ -22,8 +22,9 @@
 //! its `bin`: `lib/crag/bin/ld.lld`, and `lib/crag/<target>/` with the
 //! archive, `crt1.o`, `crti.o`, `crtbegin.o`, `crtend.o`, `crtn.o`,
 //! `libc.a` and `libunwind.a`. `CRAG_TOOLCHAIN` names another such
-//! `lib/crag`. A toolchain built from source with cargo finds the archive
-//! in its target directory, `<target>/release/libcrag_rt.a`, built by
+//! `lib/crag`. The `crag` command built from source with cargo finds the
+//! archive in the target directory it is in,
+//! `<target>/release/libcrag_rt.a`, built by
 //! `cargo build -p crag-rt --release --target <target>`, and takes the
 //! linker, `rust-lld`, and the musl target's start files and C library
 //! from the Rust toolchain.
@@ -137,7 +138,7 @@ fn shipped_dir() -> Option<PathBuf> {
 }
 
 /// The runtime archive for the target: the shipped one, or the one cargo
-/// built into the target directory the running executable is in.
+/// built into the target directory of the running `crag` command.
 pub fn runtime_archive(target: Target) -> Result<PathBuf, LinkError> {
     find_archive(target, ARCHIVE, "crag-rt")
 }
@@ -158,12 +159,12 @@ fn find_archive(target: Target, name: &str, package: &str) -> Result<PathBuf, Li
         }
     }
     let exe = std::env::current_exe().map_err(|e| LinkError(e.to_string()))?;
-    // `target/<profile>/crag`, or a test's `target/<profile>/deps/`.
-    exe.ancestors()
-        .skip(1)
-        .take(3)
+    // Cargo puts the command at `<target>/<profile>/crag`. Nothing else
+    // of the target directory's layout is relied on.
+    exe.parent()
+        .and_then(Path::parent)
         .map(|dir| dir.join(triple).join("release").join(name))
-        .find(|archive| archive.is_file())
+        .filter(|archive| archive.is_file())
         .ok_or_else(|| {
             LinkError(format!(
                 "no runtime archive {name} for {triple}; build it with \
