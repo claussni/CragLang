@@ -18,6 +18,7 @@
 //! inside this module.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crag_abi::{
     CELL_STATE_OFFSET, FRAME_BUDGET, FUEL_OFFSET, HandlerKind, InlinedRange, NO_POSITION,
@@ -96,6 +97,16 @@ pub fn target_for(triple: &str) -> Result<Target, UnknownTarget> {
         baseline: build_isa(triple, "none")?,
         speed: build_isa(triple, "speed")?,
     })
+}
+
+/// The triple of the machine this process runs on: x86_64 Linux, the only
+/// host the toolchain supports.
+pub const HOST_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+/// The target of code generated for this process: the host's.
+pub fn host_target() -> &'static Target {
+    static HOST: OnceLock<Target> = OnceLock::new();
+    HOST.get_or_init(|| target_for(HOST_TRIPLE).expect("the host is supported"))
 }
 
 fn build_isa(triple: &str, opt_level: &str) -> Result<OwnedTargetIsa, UnknownTarget> {

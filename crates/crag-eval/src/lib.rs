@@ -45,11 +45,11 @@
 extern crate crag_db as salsa;
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crag_abi::{CELL_FULL, CELL_VALUE_OFFSET, Frame, FuncId, RuntimeFn, Shapes, SlotKey, TrapKind};
 use crag_backend::{Layout, code, field_words, func_id, layout, shapes, type_index};
-use crag_codegen::{CodegenSettings, OptLevel, Target, compile_entry_stub, target_for};
+use crag_codegen::{CodegenSettings, compile_entry_stub};
 use crag_db::{Db, catch_cancelled, check_cancelled};
 use crag_hir::{ItemId, ItemKind, ModuleId, Owner, Program, embed_content};
 use crag_loader::{CodeArena, SymbolTable, load, load_group};
@@ -214,12 +214,6 @@ unsafe fn embed_error(db: &dyn Db, program: Program, ptr: u64) -> Option<EvalErr
         line: number("line"),
         column: number("column"),
     })
-}
-
-/// The host's target.
-fn host() -> &'static Target {
-    static HOST: OnceLock<Target> = OnceLock::new();
-    HOST.get_or_init(|| target_for("x86_64-unknown-linux-gnu").expect("the host is supported"))
 }
 
 /// The metered code of what a value reaches, loaded, with a worker to run
@@ -447,12 +441,7 @@ impl<'db> Evaluation<'db> {
         returns: u32,
         meter: Meter,
     ) -> Result<Vec<u64>, EvalError> {
-        let settings = CodegenSettings {
-            target: host().clone(),
-            opt: OptLevel::None,
-            metered: false,
-            profile: None,
-        };
+        let settings = CodegenSettings::stub();
         let stub =
             compile_entry_stub(args.len() as u32, returns, &settings).expect("the stub compiles");
         let stub = load(&mut self.arena, &self.symbols, &stub).expect("the stub loads");

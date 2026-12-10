@@ -32,7 +32,6 @@ use crag_types::Ty;
 
 use crate::exec::{
     Compiled, Function, Sources, bundle, compile, constants, entry_stubs, receives, report,
-    stub_settings,
 };
 use crate::project::Project;
 use crate::tier::{Hot, tiers_up};
@@ -89,7 +88,7 @@ impl Scratch {
         Ok(Scratch {
             program: command.program.clone(),
             session: Session::start(command)?,
-            settings: stub_settings().map_err(io::Error::other)?,
+            settings: CodegenSettings::stub(),
             scratch: Shipped::default(),
             app: Shipped::default(),
             constants: 0,

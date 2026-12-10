@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use crag_abi::{Frame, FuncId, Shapes, SlotKey, TrapKind, TypeDescriptor};
 use crag_backend::{code, func_id, shapes};
-use crag_codegen::{CodeObject, CodegenSettings, OptLevel, compile_entry_stub, target_for};
+use crag_codegen::{CodeObject, CodegenSettings, compile_entry_stub};
 use crag_eval::{EvalSite, const_eval};
 use crag_hir::{ItemId, ModuleId, Owner};
 use crag_mir::{Entry, InstanceKey, Tier, collect_instances, mir};
@@ -288,16 +288,6 @@ pub fn compile<'a>(
     Ok(compiled)
 }
 
-/// The settings entry stubs are compiled with: the host's target.
-pub fn stub_settings() -> Result<CodegenSettings, String> {
-    Ok(CodegenSettings {
-        target: target_for("x86_64-unknown-linux-gnu").map_err(|e| e.to_string())?,
-        opt: OptLevel::None,
-        metered: false,
-        profile: None,
-    })
-}
-
 /// Where reports show a module's source.
 pub trait Sources {
     /// The label of the text a position of the module is in, the text, and
@@ -415,7 +405,7 @@ impl<'a> Image<'a> {
     /// an image, with the values the compiler computed in their cells.
     pub fn build(project: &'a Project, roots: &[InstanceKey<'a>]) -> Result<Image<'a>, String> {
         let compiled = compile(project, roots)?;
-        let stubs = entry_stubs(&stub_settings()?, &compiled, roots)?;
+        let stubs = entry_stubs(&CodegenSettings::stub(), &compiled, roots)?;
         let fills = constants(project, &compiled.values);
         let constants = fills.len();
         let mut image =

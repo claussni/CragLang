@@ -40,7 +40,9 @@ pub use crag_abi::{
 pub use lir::{
     BinOp, Block, BlockId, CallTarget, Cond, Inst, LirFunction, OverflowOp, Term, UnOp, VReg,
 };
-pub use lower::{Target, UnknownTarget, compile, compile_entry_stub, target_for};
+pub use lower::{
+    HOST_TRIPLE, Target, UnknownTarget, compile, compile_entry_stub, host_target, target_for,
+};
 
 /// How much the backend optimizes (Compiler Architecture §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +63,19 @@ pub struct CodegenSettings {
     /// Baseline code of a Crag function: the function whose profile cell
     /// it counts calls and back-edges in (`crag_abi::profile_cell`).
     pub profile: Option<FuncId>,
+}
+
+impl CodegenSettings {
+    /// The settings entry stubs are compiled with: the host's target, the
+    /// baseline tier, unmetered.
+    pub fn stub() -> CodegenSettings {
+        CodegenSettings {
+            target: host_target().clone(),
+            opt: OptLevel::None,
+            metered: false,
+            profile: None,
+        }
+    }
 }
 
 #[derive(Debug)]

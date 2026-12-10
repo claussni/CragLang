@@ -54,7 +54,7 @@ use std::sync::OnceLock;
 
 use crag_abi::{SlotKey, TypeDescriptor};
 
-use crag_codegen::{CodeObject, CodegenSettings, OptLevel, Target, compile, target_for};
+use crag_codegen::{CodeObject, CodegenSettings, OptLevel, compile};
 use crag_db::Db;
 use crag_hir::{Owner, Program};
 use crag_mir::{Entry, InstanceKey, Tier, mir};
@@ -122,8 +122,11 @@ fn compile_cached(
         return compile(lir, settings).map_err(|e| e.to_string());
     };
     let text = format!(
-        "{HOST_TRIPLE} {:?} {} {:?}\n{lir:?}",
-        settings.opt, settings.metered, settings.profile
+        "{} {:?} {} {:?}\n{lir:?}",
+        crag_codegen::HOST_TRIPLE,
+        settings.opt,
+        settings.metered,
+        settings.profile
     );
     let Some((input, ids)) = canonical(&text) else {
         return compile(lir, settings).map_err(|e| e.to_string());
@@ -199,14 +202,6 @@ fn renumber(object: &mut CodeObject, map: impl Fn(u32) -> Option<u32>) -> Option
         }
     }
     Some(())
-}
-
-const HOST_TRIPLE: &str = "x86_64-unknown-linux-gnu";
-
-/// The target code is generated for: the host's.
-fn host() -> &'static Target {
-    static HOST: OnceLock<Target> = OnceLock::new();
-    HOST.get_or_init(|| target_for(HOST_TRIPLE).expect("the host is supported"))
 }
 
 /// The slot of an instance: its function id and its signature.
@@ -373,7 +368,7 @@ pub fn code<'db>(
     let direct = tier == Tier::Release;
     let lowered = lower_to_lir(db, program, instance, &body, cell, direct);
     let settings = CodegenSettings {
-        target: host().clone(),
+        target: crag_codegen::host_target().clone(),
         opt: match tier {
             Tier::Optimizing | Tier::Hot | Tier::Release => OptLevel::Speed,
             Tier::Baseline | Tier::Metered => OptLevel::None,
