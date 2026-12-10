@@ -291,15 +291,23 @@ fn locate(name: &str, registries: &[Registry]) -> Result<String, String> {
     }
 }
 
-/// The manifest of a package folder.
+/// The manifest of a package folder. Its errors name the manifest by its
+/// path.
 pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
+    let shown = dir.join("package.crag").display().to_string();
+    read_manifest_as(dir, &shown)
+}
+
+/// The manifest of a package folder, its parse errors naming the manifest
+/// as `shown`: the path, or `package.crag` in the project's own folder.
+pub fn read_manifest_as(dir: &Path, shown: &str) -> Result<Manifest, String> {
     let file = dir.join("package.crag");
     let text =
         fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     Manifest::parse(&text).map_err(|errors| {
         let lines: Vec<String> = errors
             .iter()
-            .map(|e| format!("{}:{}: {}", file.display(), e.line, e.message))
+            .map(|e| format!("{shown}:{}: {}", e.line, e.message))
             .collect();
         lines.join("\n")
     })
