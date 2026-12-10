@@ -64,7 +64,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crag_abi::{CodeObject, FuncId, RuntimeFn, Shapes, SlotKey, TypeDescriptor, profile_cell};
+use crag_abi::{CodeObject, FuncId, Shapes, SlotKey, TypeDescriptor, profile_cell};
 use crag_loader::{CodeAddr, CodeArena, SymbolTable, load, publish, restore, stage_group};
 use crag_runtime::{
     CodeMap, Fiber, FiberConfig, FiberState, PrintLimits, Scheduler, SchedulerConfig, Types,
@@ -163,10 +163,7 @@ struct App {
 
 impl Image {
     pub fn new() -> io::Result<Image> {
-        let mut symbols = SymbolTable::new();
-        for func in RuntimeFn::ALL {
-            symbols.define_runtime(func, crag_runtime::runtime_fn_addr(func));
-        }
+        let symbols = SymbolTable::with_runtime(crag_runtime::runtime_fn_addr);
         Ok(Image {
             arena: CodeArena::new(ARENA)?,
             symbols,

@@ -47,7 +47,7 @@ extern crate crag_db as salsa;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crag_abi::{CELL_FULL, CELL_VALUE_OFFSET, Frame, FuncId, RuntimeFn, Shapes, SlotKey, TrapKind};
+use crag_abi::{CELL_FULL, CELL_VALUE_OFFSET, Frame, FuncId, Shapes, SlotKey, TrapKind};
 use crag_backend::{Layout, code, field_words, func_id, layout, shapes, type_index};
 use crag_codegen::{CodegenSettings, compile_entry_stub};
 use crag_db::{Db, catch_cancelled, check_cancelled};
@@ -275,10 +275,7 @@ impl<'db> Evaluation<'db> {
         }
         let io = |e: std::io::Error| format!("no memory for its code: {e}");
         let mut arena = CodeArena::new(16 << 20).map_err(io)?;
-        let mut symbols = SymbolTable::new();
-        for func in RuntimeFn::ALL {
-            symbols.define_runtime(func, crag_runtime::runtime_fn_addr(func));
-        }
+        let mut symbols = SymbolTable::with_runtime(crag_runtime::runtime_fn_addr);
         let entries = load_group(&mut arena, &mut symbols, &objects)
             .map_err(|e| format!("its code does not load: {e:?}"))?;
         let mut map = CodeMap::new();

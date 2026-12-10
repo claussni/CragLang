@@ -77,7 +77,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
-use crag_abi::{CodeObject, FuncId, RelocTarget, RuntimeFn, Shapes, TypeDescriptor};
+use crag_abi::{CodeObject, FuncId, RelocTarget, Shapes, TypeDescriptor};
 use crag_backend::tree::decode_transport;
 use crag_backend::{code, func_id, shapes};
 use crag_codegen::{CodegenSettings, compile_entry_stub};
@@ -320,10 +320,7 @@ impl Store {
         let (mut db, program) = bundle.open();
         let slot = Slot::new(&mut db, program);
         let arena = CodeArena::new(ARENA)?;
-        let mut symbols = SymbolTable::new();
-        for func in RuntimeFn::ALL {
-            symbols.define_runtime(func, crag_runtime::runtime_fn_addr(func));
-        }
+        let symbols = SymbolTable::with_runtime(crag_runtime::runtime_fn_addr);
         Ok(Store {
             db,
             program,
