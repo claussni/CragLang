@@ -21,9 +21,11 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn watchdog() {
     common::watchdog(120, "the example tests hung");
@@ -40,8 +42,8 @@ fn home(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("crag-examples-{name}-{}", std::process::id()))
 }
 
-fn crag(name: &str, args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_crag"))
+fn spawn(name: &str, args: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_crag"))
         .args(args)
         .current_dir(example(name))
         .env("CRAG_HOME", home(name))
@@ -49,7 +51,11 @@ fn crag(name: &str, args: &[&str], stdin: &str) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+fn crag(name: &str, args: &[&str], stdin: &str) -> Output {
+    let mut child = spawn(name, args);
     child
         .stdin
         .take()
@@ -122,11 +128,35 @@ fn web_fetches_from_a_local_server() {
 #[test]
 fn the_repl_shows_what_programs_print_in_order() {
     watchdog();
-    let input =
-        "import std.io\nimport hello.main\nprintLine(greeting(\"Ada\"))\n1 + 2\n:start\n:stop\n";
-    let out = crag("hello", &[], input);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let shown = stdout(&out);
+    let mut child = spawn("hello", &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let shown = Arc::new(Mutex::new(String::new()));
+    let reader = {
+        let shown = shown.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = stdout.read(&mut buf) {
+                *shown.lock().unwrap() += &String::from_utf8_lossy(&buf[..n]);
+            }
+        })
+    };
+    stdin
+        .write_all(
+            b"import std.io\nimport hello.main\nprintLine(greeting(\"Ada\"))\n1 + 2\n:start\n",
+        )
+        .unwrap();
+    // The app prints when it gets to it, and the REPL shows that at its
+    // next prompt: ask how the app is doing until it has finished.
+    while !shown.lock().unwrap().contains("the app finished\n") {
+        stdin.write_all(b":status\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let shown = shown.lock().unwrap().clone();
+    assert_eq!(status.code(), Some(0), "{shown}");
     let ada = shown.find("Hello, Ada!\n").expect(&shown);
     let three = shown.find("3\n").expect(&shown);
     let app = shown.find("Hello, world!\n").expect(&shown);
