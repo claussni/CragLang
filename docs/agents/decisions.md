@@ -710,3 +710,104 @@ Format:
   where it was one; the rules of Chapter 23 go on applying to it.
 - By: the session, 2026-12-23, wording of its own recommendation; for
   the maintainer to confirm with rulings 6 to 9.
+
+## 2026-12-23: Building rulings 10 to 12 of Chapter 23 (structure)
+- Context: plan `resource-forms`, fourth round: "Chapter 23, closing by
+  restriction (rulings 10 to 12)", its clarification, and the plain
+  fixes recorded with them. It replaces item 4 of "Building the Chapter
+  23 rulings (structure)" (bound fitting is now nominal) and the last
+  sentences of its items 5 and 7 where said; the rest stands.
+- Decision:
+  1. Ruling 10, widening, is in the relation itself:
+     `relate::is_subtype` lets a declared resource type take a step
+     only to a resource type. It does not fit an open record type
+     (§3.8.1) and does not follow a parent that is no resource type, so
+     overload resolution, lifted calls, bounds, slot filling, narrowing
+     and absorption all refuse the conversion without a rule of their
+     own. Consequences: `Res | (n: Int, ..)` is a union of two members
+     (it was E0409, absorbed); a candidate over open records is not
+     viable for a resource argument. The diagnostic is found
+     afterwards: `relate::widened_resource` asks the relation once more
+     without the rule, and where that alone makes the value fit, a
+     mismatch (E0301), a named bound that does not fit (E0501) and a
+     call no candidate takes (E0303) are reported as E0661
+     (`resource::widenings`, one pass over the errors of a body, and
+     `Infer::widened_argument` where a call has no candidate). A type
+     parameter is not asked whether it is a resource type inside the
+     relation: its bounds are lowered with the relation, which would be
+     a cycle, and a parameter with a named bound takes no resource type
+     anyway (ruling 11).
+  2. Ruling 10, parents: E0678 is reported on a type that declares a
+     resource form in its own `is` clause and has a parent, of any
+     kind, that is no resource type: a named type, an alias of one, an
+     anonymous record, a type parameter, `Error`, `Signal`.
+  3. Ruling 11, what "any other bound" is (`resource::other_bound`): a
+     named type as the bound; an ordinary form whose arguments mention
+     the parameter at any depth (`Keeper[T]`, `Pairs[T, Int]`,
+     `Peeks[Ext[T]]`), also one a resource form requires in its `where`
+     clause, and a bound alias (§4.2), which is an ordinary form even
+     when it requires resource forms only; a union of forms that
+     mentions the parameter. A marker requirement (`where T is
+     Immediate`) is not counted: §4.2 calls it a requirement, brackets
+     "take forms and named types only", and no function receives a
+     value through it. The maintainer may want this confirmed.
+  4. Ruling 12 is in `generic::fit_slots`, which bounds, `where`
+     clauses and unions of forms all go through: a resource form asks
+     first that its type argument declares it (`resource::declares`:
+     its own `is` clause, a parent's, or a type parameter the form
+     bounds), else E0679 (`FitError::NotDeclared`). In addition the
+     function that fills a slot of a resource form is the type's own,
+     the one §23.2 rule 3 has it define in its module, or a slot of the
+     generic caller; when the lookup at the call finds another function
+     (the type's `close` is not visible there and a generic `close` of
+     the calling module is), the bound does not hold and the error is
+     E0502. The ruling does not spell this out; without it a generic
+     owner released through a function that is no consume function.
+     The maintainer may want this confirmed.
+  5. What a consume function is (`resource::defines`,
+     `resource::consumed_by`): the function in the type's module with
+     the name of a consume function of a form of the type, that takes
+     the type first and has the parameters the form's function has,
+     each fitting with the type for the form's parameter. E0668 asks
+     the same question, so an overload with other parameters no longer
+     counts as the form's function there either.
+  6. A call on the binding (`Infer::binding_call`): whether it is
+     resolved on the resource is decided by a selection among the
+     functions of its name with the receiver as the resource and the
+     arguments not yet typed (`consume_call`); it is, when that comes
+     down to consume functions only. After the call is resolved with
+     its arguments typed, it is recorded as a consume call only when
+     its callee is a consume function or a consume slot
+     (`resource::consume_callee`, which the release walk uses too);
+     when it came to a borrowing function instead, it is E0675.
+     Otherwise the call is resolved on the cell (ruling 2). So of a
+     consume function `close(r: Res)` and a function `close(c:
+     Ext[Res])` with the same arguments, the method form `r.close()` is
+     the release.
+  7. Holders (ruling 3). The walk keeps the bindings whose scope has
+     ended with the consume function that released them
+     (`Walk::ended`); a holder of one is dead. The bindings of a
+     `let … else` pattern and of its `else` name, of a `case` arm's
+     pattern and of a `for` pattern hold what their value, subject or
+     iterable holds. The body of an outermost loop is walked twice, the
+     first time only for the holders it makes and the scopes that end
+     in it (`Walk::rehearse`, its errors dropped), so that a use at the
+     top of the body sees what an earlier pass left. A closure body is
+     not walked twice: a closure cannot assign a captured `var`
+     (E0210).
+  8. `resource_forms` and `resource_type` have cycle results (no forms,
+     no resource type): subtyping asks them while a type's parent is
+     lowered. `bounding_forms` takes the parameter's index and is the
+     one place that says which resource forms bound a type parameter.
+- Alternatives: 1: an error where each expression form converts
+  (rejected by the maintainer's choice of this round; overloads and
+  slot filling would still take the conversion); recording the
+  conversion where `Infer::fits` accepts it (rejected: `fits` is asked
+  for candidates that are then not chosen). 4: filling the slot with
+  the type's own function whether it is visible or not (rejected: it
+  would call a function the calling module cannot name). 6: typing the
+  arguments twice, on the resource and on the cell (rejected: errors
+  and recorded callees would double). 7: collecting the loop's holders
+  by a scan of its assignments (rejected: it repeats `holds` without
+  the bindings the walk knows).
+- By: implementer, 2026-12-23

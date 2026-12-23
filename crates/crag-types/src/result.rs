@@ -700,11 +700,29 @@ pub enum ErrorKind<'db> {
         function: ItemId<'db>,
         param: Name<'db>,
         arg: Ty<'db>,
+        /// A bound of the parameter that is no resource form, as source
+        /// writes it (ruling 11 of 2026-12-23).
+        other: Option<String>,
     },
     /// An `ext` initializer whose type has more than one resource member
     /// (ruling 5 of 2026-12-23; §23.3.1).
     ExtInitializerResources {
         resources: Vec<Ty<'db>>,
+    },
+    /// A value of the resource type `ty`, alone or inside `found`, where
+    /// a type is expected that it fits only as a plain record: the value
+    /// would leave the resource types (ruling 10 of 2026-12-23; §23.3.3
+    /// rule 1).
+    ResourceWidened {
+        ty: Ty<'db>,
+        found: Ty<'db>,
+        expected: Ty<'db>,
+    },
+    /// A resource type declared with a parent that is no resource type
+    /// (ruling 10 of 2026-12-23).
+    ResourceParent {
+        ty: Ty<'db>,
+        parent: Ty<'db>,
     },
     /// Something core inference does not handle yet; later milestones of
     /// the Implementation Plan add it.
@@ -835,6 +853,8 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::ResourceBindingCall { .. } => crag_diag::RESOURCE_BINDING_CALL,
             ErrorKind::ResourceTypeArgument { .. } => crag_diag::RESOURCE_TYPE_ARGUMENT,
             ErrorKind::ExtInitializerResources { .. } => crag_diag::EXT_INITIALIZER_RESOURCES,
+            ErrorKind::ResourceWidened { .. } => crag_diag::RESOURCE_ESCAPE,
+            ErrorKind::ResourceParent { .. } => crag_diag::RESOURCE_PARENT,
             ErrorKind::Unsupported { .. } => crag_diag::UNSUPPORTED,
         }
     }
@@ -1393,10 +1413,24 @@ impl<'db> ErrorKind<'db> {
                 function,
                 param,
                 arg,
+                other: None,
             } => format!(
                 "the type parameter `{0}` of `{1}` takes {2}, which holds a resource, only when \
                  a resource form bounds it, as `{0}: Closable`: `{1}` could hand the resource \
                  out",
+                name(param),
+                item(function),
+                arg.display(db)
+            ),
+            ErrorKind::ResourceTypeArgument {
+                function,
+                param,
+                arg,
+                other: Some(other),
+            } => format!(
+                "the type parameter `{0}` of `{1}` takes {2}, which holds a resource, only when \
+                 resource forms alone bound it: {other} is no resource form, and what fits it \
+                 would get the resource as a plain value",
                 name(param),
                 item(function),
                 arg.display(db)
@@ -1409,6 +1443,29 @@ impl<'db> ErrorKind<'db> {
                     resources.join(" or ")
                 )
             }
+            ErrorKind::ResourceWidened {
+                ty,
+                found,
+                expected,
+            } => {
+                let inside = if found == ty {
+                    String::new()
+                } else {
+                    format!(", in {}", found.display(db))
+                };
+                format!(
+                    "this {}{inside} is a resource and does not become {}, which is no \
+                     resource type: as a plain value it would outlive its call",
+                    ty.display(db),
+                    expected.display(db)
+                )
+            }
+            ErrorKind::ResourceParent { ty, parent } => format!(
+                "the resource type {} has the parent {}, which is no resource type; a \
+                 resource type spreads only resource types",
+                ty.display(db),
+                parent.display(db)
+            ),
             ErrorKind::Unsupported(what) => format!("{what} are not supported yet"),
         }
     }

@@ -41,6 +41,7 @@ use crate::group::result_type;
 use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
+use crate::resource::{declares, own_function, resource_form};
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
 
@@ -227,6 +228,10 @@ pub enum FitError<'db> {
         arg: Ty<'db>,
         bound: MarkerBound,
     },
+    /// A type does not declare the resource form that bounds its
+    /// parameter: such a form is fitted by declaring it, not by having
+    /// its functions (§23.2 rule 2; ruling 12 of 2026-12-23).
+    NotDeclared { bound: FormBound<'db>, ty: Ty<'db> },
 }
 
 impl<'db> FitError<'db> {
@@ -240,6 +245,7 @@ impl<'db> FitError<'db> {
             FitError::NotSolid { .. } => crag_diag::PARAM_NOT_SOLID,
             FitError::NotStorable { .. } => crag_diag::PARAM_NOT_STORABLE,
             FitError::Marker { .. } => crag_diag::MARKER_NOT_MET,
+            FitError::NotDeclared { .. } => crag_diag::RESOURCE_FORM_NOT_DECLARED,
         }
     }
 
@@ -294,6 +300,13 @@ impl<'db> FitError<'db> {
                 "the requirement `{}` does not hold for {}",
                 bound.display(param.text(db)),
                 arg.display(db)
+            ),
+            FitError::NotDeclared { bound, ty } => format!(
+                "{} does not hold: `{}` is a resource form, which a type fits only by \
+                 declaring it with `is`, and {} does not; defining the functions is not enough",
+                bound.display(db),
+                bound.form.name(db).text(db),
+                ty.display(db)
             ),
         }
     }
@@ -821,7 +834,8 @@ fn fits<'db>(
     Ok(())
 }
 
-/// The fillings of a form bound's own functions.
+/// The fillings of a form bound's own functions. A resource form asks
+/// first that its type declares it.
 fn fit_slots<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -829,6 +843,26 @@ fn fit_slots<'db>(
     at: CallSite<'db>,
     depth: u32,
 ) -> Result<Vec<Filling<'db>>, FitError<'db>> {
+    // A resource form is nominal (§23.2 rule 2): its type declares it,
+    // and the type's own functions fill its slots, or the slots of a
+    // generic caller that the form bounds.
+    let nominal = bound
+        .args
+        .first()
+        .copied()
+        .filter(|ty| resource_form(db, program, bound.form) && !ty.is_error(db));
+    if let Some(ty) = nominal
+        && !declares(db, program, ty, bound.form)
+    {
+        let bound = bound.clone();
+        return Err(FitError::NotDeclared { bound, ty });
+    }
+    let own = |filling: &Filling<'db>, slot: ItemId<'db>| match (nominal, filling) {
+        (Some(ty), Filling::Function(instance)) => {
+            own_function(db, program, instance.function, bound.form, slot, ty)
+        }
+        _ => true,
+    };
     let mut fillings = Vec::new();
     for &slot in &form_def(db, program, bound.form).slots {
         let sig = signature(db, program, slot);
@@ -845,7 +879,16 @@ fn fit_slots<'db>(
             },
         );
         match fill(db, program, name, &params, result, at, depth, Lookup::Call) {
-            Ok(filling) => fillings.push(filling),
+            Ok(filling) if own(&filling, slot) => fillings.push(filling),
+            // Without the type's own function visible, nothing fills
+            // the slot of a resource form.
+            Ok(_) => {
+                return Err(FitError::Missing {
+                    bound: bound.clone(),
+                    slot: name,
+                    wanted,
+                });
+            }
             Err(candidates) if candidates.is_empty() => {
                 return Err(FitError::Missing {
                     bound: bound.clone(),

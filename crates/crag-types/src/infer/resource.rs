@@ -22,7 +22,8 @@
 
 use super::*;
 use crate::effect::ext_access;
-use crate::resource::{consume_functions, resource_cell, use_with_closure};
+use crate::relate::widened_resource;
+use crate::resource::{consume_callee, consume_functions, resource_cell, use_with_closure};
 
 impl<'a, 'db> Infer<'a, 'db> {
     /// Whether a call is refused because its first argument is a resource
@@ -37,9 +38,10 @@ impl<'a, 'db> Infer<'a, 'db> {
     ///
     /// When no candidate fits, the call is refused here if the binding
     /// could not offer it anyway: a candidate is such an access function,
-    /// or takes the resource itself first, a borrowing call that goes
-    /// through `use`. A function of the program that takes the binding
-    /// and fails for another reason keeps its own error.
+    /// or takes the resource itself first and is no consume function, a
+    /// borrowing call that goes through `use`. A function of the program
+    /// that takes the binding and fails for another reason keeps its own
+    /// error.
     pub(super) fn access_refused(
         &mut self,
         id: ExprId,
@@ -70,10 +72,9 @@ impl<'a, 'db> Infer<'a, 'db> {
                     !ext_access(db, program, c.function)
                         && first(c).is_some_and(|p| self.fits(cell, p))
                 });
-                let borrows = !consumes.contains(&name)
-                    && candidates
-                        .iter()
-                        .any(|c| first(c).is_some_and(|p| self.fits(resource, p)));
+                let borrows = candidates.iter().any(|c| {
+                    !self.consuming(c) && first(c).is_some_and(|p| self.fits(resource, p))
+                });
                 !takes_binding
                     && (candidates
                         .iter()
@@ -93,14 +94,98 @@ impl<'a, 'db> Infer<'a, 'db> {
         refused
     }
 
+    /// Whether a candidate is a consume function: of a declared resource
+    /// type, or the slot of one of a resource form that bounds a type
+    /// parameter of the function being checked.
+    fn consuming(&self, candidate: &Candidate<'db>) -> bool {
+        let callee = match candidate.kind {
+            CandidateKind::Slot(k) => Callee::Slot(k),
+            _ => Callee::Function(candidate.function),
+        };
+        consume_callee(self.db, self.program, self.generic, &callee).is_some()
+    }
+
+    /// Whether `r.name(args)` on a resource binding is to be resolved as
+    /// a consume call, on the resource itself: the candidates that could
+    /// take the resource and these arguments, typed or not yet, come
+    /// down to consume functions. A function of the same name that takes
+    /// the binding, or the resource with other parameters, is not one.
+    fn consume_call(
+        &self,
+        call: &BindingCall<'_, 'db>,
+        args: Option<(&[ExprId], Option<&[FieldArg<'db>]>)>,
+        expected: Option<Ty<'db>>,
+    ) -> bool {
+        let candidates = self.candidates(call.functions);
+        if !candidates.iter().any(|c| self.consuming(c)) {
+            return false;
+        }
+        let (args, fields) = args.unwrap_or_default();
+        let fields = fields.unwrap_or_default();
+        let mut positional = vec![Arg::Receiver(call.receiver, call.resource)];
+        positional.extend(args.iter().map(|&arg| Arg::Pending(arg)));
+        let named: Vec<(Name<'db>, Arg<'db>)> = fields
+            .iter()
+            .filter_map(|f| match f {
+                FieldArg::Field { path, value } if path.len() == 1 => {
+                    Some((path[0], Arg::Pending(*value)))
+                }
+                _ => None,
+            })
+            .collect();
+        let builds_record = fields.len() != named.len();
+        let all = |chosen: &[usize]| chosen.iter().all(|&i| self.consuming(&candidates[i]));
+        match self.select(
+            &candidates,
+            &positional,
+            &named,
+            builds_record,
+            None,
+            expected,
+            None,
+        ) {
+            Selection::One(i) => all(&[i]),
+            Selection::Several(several) => all(&several),
+            // Only consume functions have the name: the call is one
+            // written wrongly, and says so.
+            Selection::NoneViable => all(&(0..candidates.len()).collect::<Vec<_>>()),
+        }
+    }
+
+    /// The argument of a call that no candidate takes because it is a
+    /// resource and the parameter a type it would fit only as a plain
+    /// record (ruling 10 of 2026-12-23).
+    pub(super) fn widened_argument(
+        &self,
+        candidates: &[Candidate<'db>],
+        positional: &[Arg<'db>],
+    ) -> Option<ErrorKind<'db>> {
+        candidates.iter().find_map(|c| {
+            positional.iter().zip(&c.params).find_map(|(arg, param)| {
+                let (Arg::Typed(_, found) | Arg::Receiver(_, found)) = *arg else {
+                    return None;
+                };
+                let expected = param.ty;
+                let ty = widened_resource(self.db, self.program, found, expected)?;
+                Some(ErrorKind::ResourceWidened {
+                    ty,
+                    found,
+                    expected,
+                })
+            })
+        })
+    }
+
     /// `r.name(args)`, or `r.name` without arguments, on a resource
-    /// binding `r`. A consume function of the resource's form is called
-    /// on the resource itself: the call takes the lock, runs the function
-    /// and ends the binding (§23.3.4). Any other call is resolved on the
-    /// cell, as a call on any `ext` binding is: a function that takes the
-    /// binding is called in method form (§23.3.3 rule 4), and
-    /// `access_refused` refuses the access functions but `use` with a
-    /// closure, and a borrowing call, which goes through `use` (§23.3.2).
+    /// binding `r`. A call that resolves to a consume function of the
+    /// resource's form is made on the resource itself: it takes the lock,
+    /// runs the function and ends the binding (§23.3.4). The function the
+    /// call resolves to decides that, never its name. Any other call is
+    /// resolved on the cell, as a call on any `ext` binding is: a
+    /// function that takes the binding is called in method form (§23.3.3
+    /// rule 4), and `access_refused` refuses the access functions but
+    /// `use` with a closure, and a borrowing call, which goes through
+    /// `use` (§23.3.2).
     pub(super) fn binding_call(
         &mut self,
         call: BindingCall<'_, 'db>,
@@ -108,6 +193,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         expected: Option<Ty<'db>>,
     ) -> Ty<'db> {
         let db = self.db;
+        let consume = self.consume_call(&call, args, expected);
         let BindingCall {
             id,
             receiver,
@@ -117,8 +203,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             functions,
         } = call;
         let consumes = consume_functions(db, self.program, resource);
-        let receiver_ty = if consumes.contains(&name) {
-            self.consumes.push(id);
+        let receiver_ty = if consume {
             resource
         } else if functions.is_empty() && self.field_ty(resource, name).is_some() {
             // A field of the resource, which the binding does not have.
@@ -135,7 +220,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         } else {
             cell
         };
-        match args {
+        let ty = match args {
             Some((args, fields)) => self.method_call(
                 id,
                 receiver,
@@ -147,6 +232,26 @@ impl<'a, 'db> Infer<'a, 'db> {
                 expected,
             ),
             None => self.field(id, receiver, receiver_ty, name, functions, expected),
+        };
+        if !consume {
+            return ty;
         }
+        // The call was resolved on the resource: it is a release when
+        // the function it came to, with its arguments typed, is a consume
+        // function, and a borrowing call on the binding otherwise.
+        let callee = self.callees.iter().rev().find(|(e, _)| *e == id);
+        match callee.map(|(_, c)| consume_callee(db, self.program, self.generic, c).is_some()) {
+            Some(true) => self.consumes.push(id),
+            Some(false) => {
+                let kind = ErrorKind::ResourceBindingCall {
+                    name,
+                    ty: resource,
+                    consumes,
+                };
+                self.error(Site::Expr(id), kind);
+            }
+            None => {}
+        }
+        ty
     }
 }

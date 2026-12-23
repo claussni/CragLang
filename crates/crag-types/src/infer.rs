@@ -224,6 +224,7 @@ pub fn infer_in_group<'db>(
             walked.escapes
         }
     };
+    crate::resource::widenings(db, program, &mut cx.lower.errors);
     InferenceResult {
         exprs: cx.exprs,
         pats: cx.pats,

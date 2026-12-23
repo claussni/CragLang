@@ -36,6 +36,13 @@
 //! takes one; a type whose parent is a resource type is one (the rulings
 //! of 2026-12-23 in `docs/agents/decisions.md`).
 //!
+//! What the walk does not follow is closed by what a resource type may
+//! take part in (rulings 10 to 12 there): it has only resource types as
+//! parents and fits no other type, which `relate::is_subtype` says; a
+//! type parameter that takes one has no bound but resource forms; and a
+//! resource form is fitted only by a type that declares it, which
+//! `generic::instantiate` asks `declares` here.
+//!
 //! Traps and cancellation are not paths: `Dispose` is their backstop
 //! (§23.6). `using`, moves and types that hold resources (§23.4,
 //! §23.3.1, §23.5.4) are not checked here yet.
@@ -51,8 +58,9 @@ use crag_hir::{
 use crate::def::{signature, type_def, type_header, type_parent};
 use crate::effect::ext_access;
 use crate::escape::{EscapeLevel, Escapes};
-use crate::generic::{bounds, form_def, mentions_any, slots, type_param_names};
+use crate::generic::{FitError, bounds, form_def, mentions, mentions_any, slots, type_param_names};
 use crate::handler::{HandlerCode, declaring, dispose_handler};
+use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
 
@@ -91,7 +99,10 @@ fn declared_forms<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> 
 /// of its own `is` clause (§23.2 rule 2), and those of its parents, since
 /// a type whose parent is a resource type is one (ruling 4 of
 /// 2026-12-23).
-#[crag_db::tracked(returns(ref))]
+///
+/// Subtyping asks, also while the parent of a type is lowered: a type
+/// whose parent refers back to it has no forms by that parent.
+#[crag_db::tracked(returns(ref), cycle_result = resource_forms_cycle)]
 pub(crate) fn resource_forms<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -117,20 +128,70 @@ pub(crate) fn resource_forms<'db>(
     forms
 }
 
-/// The resource forms that bound a type parameter, which make it count
-/// as a resource type inside its function (ruling 1 of 2026-12-23).
+fn resource_forms_cycle<'db>(
+    _db: &'db dyn Db,
+    _id: crag_db::Id,
+    _program: Program,
+    _item: ItemId<'db>,
+) -> Vec<ItemId<'db>> {
+    Vec::new()
+}
+
+/// The resource forms that bound a type parameter, by its index, which
+/// make it count as a resource type inside its function (ruling 1 of
+/// 2026-12-23).
 fn bounding_forms<'db>(
     db: &'db dyn Db,
     program: Program,
     owner: ItemId<'db>,
-    param: Ty<'db>,
+    index: u32,
 ) -> Vec<ItemId<'db>> {
     bounds(db, program, owner)
         .forms
         .iter()
-        .filter(|b| b.args.first() == Some(&param) && resource_form(db, program, b.form))
+        .filter(|b| {
+            resource_form(db, program, b.form)
+                && matches!(b.args.first().map(|t| t.kind(db)),
+                    Some(TyKind::Param(Some(o), i, _)) if *o == owner && *i == index)
+        })
         .map(|b| b.form)
         .collect()
+}
+
+/// A bound of a type parameter that is no resource form, as source
+/// writes it: a named type, an ordinary form, also one a resource form
+/// requires, or a union of forms. A type parameter with one takes no
+/// resource type, so that no function that fills a slot of an ordinary
+/// form receives a resource (ruling 11 of 2026-12-23). Markers are
+/// requirements on the type, not bounds (§4.2), and hand a value to no
+/// function.
+fn other_bound<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: ItemId<'db>,
+    index: u32,
+) -> Option<String> {
+    let bounds = bounds(db, program, owner);
+    let about = |args: &[Ty<'db>]| {
+        args.iter()
+            .any(|&t| mentions(db, t, owner, &|i| i == index))
+    };
+    if let Some((_, ty)) = bounds.types.iter().find(|(i, _)| *i == index) {
+        return Some(ty.display(db));
+    }
+    let ordinary =
+        |b: &&crate::generic::FormBound<'db>| !resource_form(db, program, b.form) && about(&b.args);
+    if let Some(bound) = bounds.forms.iter().find(ordinary) {
+        return Some(bound.display(db));
+    }
+    bounds
+        .any_of
+        .iter()
+        .find(|union| union.iter().any(|b| about(&b.args)))
+        .map(|union| {
+            let forms: Vec<String> = union.iter().map(|b| b.display(db)).collect();
+            forms.join(" | ")
+        })
 }
 
 /// The resource forms of a type: of a declared type, or of a type
@@ -138,17 +199,39 @@ fn bounding_forms<'db>(
 fn forms_of<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Vec<ItemId<'db>> {
     match ty.kind(db) {
         TyKind::Named(item, _) => resource_forms(db, program, *item).clone(),
-        TyKind::Param(Some(owner), ..) => bounding_forms(db, program, *owner, ty),
+        TyKind::Param(Some(owner), index, _) => bounding_forms(db, program, *owner, *index),
         _ => Vec::new(),
     }
+}
+
+/// Whether a type fits a resource form: it declares the form with `is`,
+/// has a parent that does, or is a type parameter the form bounds.
+/// Defining the functions is not enough (§23.2 rule 2; ruling 12 of
+/// 2026-12-23).
+pub(crate) fn declares<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    form: ItemId<'db>,
+) -> bool {
+    forms_of(db, program, ty).contains(&form)
 }
 
 /// Whether a type is a resource type: a declared type that names a
 /// resource form in its `is` clause or has a parent that does (§23.2),
 /// or a type parameter bounded by a resource form.
-#[crag_db::tracked(returns(copy))]
+#[crag_db::tracked(returns(copy), cycle_result = resource_type_cycle)]
 pub fn resource_type<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
     !forms_of(db, program, ty).is_empty()
+}
+
+fn resource_type_cycle<'db>(
+    _db: &'db dyn Db,
+    _id: crag_db::Id,
+    _program: Program,
+    _ty: Ty<'db>,
+) -> bool {
+    false
 }
 
 /// Whether a type argument holds a resource: it is a resource type, has
@@ -219,19 +302,30 @@ pub(crate) fn contains_resource<'db>(db: &'db dyn Db, program: Program, ty: Ty<'
     }
 }
 
-/// The functions of the resource forms of a type, each with whether
-/// it is a consume function, in the order of the forms.
-fn form_functions<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    ty: Ty<'db>,
-) -> Vec<(ItemId<'db>, Name<'db>, bool)> {
+/// A function of a resource form of a type.
+struct FormFunction<'db> {
+    form: ItemId<'db>,
+    /// The function as the form declares it.
+    slot: ItemId<'db>,
+    name: Name<'db>,
+    consume: bool,
+}
+
+/// The functions of the resource forms of a type, in the order of the
+/// forms.
+fn form_functions<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Vec<FormFunction<'db>> {
     let mut out = Vec::new();
     for form in forms_of(db, program, ty) {
         let Some(decl) = hir_body(db, program, Owner::Item(form)).form.as_ref() else {
             continue;
         };
-        out.extend(decl.slots.iter().map(|s| (form, s.name, s.consume)));
+        let slots = &form_def(db, program, form).slots;
+        out.extend(decl.slots.iter().zip(slots).map(|(s, &slot)| FormFunction {
+            form,
+            slot,
+            name: s.name,
+            consume: s.consume,
+        }));
     }
     out
 }
@@ -245,18 +339,78 @@ pub(crate) fn consume_functions<'db>(
 ) -> Vec<Name<'db>> {
     let mut names = Vec::new();
     for member in ty.members(db) {
-        for (_, name, consume) in form_functions(db, program, member) {
-            if consume && !names.contains(&name) {
-                names.push(name);
+        for f in form_functions(db, program, member) {
+            if f.consume && !names.contains(&f.name) {
+                names.push(f.name);
             }
         }
     }
     names
 }
 
+/// Whether `function` is the function a resource form asks of the type
+/// `ty` for `slot`, a function of the form (§23.2 rule 3): it has the
+/// slot's name, takes the type first, and takes what the slot takes with
+/// the type for the form's parameter. Another function of that name,
+/// with other parameters, is an overload the form does not declare.
+fn defines<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    form: ItemId<'db>,
+    slot: ItemId<'db>,
+    ty: Ty<'db>,
+) -> bool {
+    if *function.kind(db) != ItemKind::Function || function.name(db) != slot.name(db) {
+        return false;
+    }
+    let params = &signature(db, program, function).params;
+    let wanted = &signature(db, program, slot).params;
+    params.first().is_some_and(|p| p.ty == ty)
+        && params.len() == wanted.len()
+        && wanted
+            .iter()
+            .zip(params)
+            .all(|(w, p)| is_subtype(db, program, subst(db, program, w.ty, form, &[ty]), p.ty))
+}
+
+/// Whether `function` is the function that a type which declares the
+/// resource form `form`, `ty` or a parent of it, defines in its own
+/// module for `slot`. Only that function fills the slot for the type: a
+/// resource form is nominal, so no other function that happens to be
+/// visible where a call is written stands in for it (§23.2 rules 2 and
+/// 3; ruling 12 of 2026-12-23).
+pub(crate) fn own_function<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    form: ItemId<'db>,
+    slot: ItemId<'db>,
+    ty: Ty<'db>,
+) -> bool {
+    let mut seen = Vec::new();
+    let mut next = Some(ty);
+    while let Some(ty) = next {
+        let TyKind::Named(item, _) = ty.kind(db) else {
+            return false;
+        };
+        if seen.contains(item) {
+            return false;
+        }
+        seen.push(*item);
+        if item.module(db) == function.module(db) && defines(db, program, function, form, slot, ty)
+        {
+            return true;
+        }
+        next = parent(db, program, ty);
+    }
+    false
+}
+
 /// The resource type a function is a consume function of: it is declared
-/// in the type's module under the name of a consume function of a form
-/// the type declares, and takes the type first (§23.2 rule 3).
+/// in the type's module and is the function a consume function of a form
+/// of the type asks for (§23.2 rule 3). Its name alone does not make it
+/// one.
 pub(crate) fn consumed_by<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -270,8 +424,50 @@ pub(crate) fn consumed_by<'db>(
         return None;
     };
     (item.module(db) == function.module(db)
-        && consume_functions(db, program, first).contains(function.name(db)))
+        && form_functions(db, program, first)
+            .iter()
+            .any(|f| f.consume && defines(db, program, function, f.form, f.slot, first)))
     .then_some(first)
+}
+
+/// The consume function a callee is, with the resource type it ends: a
+/// declared function, a slot of a resource form that bounds a type
+/// parameter of `owner`, the function being checked, or a call lifted
+/// over the members of a union, one of whose arms is one. The function
+/// a call resolves to decides, never the name it is written with.
+pub(crate) fn consume_callee<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: Option<ItemId<'db>>,
+    callee: &Callee<'db>,
+) -> Option<(Name<'db>, Ty<'db>)> {
+    match callee {
+        Callee::Function(f) => Some((*f.name(db), consumed_by(db, program, *f)?)),
+        Callee::Instance(instance) => {
+            let f = instance.function;
+            Some((*f.name(db), consumed_by(db, program, f)?))
+        }
+        Callee::Slot(k) => {
+            let owner = owner?;
+            let slot = slots(db, program, owner).get(*k as usize)?;
+            let form = bounds(db, program, owner)
+                .forms
+                .get(slot.bound as usize)?
+                .form;
+            let index = form_def(db, program, form)
+                .slots
+                .iter()
+                .position(|&s| s == slot.function)?;
+            let decl = hir_body(db, program, Owner::Item(form)).form.as_ref()?;
+            let consume = decl.slots.get(index).filter(|s| s.consume)?;
+            Some((consume.name, slot.params.first()?.ty))
+        }
+        Callee::Dispatch(dispatch) => dispatch
+            .arms
+            .iter()
+            .find_map(|arm| consume_callee(db, program, owner, &arm.callee)),
+        _ => None,
+    }
 }
 
 /// The resource type whose `on Dispose` handler a function is, which the
@@ -345,22 +541,25 @@ pub(crate) fn resource_errors<'db>(
                         ErrorKind::ResourceTypeNotNominal { ty, form },
                     );
                 }
+                // A resource type has only resource types as parents
+                // (ruling 10 of 2026-12-23).
+                if let Some(parent) = parent(db, program, ty)
+                    && !parent.is_error(db)
+                    && !resource_type(db, program, parent)
+                {
+                    error(item, Site::Name, ErrorKind::ResourceParent { ty, parent });
+                }
                 for form in forms {
                     let missing: Vec<Name<'db>> = form_functions(db, program, ty)
-                        .into_iter()
-                        .filter(|&(f, name, _)| {
-                            f == form
-                                && !tree.items.iter().any(|other| {
-                                    let other = other.id;
-                                    *other.kind(db) == ItemKind::Function
-                                        && *other.name(db) == name
-                                        && signature(db, program, other)
-                                            .params
-                                            .first()
-                                            .is_some_and(|p| p.ty == ty)
-                                })
+                        .iter()
+                        .filter(|f| {
+                            f.form == form
+                                && !tree
+                                    .items
+                                    .iter()
+                                    .any(|other| defines(db, program, other.id, f.form, f.slot, ty))
                         })
-                        .map(|(_, name, _)| name)
+                        .map(|f| f.name)
                         .collect();
                     if !missing.is_empty() {
                         let form = *form.name(db);
@@ -442,8 +641,11 @@ struct Walk<'a, 'db> {
     owned: Vec<Owned<'db>>,
     /// The local closures and local functions, by their binding, with
     /// the resource bindings each captures: dead once one of those is
-    /// released (§23.3.4 rule 2).
+    /// released (§23.3.4 rule 2). A binding keeps what it held.
     holders: HashMap<BindingId, Vec<BindingId>>,
+    /// The resource bindings whose scope has ended, with the consume
+    /// function that released each: what holds one is dead for good.
+    ended: HashMap<BindingId, Name<'db>>,
     reachable: bool,
     frames: u32,
     loops: u32,
@@ -493,6 +695,7 @@ impl<'a, 'db> Checker<'a, 'db> {
             }),
             owned: Vec::new(),
             holders: HashMap::new(),
+            ended: HashMap::new(),
             reachable: true,
             frames: 0,
             loops: 0,
@@ -786,6 +989,7 @@ impl<'a, 'db> Walk<'a, 'db> {
                 let mut paths = Vec::new();
                 for (i, arm) in arms.iter().enumerate() {
                     self.restore(&start);
+                    self.holds_all(arm.pat, *subject);
                     if let Some(guard) = arm.guard {
                         self.expr(guard, Position::Plain);
                     }
@@ -817,14 +1021,18 @@ impl<'a, 'db> Walk<'a, 'db> {
             self.error(Site::Expr(id), kind);
         }
         // A closure that captured a resource binding is dead once the
-        // binding is released (ruling 3 of 2026-12-23).
+        // binding is released (ruling 3 of 2026-12-23), and stays dead
+        // when the scope of the binding has ended.
         let dead = self.holders.get(&binding).and_then(|captured| {
             captured.iter().find_map(|&resource| {
-                let owned = self.owned.iter().find(|o| o.binding == resource)?;
-                match owned.state {
-                    State::Released(consume) => Some((self.name(resource)?, consume)),
-                    _ => None,
-                }
+                let consume = match self.owned.iter().find(|o| o.binding == resource) {
+                    Some(owned) => match owned.state {
+                        State::Released(consume) => consume,
+                        _ => return None,
+                    },
+                    None => *self.ended.get(&resource)?,
+                };
+                Some((self.name(resource)?, consume))
             })
         });
         if let Some((name, consume)) = dead {
@@ -919,41 +1127,13 @@ impl<'a, 'db> Walk<'a, 'db> {
         }
     }
 
-    /// The consume function a callee is, with the resource type it ends:
-    /// a declared function, a slot of a resource form that bounds a type
-    /// parameter of the function being checked, or a call lifted over
-    /// the members of a union, one of whose arms is one.
+    /// The consume function a callee is, with the resource type it ends.
     fn consume_of(&self, callee: &Callee<'db>) -> Option<(Name<'db>, Ty<'db>)> {
-        let (db, program) = (self.cx.db, self.cx.program);
-        match callee {
-            Callee::Function(f) => Some((*f.name(db), consumed_by(db, program, *f)?)),
-            Callee::Instance(instance) => {
-                let f = instance.function;
-                Some((*f.name(db), consumed_by(db, program, f)?))
-            }
-            Callee::Slot(k) => {
-                let Owner::Item(owner) = self.cx.owner else {
-                    return None;
-                };
-                let slot = slots(db, program, owner).get(*k as usize)?;
-                let form = bounds(db, program, owner)
-                    .forms
-                    .get(slot.bound as usize)?
-                    .form;
-                let index = form_def(db, program, form)
-                    .slots
-                    .iter()
-                    .position(|&s| s == slot.function)?;
-                let decl = hir_body(db, program, Owner::Item(form)).form.as_ref()?;
-                let consume = decl.slots.get(index).filter(|s| s.consume)?;
-                Some((consume.name, slot.params.first()?.ty))
-            }
-            Callee::Dispatch(dispatch) => dispatch
-                .arms
-                .iter()
-                .find_map(|arm| self.consume_of(&arm.callee)),
-            _ => None,
-        }
+        let owner = match self.cx.owner {
+            Owner::Item(owner) => Some(owner),
+            Owner::Test(_) => None,
+        };
+        consume_callee(self.cx.db, self.cx.program, owner, callee)
     }
 
     /// A function named as a value. A consume function is only called,
@@ -1013,9 +1193,11 @@ impl<'a, 'db> Walk<'a, 'db> {
 
     /// The type arguments of the generic functions the body calls or
     /// names: a type parameter takes a resource type only when a resource
-    /// form bounds it, so that the function treats it as one (ruling 1
-    /// of 2026-12-23; §23.3.3 rule 3). The `T` of `use` with a closure
-    /// takes the resource of the binding (§23.3.2).
+    /// form bounds it, so that the function treats it as one, and nothing
+    /// else does, so that no function that fills a slot of an ordinary
+    /// form gets it (rulings 1 and 11 of 2026-12-23; §23.3.3 rule 3).
+    /// The `T` of `use` with a closure takes the resource of the binding
+    /// (§23.3.2).
     fn type_arguments(&mut self) {
         let callees = self.cx.callees;
         for (id, callee) in callees {
@@ -1042,12 +1224,10 @@ impl<'a, 'db> Walk<'a, 'db> {
             if (i == 0 && exempt) || !holds_resource(db, program, arg) {
                 continue;
             }
-            let bounded = bounds(db, program, function).forms.iter().any(|b| {
-                resource_form(db, program, b.form)
-                    && matches!(b.args.first().map(|t| t.kind(db)),
-                        Some(TyKind::Param(Some(o), j, _)) if *o == function && *j as usize == i)
-            });
-            if bounded && resource_type(db, program, arg) {
+            let index = i as u32;
+            let bounded = !bounding_forms(db, program, function, index).is_empty();
+            let other = other_bound(db, program, function, index);
+            if bounded && other.is_none() && resource_type(db, program, arg) {
                 continue;
             }
             let Some(&param) = names.get(i) else {
@@ -1057,6 +1237,7 @@ impl<'a, 'db> Walk<'a, 'db> {
                 function,
                 param,
                 arg,
+                other,
             };
             if !self
                 .errors
@@ -1111,20 +1292,21 @@ impl<'a, 'db> Walk<'a, 'db> {
                 Stmt::Let { pat, value, .. } => {
                     let position = self.bound(*pat, BindingKind::Let);
                     self.expr(*value, position);
-                    let mut bound = Vec::new();
-                    body.pat_bindings(*pat, &mut bound);
-                    for binding in bound {
-                        self.holds(binding, *value);
-                    }
+                    self.holds_all(*pat, *value);
                 }
                 Stmt::LetElse {
                     pat,
                     value,
+                    rest,
                     otherwise,
                     ..
                 } => {
                     let position = self.bound(*pat, BindingKind::Let);
                     self.expr(*value, position);
+                    self.holds_all(*pat, *value);
+                    if let Some(rest) = rest {
+                        self.holds_all(*rest, *value);
+                    }
                     self.otherwise(*otherwise);
                 }
                 Stmt::Bind {
@@ -1153,7 +1335,10 @@ impl<'a, 'db> Walk<'a, 'db> {
                     if kind == BindingKind::Var {
                         self.holds(*binding, *value);
                     }
-                    if let Some((_, otherwise)) = otherwise {
+                    if let Some((rest, otherwise)) = otherwise {
+                        if let Some(rest) = rest {
+                            self.holds_all(*rest, *value);
+                        }
                         self.otherwise(*otherwise);
                     }
                     if kind == BindingKind::Ext
@@ -1176,13 +1361,19 @@ impl<'a, 'db> Walk<'a, 'db> {
                     self.holds(*binding, *value);
                 }
                 Stmt::For {
+                    pat,
                     iterable,
                     body: inner,
-                    ..
                 } => {
                     self.expr(*iterable, Position::Plain);
+                    self.holds_all(*pat, *iterable);
                     let reachable = self.reachable;
                     self.loops += 1;
+                    // The outermost loop is walked once before, for what
+                    // its passes leave to the next.
+                    if self.loops == 1 {
+                        self.rehearse(*inner);
+                    }
                     self.expr(*inner, Position::Plain);
                     self.loops -= 1;
                     self.reachable = reachable;
@@ -1216,7 +1407,34 @@ impl<'a, 'db> Walk<'a, 'db> {
         if !session {
             self.exit(Exit::End, None, |i, _| i >= start);
         }
-        self.owned.truncate(start);
+        for owned in self.owned.drain(start..) {
+            if let State::Released(consume) = owned.state {
+                self.ended.insert(owned.binding, consume);
+            }
+        }
+    }
+
+    /// The bindings of a pattern hold what the value they are taken from
+    /// holds: of a `let`, an `else` part, a `case` arm or a `for`.
+    fn holds_all(&mut self, pat: crag_hir::PatId, value: ExprId) {
+        let mut bound = Vec::new();
+        self.cx.body.pat_bindings(pat, &mut bound);
+        for binding in bound {
+            self.holds(binding, value);
+        }
+    }
+
+    /// A first walk over the body of a loop, kept only for what it
+    /// learns: the holders the body makes and the bindings whose scope
+    /// ends in it. The walk that follows then sees, at the top of the
+    /// body, what an earlier pass of the loop left: a closure over the
+    /// resource of that pass, which is dead (ruling 3 of 2026-12-23).
+    fn rehearse(&mut self, body: ExprId) {
+        let start = self.snapshot();
+        let errors = self.errors.len();
+        self.expr(body, Position::Plain);
+        self.errors.truncate(errors);
+        self.restore(&start);
     }
 
     /// The `else` part of a binding: a path of its own that leaves
@@ -1269,6 +1487,29 @@ impl<'a, 'db> Walk<'a, 'db> {
                     self.error(Site::Expr(closure), ErrorKind::ResourceEscape { ty, how });
                 }
             }
+        }
+    }
+}
+
+/// Says what a mismatch is when a resource type is what keeps the value
+/// from fitting: it would fit as a plain record, which a value of a
+/// resource type never becomes (ruling 10 of 2026-12-23). The relation
+/// itself refuses the conversion, wherever it is asked
+/// (`relate::is_subtype`); this only names the rule in the errors that
+/// follow from it.
+pub(crate) fn widenings<'db>(db: &'db dyn Db, program: Program, errors: &mut [TypeError<'db>]) {
+    for error in errors {
+        let (found, expected) = match &error.kind {
+            ErrorKind::Mismatch { expected, found } => (*found, *expected),
+            ErrorKind::Unfit(FitError::Bound { arg, bound, .. }) => (*arg, *bound),
+            _ => continue,
+        };
+        if let Some(ty) = widened_resource(db, program, found, expected) {
+            error.kind = ErrorKind::ResourceWidened {
+                ty,
+                found,
+                expected,
+            };
         }
     }
 }

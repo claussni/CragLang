@@ -18,11 +18,14 @@
 //! (§3.6.1), the fields of a record type, and substitution of type
 //! arguments.
 
+use std::cell::RefCell;
+
 use crag_db::Db;
 use crag_hir::{ItemId, ItemKind, Name, Program, item_tree, module_index};
 
 use crate::def::{TypeDefKind, type_def, type_header, type_parent};
 use crate::generic::param_bound;
+use crate::resource::resource_type;
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// How deep a chain of parents is followed. Longer chains are cycles,
@@ -30,18 +33,77 @@ use crate::ty::{Builtin, Ty, TyKind};
 const MAX_PARENTS: usize = 64;
 
 /// Whether a value of type `s` fits where `t` is expected (§3.13.3).
+///
+/// A resource type fits itself, its resource parents and the unions
+/// they are members of, and nothing else: no open record type (§3.8.1)
+/// and no parent that is not a resource type, so that a value of a
+/// resource type never becomes a plain one (ruling 10 of 2026-12-23;
+/// §23.3.3 rule 1). Every check of the relation asks here.
 pub fn is_subtype<'db>(db: &'db dyn Db, program: Program, s: Ty<'db>, t: Ty<'db>) -> bool {
-    subtype(db, program, s, t, 0)
+    subtype(db, program, s, t, 0, None)
 }
 
-fn subtype<'db>(db: &'db dyn Db, program: Program, s: Ty<'db>, t: Ty<'db>, depth: usize) -> bool {
+/// The resource type that keeps `s` from fitting `t`: `s` would fit if
+/// a value of that type could become a plain record, which is what a
+/// mismatch then says (ruling 10 of 2026-12-23).
+pub fn widened_resource<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    s: Ty<'db>,
+    t: Ty<'db>,
+) -> Option<Ty<'db>> {
+    if is_subtype(db, program, s, t) {
+        return None;
+    }
+    let widened = RefCell::new(Vec::new());
+    let fits = subtype(db, program, s, t, 0, Some(&widened));
+    widened.into_inner().into_iter().next().filter(|_| fits)
+}
+
+/// The resource types a check lets out of the resource types, when it is
+/// asked what would fit without ruling 10; a check of the relation
+/// itself has none.
+type Widened<'a, 'db> = Option<&'a RefCell<Vec<Ty<'db>>>>;
+
+/// Whether a step of the relation may take the declared type `s` to
+/// `to`, its parent, or to an open record type: a resource type goes
+/// only to a resource type. Only declared types are asked about: what a
+/// type parameter is depends on its bounds, which are lowered with this
+/// relation, and one that a resource form bounds takes no type that
+/// has another bound (ruling 11).
+fn leaves<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    s: Ty<'db>,
+    to: Option<Ty<'db>>,
+    widened: Widened<'_, 'db>,
+) -> bool {
+    let resource =
+        |ty: Ty<'db>| matches!(ty.kind(db), TyKind::Named(..)) && resource_type(db, program, ty);
+    if !resource(s) || to.is_some_and(resource) {
+        return true;
+    }
+    widened.is_some_and(|widened| {
+        widened.borrow_mut().push(s);
+        true
+    })
+}
+
+fn subtype<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    s: Ty<'db>,
+    t: Ty<'db>,
+    depth: usize,
+    widened: Widened<'_, 'db>,
+) -> bool {
     if s == t || s.is_error(db) || t.is_error(db) {
         return true;
     }
     if depth > MAX_PARENTS {
         return false;
     }
-    let fits = |a, b| subtype(db, program, a, b, depth);
+    let fits = |a, b| subtype(db, program, a, b, depth, widened);
     match (s.kind(db), t.kind(db)) {
         // Every member of `s` fits `t`; `Never` fits everything.
         (TyKind::Union(members), _) => members.iter().all(|&m| fits(m, t)),
@@ -51,11 +113,15 @@ fn subtype<'db>(db: &'db dyn Db, program: Program, s: Ty<'db>, t: Ty<'db>, depth
         }
         // A type parameter fits what its named bound fits (§4.2).
         (TyKind::Param(Some(owner), index, _), _) => param_bound(db, program, *owner, *index)
-            .is_some_and(|b| subtype(db, program, b, t, depth + 1)),
+            .is_some_and(|b| subtype(db, program, b, t, depth + 1, widened)),
         (TyKind::Named(..), _) => {
-            let by_parent =
-                parent(db, program, s).is_some_and(|p| subtype(db, program, p, t, depth + 1));
-            by_parent || open_record_fits(db, program, s, t, depth)
+            let by_parent = parent(db, program, s).is_some_and(|p| {
+                subtype(db, program, p, t, depth + 1, widened)
+                    && leaves(db, program, s, Some(p), widened)
+            });
+            by_parent
+                || (open_record_fits(db, program, s, t, depth, widened)
+                    && leaves(db, program, s, None, widened))
         }
         (
             TyKind::Record {
@@ -68,7 +134,7 @@ fn subtype<'db>(db: &'db dyn Db, program: Program, s: Ty<'db>, t: Ty<'db>, depth
             },
         ) => {
             if *t_open {
-                open_record_fits(db, program, s, t, depth)
+                open_record_fits(db, program, s, t, depth, widened)
             } else {
                 !s_open
                     && s_fields.len() == t_fields.len()
@@ -120,6 +186,7 @@ fn open_record_fits<'db>(
     s: Ty<'db>,
     t: Ty<'db>,
     depth: usize,
+    widened: Widened<'_, 'db>,
 ) -> bool {
     let TyKind::Record {
         fields: wanted,
@@ -134,7 +201,7 @@ fn open_record_fits<'db>(
     wanted.iter().all(|(name, ty)| {
         fields
             .iter()
-            .any(|(n, t)| n == name && subtype(db, program, *t, *ty, depth))
+            .any(|(n, t)| n == name && subtype(db, program, *t, *ty, depth, widened))
     })
 }
 
