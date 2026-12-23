@@ -1,0 +1,15 @@
+// §23.3.4 rule 4: "Closures may still borrow". Ruling 3 makes the closure
+// dead "once the binding is released", not before; the arm calls `k` first.
+type Thunk = () -> Int
+
+fn f() -> Int {
+  ext r = fresh()
+  let g: Thunk = { -> r.use { h -> h.read() } }
+  case g {
+    k: Thunk -> {
+      let n = k()
+      let done = r.close()
+      n
+    }
+  }
+}

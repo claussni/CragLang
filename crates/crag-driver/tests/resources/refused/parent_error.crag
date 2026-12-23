@@ -1,0 +1,9 @@
+// Ruling 10: "A resource type has only resource types as parents: declaring
+// one with a parent that is not a resource type is an error." [E0678]
+opaque type Broken(..Error, n: Int) is { Closable, Immediate } on Dispose abandonBroken
+
+fn close(b: Broken) -> () | CloseError {
+  ()
+}
+
+fn abandonBroken(b: Broken) -> () {}

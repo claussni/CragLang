@@ -1,0 +1,11 @@
+// §23.3.4 rule 3: "Where paths join (if and else, case arms), the binding must
+// be in the same state on all of them. A resource released on one arm only is
+// a compile error that names the other arm."
+// The other arm is the `else` that is not written.
+fn f(flag: Bool) -> () | CloseError {
+  ext r = fresh()
+  if flag {
+    let first = r.close()
+  }
+  r.close()
+}

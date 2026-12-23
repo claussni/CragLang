@@ -1,0 +1,12 @@
+// §23.3.4 rule 4: "Release happens only in the owner's own scope. A consume
+// call or a move inside a closure, a combinator branch, a task started
+// through a group, an atomic block or an update closure is a compile error".
+// §23.6 refuses the same program: "A resource cannot be used in an is Pure
+// function, an atomic block or an update closure." [E0665, E0601]
+fn f() -> Int {
+  ext r = fresh()
+  atomic {
+    let done = r.close()
+  }
+  0
+}

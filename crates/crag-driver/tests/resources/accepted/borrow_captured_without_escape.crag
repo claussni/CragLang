@@ -1,0 +1,6 @@
+// §23.3.3 rule 1: "Passing it on to another borrowing call, or capturing it
+// in a closure that does not escape, is fine."
+fn f(p: Res) -> Int {
+  let g = { -> p.read() }
+  g()
+}

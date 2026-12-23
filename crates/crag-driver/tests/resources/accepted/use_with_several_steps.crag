@@ -1,0 +1,11 @@
+// §23.3.2: "f.use { h -> ... }   // several steps under one lock".
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.use { h ->
+    let first = h.read()
+    first + h.read()
+  }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

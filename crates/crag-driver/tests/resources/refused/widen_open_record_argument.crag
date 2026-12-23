@@ -1,0 +1,15 @@
+// Ruling 10: "A value of a resource type is never converted to a type that
+// does not have that resource type as a member; such a conversion is an
+// escape of the borrow (E0661, §23.3.3 rule 1)."
+// The open record type (§3.8.1) has no member `Res`. [E0661]
+fn open(p: (n: Int, ..)) -> (n: Int, ..) {
+  p
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let kept = r.use { h -> open(h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  kept.n
+}

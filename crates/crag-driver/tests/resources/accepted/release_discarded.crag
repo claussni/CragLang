@@ -1,0 +1,9 @@
+// §23.3.4 rule 5: "The prefixes of §2.8 and §8.4 apply to a consume call like
+// to any call; ~ f.close() discards the result but keeps its errors in the
+// type."
+fn f() -> Int {
+  ext r = fresh()
+  let n = r.use { h -> h.read() }
+  ~ r.close()
+  n
+}

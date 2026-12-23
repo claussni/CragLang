@@ -1,0 +1,10 @@
+// Ruling 10: "A value of a resource type is never converted to a type that
+// does not have that resource type as a member; such a conversion is an
+// escape of the borrow (E0661, §23.3.3 rule 1)."
+// The function type's result is where the value of `fresh` is converted
+// (§3.13.3: "S's result fits T's"); `made` would be a resource under a `let`.
+fn f() -> Int {
+  let mk: () -> (n: Int, ..) = fresh
+  let made = mk()
+  made.n
+}

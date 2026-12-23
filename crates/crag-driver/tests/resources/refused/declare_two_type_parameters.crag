@@ -1,0 +1,5 @@
+// §23.2 rule 4: "A resource form has exactly one type parameter, the resource
+// type." [E0671]
+form Pair[A, B] {
+  consume end(a: A, b: B) -> ()
+}

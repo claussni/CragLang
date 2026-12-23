@@ -1,0 +1,14 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// "This closes fn through[T](c: Ext[T]) -> T { use(c) }". [E0676]
+fn through[T](c: Ext[T]) -> T {
+  use(c)
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  ext r2 = through(r)
+  let first = r2.close()
+  r.close()
+}

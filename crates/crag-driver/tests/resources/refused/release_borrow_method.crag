@@ -1,0 +1,5 @@
+// §23.3.3 rule 2: "A borrow cannot be released. Calling a consume function on
+// one is a compile error." [E0666]
+fn f(p: Res) -> () | CloseError {
+  p.close()
+}

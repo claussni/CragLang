@@ -1,0 +1,14 @@
+// §23.3.4 rule 3: "Where paths join (if and else, case arms), the binding
+// must be in the same state on all of them."
+fn f(n: Int) -> Int {
+  ext r = fresh()
+  case n {
+    1 -> {
+      let done = r.close()
+    }
+    _ -> {
+      let done = r.close()
+    }
+  }
+  0
+}

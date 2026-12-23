@@ -1,0 +1,9 @@
+// §23.3.4 rule 2: "After a consume call the binding is dead, and any later use
+// is a compile error."
+// [E0664]
+fn f() -> Int {
+  ext r = fresh()
+  let first = r.close()
+  let second = r.close()
+  0
+}

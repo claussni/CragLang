@@ -1,0 +1,5 @@
+// §23.3.3 rule 4, of an Ext[T] parameter: "It borrows in the same way and
+// cannot release it." [E0666]
+fn f(p: Ext[Res]) -> () | CloseError {
+  p.close()
+}

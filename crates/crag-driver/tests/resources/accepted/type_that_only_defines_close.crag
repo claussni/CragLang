@@ -1,0 +1,14 @@
+// §23.2 rule 2: "A type fits it only by declaring it with is; defining the
+// functions is not enough." §23.1 item 4: "Types that do not opt in are
+// unchanged."
+type Plain(n: Int)
+
+fn close(p: Plain) -> () | CloseError {
+  ()
+}
+
+fn f() -> Int {
+  let p = Plain(n: 1)
+  let done = p.close()
+  p.n
+}

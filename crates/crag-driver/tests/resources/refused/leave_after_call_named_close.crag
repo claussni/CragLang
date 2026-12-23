@@ -1,0 +1,17 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, an else
+// part, and an error value leaving the block."
+// Ruling 2: "A function whose first parameter is Ext[T] may be called on the
+// binding in method form ...; the function's name does not matter." Rulings
+// 10 to 12, plain fixes: "whether a call on the binding is a consume call is
+// decided by the function the call resolves to, never by its name". This
+// `close` is no consume function of `Closable`, so nothing releases `r`.
+// [E0663]
+fn close(c: Ext[Res], hard: Int) -> Int {
+  hard
+}
+
+fn f() -> Int {
+  ext r = fresh()
+  r.close(1)
+}

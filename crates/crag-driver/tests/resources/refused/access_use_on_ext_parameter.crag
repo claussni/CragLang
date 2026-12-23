@@ -1,0 +1,6 @@
+// §23.3.2: "the closure-less use() would hand the value out, so it does not
+// exist for it." §23.3.3 rule 4, of an Ext[T] parameter: "It borrows in the
+// same way". [E0675]
+fn peek(p: Ext[Res]) -> Int {
+  p.use().read()
+}

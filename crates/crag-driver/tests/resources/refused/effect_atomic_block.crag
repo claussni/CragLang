@@ -1,0 +1,6 @@
+// §23.6: "A resource cannot be used in an is Pure function, an atomic block
+// or an update closure." E0601 is the code of an effect where the context
+// forbids it. [E0601]
+fn f(p: Ext[Res]) -> Int {
+  atomic { p.use { h -> h.read() } }
+}

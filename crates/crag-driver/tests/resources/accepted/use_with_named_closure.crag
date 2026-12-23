@@ -1,0 +1,10 @@
+// §23.3.2: "Of the access functions of §9.3 a resource binding offers only
+// use with a closure". The closure is the parameter `f` of `use` (§9.3).
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let a = r.use(f: { h -> h.read() })
+  let b = use(r, f: { h -> h.read() })
+  let done = r.close()
+  if done is CloseError { return done }
+  a + b
+}

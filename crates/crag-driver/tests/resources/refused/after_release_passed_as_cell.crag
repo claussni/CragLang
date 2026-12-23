@@ -1,0 +1,12 @@
+// §23.3.4 rule 2: "After a consume call the binding is dead, and any later use
+// is a compile error."
+// [E0664]
+fn peek(p: Ext[Res]) -> Int {
+  p.use { h -> h.read() }
+}
+
+fn f() -> Int {
+  ext r = fresh()
+  let done = r.close()
+  peek(r)
+}

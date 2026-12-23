@@ -1,0 +1,16 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, an else
+// part, and an error value leaving the block."
+// The exit is the else part of a `let … else` (§7.1.1). [E0663]
+fn other(n: Int) -> Int | MakeError {
+  if n < 0 { return MakeError(n: n) }
+  n
+}
+
+fn f(n: Int) -> Int | CloseError {
+  ext r = fresh()
+  let v: Int = other(n) else e { return 0 }
+  let done = r.close()
+  if done is CloseError { return done }
+  v
+}

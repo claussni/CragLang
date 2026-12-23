@@ -1,0 +1,12 @@
+// Ruling 3: "A closure that captures a resource binding is dead once the
+// binding is released: calling or passing it afterwards is E0664 (§23.3.4
+// rule 2, "any later use is a compile error")."
+// The `var` holds the closure over `r` by assignment. [E0664]
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  var g: () -> Int = { -> 0 }
+  g = { -> r.use { h -> h.read() } }
+  let done = r.close()
+  if done is CloseError { return done }
+  g()
+}

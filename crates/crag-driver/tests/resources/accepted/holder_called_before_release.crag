@@ -1,0 +1,14 @@
+// §23.3.4 rule 4: "Closures may still borrow". Ruling 3 makes the closure
+// dead "once the binding is released", not before.
+fn run(g: () -> Int) -> Int {
+  g()
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let g = { -> r.use { h -> h.read() } }
+  let n = g() + run(g)
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

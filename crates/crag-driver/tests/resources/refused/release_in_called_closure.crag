@@ -1,0 +1,9 @@
+// §23.3.4 rule 4: "Release happens only in the owner's own scope. A consume
+// call or a move inside a closure, a combinator branch, a task started
+// through a group, an atomic block or an update closure is a compile error".
+// Calling the closure once does not make its body the owner's scope.
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let shut = { -> r.close() }
+  shut()
+}

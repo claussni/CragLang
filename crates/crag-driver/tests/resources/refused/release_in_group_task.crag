@@ -1,0 +1,15 @@
+// §23.3.4 rule 4: "Release happens only in the owner's own scope. A consume
+// call or a move inside a closure, a combinator branch, a task started
+// through a group, an atomic block or an update closure is a compile error".
+// [E0665]
+import std.task
+
+fn f() -> Int {
+  ext r = fresh()
+  all { g ->
+    g.start { ->
+      let done = r.close()
+    }
+  }
+  0
+}

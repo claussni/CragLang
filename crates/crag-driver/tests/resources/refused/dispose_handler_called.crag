@@ -1,0 +1,5 @@
+// §23.2 rule 3: "the runtime alone calls that function, and a direct call of
+// it is a compile error." [E0674]
+fn f(p: Res) -> () {
+  abandonRes(p)
+}

@@ -1,0 +1,6 @@
+// §23.3.1: "An acquirer call or the constructor of a resource type is allowed
+// in exactly two positions (...), and anywhere else is a compile error".
+// [E0662]
+fn f() -> Int {
+  read(fresh())
+}

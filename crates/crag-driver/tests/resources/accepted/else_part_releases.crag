@@ -1,0 +1,22 @@
+// §23.3.4, the `firstLine` example: "this path must release too"; rule 4: "An
+// else part (§7.1.1) is not such a closure: it runs at most once, in the
+// owner's scope, and must leave."
+type Odd(..Error)
+
+fn even(r: Res) -> Int | Odd {
+  if r.n == 3 { return Odd }
+  r.n
+}
+
+fn f() -> Int | MakeError | Odd | CloseError {
+  ext r = make(2) else e { return e }
+  let n: Int = r.use { h -> h.even() } else e {
+    case r.close() {
+      _ -> ()
+    }
+    return e
+  }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

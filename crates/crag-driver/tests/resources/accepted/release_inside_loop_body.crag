@@ -1,0 +1,8 @@
+// §23.3.4 rule 2 refuses a consume call inside a loop only "on a binding
+// declared outside it"; this binding's scope is the loop's body.
+fn f() -> () {
+  for i in [1, 2] {
+    ext r = fresh()
+    let done = r.close()
+  }
+}

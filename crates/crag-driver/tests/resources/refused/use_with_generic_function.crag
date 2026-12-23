@@ -1,0 +1,13 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form"; of `use`: "its U
+// does not" take the resource type. Here `same` is the closure of `use`.
+fn same[T](x: T) -> T {
+  x
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  ext r2 = r.use(same)
+  let first = r2.close()
+  r.close()
+}

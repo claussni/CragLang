@@ -1,0 +1,31 @@
+// §23.2, hint: "a Transaction must end in commit or in abort, and the
+// compiler checks that exactly one of them runs on every path."
+form Transaction[T] {
+  consume commit(t: T) -> ()
+  consume abort(t: T) -> ()
+}
+
+opaque type Tx(n: Int) is { Transaction, Immediate } on Dispose dropTx
+
+fn begin() -> Tx {
+  Tx(n: 1)
+}
+
+fn commit(t: Tx) -> () {
+  ()
+}
+
+fn abort(t: Tx) -> () {
+  ()
+}
+
+fn dropTx(t: Tx) -> () {}
+
+fn f(flag: Bool) -> () {
+  ext t = begin()
+  if flag {
+    t.commit()
+  } else {
+    t.abort()
+  }
+}

@@ -1,0 +1,17 @@
+// Ruling 12: "A resource form is fitted only by a type that declares it with
+// is (§23.2 rule 2: "A type fits it only by declaring it with is; defining
+// the functions is not enough") ... This holds for bounds and where clauses
+// too." [E0679]
+type Plain(n: Int)
+
+fn close(p: Plain) -> () | CloseError {
+  ()
+}
+
+fn peekAny[T](x: T) -> Int where Closable[T] {
+  1
+}
+
+fn f() -> Int {
+  peekAny(Plain(n: 1))
+}

@@ -1,0 +1,14 @@
+// Ruling 11: "may be bounded by resource forms only, in its bound and in
+// where clauses alike"; so a resource form in a `where` clause bounds the
+// parameter as one in brackets does (ruling 1).
+fn peekW[T](c: Ext[T]) -> Int where Closable[T] {
+  1
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = peekW(r)
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

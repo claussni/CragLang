@@ -1,0 +1,9 @@
+// §23.3.2: "Of the access functions of §9.3 a resource binding offers only
+// use with a closure; the closure-less use() would hand the value out, so it
+// does not exist for it. update, swap and empty would move a resource into or
+// out of the binding, so they do not exist for it." [E0675]
+fn f() -> () | CloseError {
+  ext r = fresh()
+  r.update { h -> h }
+  r.close()
+}

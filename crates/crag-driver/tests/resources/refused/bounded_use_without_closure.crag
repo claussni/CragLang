@@ -1,0 +1,8 @@
+// Ruling 1: "inside that function the parameter counts as a resource type and
+// every rule of Chapter 23 applies to it".
+// §23.3.2: "the closure-less use() would hand the value out, so it does not
+// exist for it." [E0675]
+fn through[T: Closable](c: Ext[T]) -> Int {
+  let v = c.use()
+  1
+}

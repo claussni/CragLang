@@ -1,0 +1,14 @@
+// Ruling 11: "A type parameter that is instantiated with a resource type may
+// be bounded by resource forms only, in its bound and in where clauses alike.
+// Any other bound on it makes the instantiation E0676."
+// The bound `Res` is a named type (§4.2), not a resource form. [E0676]
+fn same[T: Res](x: T) -> T {
+  x
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  ext r2 = r.use { h -> same(h) }
+  let first = r2.close()
+  r.close()
+}

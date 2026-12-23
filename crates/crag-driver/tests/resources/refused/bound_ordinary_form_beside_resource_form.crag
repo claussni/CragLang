@@ -1,0 +1,39 @@
+// Ruling 11: "A type parameter that is instantiated with a resource type may
+// be bounded by resource forms only, in its bound and in where clauses alike.
+// Any other bound on it makes the instantiation E0676."
+// `Tagged` is a resource form, `Shut` an ordinary one whose `close` the
+// consume function of `Closable` fills: `shut` would release a borrow.
+// [E0676]
+form Tagged[T] {
+  consume drop(x: T) -> ()
+}
+
+form Shut[T] {
+  close(x: T) -> () | CloseError
+}
+
+opaque type Two(n: Int) is { Closable, Tagged, Immediate } on Dispose abandonTwo
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn drop(t: Two) -> () {
+  ()
+}
+
+fn abandonTwo(t: Two) -> () {}
+
+fn shut[T: Tagged](x: T) -> () | CloseError where Shut[T] {
+  x.close()
+}
+
+fn f() -> () | CloseError {
+  ext t = two()
+  let first = t.use { h -> shut(h) }
+  t.close()
+}

@@ -1,0 +1,11 @@
+// Ruling 3: "A closure that captures a resource binding is dead once the
+// binding is released: calling or passing it afterwards is E0664 (§23.3.4
+// rule 2, "any later use is a compile error")."
+// The closure is the value of one arm of the `if`. [E0664]
+fn f(flag: Bool) -> Int | CloseError {
+  ext r = fresh()
+  let g = if flag { { -> r.use { h -> h.read() } } } else { { -> 2 } }
+  let done = r.close()
+  if done is CloseError { return done }
+  g()
+}

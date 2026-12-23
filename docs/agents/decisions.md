@@ -664,3 +664,35 @@ Format:
   merging with the gaps recorded; a new design that tracks resource
   values rather than types and call forms.
 - By: maintainer, 2026-12-23 (recorded by the session)
+
+## 2026-12-23: Diagnostic codes of Chapter 23: rulings 10 to 12
+- Context: plan `resource-forms`; "Chapter 23, closing by restriction
+  (rulings 10 to 12)" adds two rules that have no code. It extends the
+  tables of "Diagnostic codes of Chapter 23" and "Diagnostic codes of
+  Chapter 23: the rulings"; the tests in
+  `crates/crag-driver/tests/resources.rs` assert these numbers.
+- Decision:
+
+  | Code | Name | Rule | Section |
+  | --- | --- | --- | --- |
+  | E0678 | ResourceParent | A resource type declared with a parent that is not a resource type: a named type, an anonymous record (§3.8), `Error` or `Signal`. | Ruling 10; §23.3.3 rule 1 |
+  | E0679 | ResourceFormNotDeclared | A type argument given for a type parameter that a resource form bounds, in brackets or in a `where` clause, when the type does not declare the form with `is`, has no parent that does, and is no type parameter bounded by it. | Ruling 12; §23.2 rule 2 |
+
+  The rest of the entry keeps existing codes: E0661 for a resource
+  value converted to a type without that resource type as a member
+  (ruling 10; the tests reach it through the open record types of
+  §3.8.1, the one such route found that needs no parent); E0676 for a
+  resource type given to a parameter with a bound that is not a
+  resource form (ruling 11); E0675 for a call on the binding that
+  resolves to a function which is no consume function and does not
+  take `Ext[T]` first, whatever its name; E0664 for a holder used
+  after its binding's scope has ended, and for one bound by a
+  `let … else` or a `case` arm pattern.
+- Alternatives: E0502 (FormMissing) for ruling 12 (rejected: its entry
+  says "Fitting is structural: nothing is declared on the type, so the
+  only way to fit is to have the functions", the opposite rule, and its
+  fix, defining the function, does not help here); E0501 (FitBound) for
+  ruling 12 (rejected: it is the rule of a named type as a bound,
+  §4.2); E0669 for ruling 10 (rejected: the type is nominal; the fix is
+  to drop the parent or make it a resource type).
+- By: test-author, 2026-12-23

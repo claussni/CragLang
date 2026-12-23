@@ -1,0 +1,5 @@
+// §23.2 rule 6: "The result of a consume function cannot contain a resource
+// type." [E0672]
+form Renewable[T] {
+  consume renew(r: T) -> T | CloseError
+}

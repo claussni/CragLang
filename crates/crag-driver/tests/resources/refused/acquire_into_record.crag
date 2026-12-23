@@ -1,0 +1,9 @@
+// §23.3.1: "An acquirer call or the constructor of a resource type is allowed
+// in exactly two positions (...), and anywhere else is a compile error".
+// §23.1 item 1: "a resource is never stored in a data structure".
+type Box[T](v: T)
+
+fn f() -> Int {
+  let b = Box(v: fresh())
+  1
+}

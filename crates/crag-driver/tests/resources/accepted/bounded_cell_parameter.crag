@@ -1,0 +1,15 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)". Ruling 2 for the method form.
+fn peekAny[T: Closable](c: Ext[T]) -> Int {
+  1
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let a = peekAny(r)
+  let b = r.peekAny()
+  let done = r.close()
+  if done is CloseError { return done }
+  a + b
+}

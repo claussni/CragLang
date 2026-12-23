@@ -1,0 +1,7 @@
+// §23.2 rule 8: "A resource type is never Solid (§3.11) or Storable (Chapter
+// 21)". E0607 is the code of a type asserted Solid that is not. [E0607]
+opaque type Bare(n: Int) is { Closable, Solid }
+
+fn close(b: Bare) -> () | CloseError {
+  ()
+}

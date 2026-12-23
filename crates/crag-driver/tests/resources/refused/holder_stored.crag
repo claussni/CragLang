@@ -1,0 +1,10 @@
+// §23.6: "A closure that captures a resource binding borrows it and is
+// bindings-only (§3.12), like a closure that captures a ref." §3.12: "never
+// stored in a data structure or a ref, and never returned". [E0603]
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let kept = [{ -> r.use { h -> h.read() } }]
+  let done = r.close()
+  if done is CloseError { return done }
+  0
+}

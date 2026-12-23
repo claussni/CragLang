@@ -1,0 +1,9 @@
+// §23.3.3: "A parameter of resource type T is a borrow"; rule 1: "Passing it
+// on to another borrowing call ... is fine." The `case` arm narrows the
+// borrow (§7.2); nothing is stored or returned.
+fn f(p: Res | Int) -> Int {
+  case p {
+    q: Res -> q.read()
+    n: Int -> n
+  }
+}

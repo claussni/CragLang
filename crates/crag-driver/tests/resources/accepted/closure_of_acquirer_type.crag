@@ -1,0 +1,7 @@
+// §23.3.1: "The result expression of a closure of acquirer type counts as the
+// result of an acquirer, so a make closure may call an acquirer."
+fn f() -> () | CloseError {
+  let mk = { -> fresh() }
+  ext r = mk()
+  r.close()
+}

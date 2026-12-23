@@ -1,0 +1,12 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, ...".
+fn f(flag: Bool) -> Int | CloseError {
+  ext r = fresh()
+  if flag {
+    let early = r.close()
+    return 0
+  }
+  let done = r.close()
+  if done is CloseError { return done }
+  1
+}

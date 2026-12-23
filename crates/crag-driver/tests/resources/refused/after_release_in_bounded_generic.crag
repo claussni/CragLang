@@ -1,0 +1,9 @@
+// §23.3.4 rule 2: "After a consume call the binding is dead, and any later use
+// is a compile error."
+// Ruling 1: "inside that function the parameter counts as a resource type and
+// every rule of Chapter 23 applies to it". [E0664]
+fn hold[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  let first = x.close()
+  x.close()
+}

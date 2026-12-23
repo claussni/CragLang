@@ -1,0 +1,6 @@
+// §23.1 item 1: "Only an ext binding (§9.6) names a resource. A let, var or
+// ref binding of a resource type is a compile error".
+fn f() -> Int {
+  let r = fresh()
+  0
+}

@@ -1,0 +1,17 @@
+// Ruling 3: "A closure that captures a resource binding is dead once the
+// binding is released: calling or passing it afterwards is E0664 (§23.3.4
+// rule 2, "any later use is a compile error")."
+// Rulings 10 to 12, plain fixes: "a holder of a resource binding (ruling 3)
+// is dead once that binding's scope has ended". The second pass of the loop
+// calls the closure over the `r` of the first. [E0664]
+fn f() -> Int {
+  var g: () -> Int = { -> 0 }
+  var n = 0
+  for i in [1, 2] {
+    n = n + g()
+    ext r = fresh()
+    g = { -> r.use { h -> h.read() } }
+    let done = r.close()
+  }
+  n
+}

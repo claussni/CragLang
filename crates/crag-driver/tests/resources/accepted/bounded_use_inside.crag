@@ -1,0 +1,13 @@
+// §23.5.3: `borrow[T: Closable, V](p: Ext[Pool[T]], body: (T) -> V) -> V`.
+// Ruling 1: `T` is bounded by a resource form; `V` takes `Int` here.
+fn with[T: Closable, V](c: Ext[T], body: (T) -> V) -> V {
+  c.use { h -> body(h) }
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.with { h -> h.read() }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

@@ -1,0 +1,6 @@
+// Ruling 1: "inside that function the parameter counts as a resource type and
+// every rule of Chapter 23 applies to it".
+// §23.3.3 rule 1: "A borrow cannot be ... returned". [E0661]
+fn same[T: Closable](x: T) -> T {
+  x
+}

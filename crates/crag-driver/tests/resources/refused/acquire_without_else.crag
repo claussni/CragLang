@@ -1,0 +1,6 @@
+// §23.3.1: "Without else, the initializer's type must have no other
+// members." [E0673]
+fn f() -> () | CloseError {
+  ext r = make(1)
+  r.close()
+}

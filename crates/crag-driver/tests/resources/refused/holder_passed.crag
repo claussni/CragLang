@@ -1,0 +1,15 @@
+// Ruling 3: "A closure that captures a resource binding is dead once the
+// binding is released: calling or passing it afterwards is E0664 (§23.3.4
+// rule 2, "any later use is a compile error")."
+// [E0664]
+fn run(g: () -> Int) -> Int {
+  g()
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let g = { -> r.use { h -> h.read() } }
+  let done = r.close()
+  if done is CloseError { return done }
+  run(g)
+}

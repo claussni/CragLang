@@ -1,0 +1,10 @@
+// §23.3.1: `ext f = File.open(path) else e { return e }`; §23.3.2:
+// `let n = f.use { h -> h.read(16) }`; §23.3.4: `let done = f.close()`,
+// `if done is CloseError { return done }`.
+fn f() -> Int | MakeError | CloseError {
+  ext r = make(1) else e { return e }
+  let n = r.use { h -> h.read() }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

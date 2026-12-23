@@ -1,0 +1,16 @@
+// Ruling 2: "A function whose first parameter is Ext[T] may be called on the
+// binding in method form"; §23.8 item 1 "is read as excluding borrowing
+// functions". Rulings 10 to 12, plain fixes: "whether a call on the binding
+// is a consume call is decided by the function the call resolves to, never by
+// its name". This `close` takes `Res | Int` first, not `Ext[T]`, and is no
+// consume function. [E0675]
+fn close(x: Res | Int, hard: Int) -> Int {
+  1
+}
+
+fn f() -> Int {
+  ext r = fresh()
+  let n = r.close(7)
+  let done = r.close()
+  n
+}

@@ -1,0 +1,14 @@
+// §23.3.3 rule 2: "A borrow cannot be released. Calling a consume function on
+// one is a compile error." The call is lifted over the union (§4.6.1).
+// [E0666]
+opaque type Other(n: Int) is { Closable, Immediate } on Dispose abandonOther
+
+fn close(o: Other) -> () | CloseError {
+  ()
+}
+
+fn abandonOther(o: Other) -> () {}
+
+fn shut(p: Res | Other) -> () | CloseError {
+  p.close()
+}

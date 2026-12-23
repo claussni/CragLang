@@ -1,0 +1,11 @@
+// Ruling 1: "inside that function the parameter counts as a resource type and
+// every rule of Chapter 23 applies to it": `() -> T` is of acquirer type,
+// `x` is the owner, and `x.close()` is the consume function of the bound.
+fn hold[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  x.close()
+}
+
+fn f() -> () | CloseError {
+  hold(fresh)
+}

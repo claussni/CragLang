@@ -1,0 +1,14 @@
+// Ruling 3: "A closure that captures a resource binding is dead once the
+// binding is released: calling or passing it afterwards is E0664 (§23.3.4
+// rule 2, "any later use is a compile error")."
+// Rulings 10 to 12, plain fixes: "a let … else, a case arm pattern and a for
+// pattern that bind a holder make holders". [E0664]
+fn f() -> Int {
+  ext r = fresh()
+  let k: () -> Int = { -> r.use { h -> h.read() } } else e {
+    let early = r.close()
+    return 0
+  }
+  let done = r.close()
+  k()
+}

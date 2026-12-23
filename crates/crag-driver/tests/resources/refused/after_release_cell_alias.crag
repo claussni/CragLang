@@ -1,0 +1,11 @@
+// §23.3.4 rule 2: "After a consume call the binding is dead, and any later use
+// is a compile error."
+// §23.1 item 3: "nothing uses the resource afterwards". `c` is the cell of
+// `r` under a second name.
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let c = r
+  let done = r.close()
+  if done is CloseError { return done }
+  c.use { h -> h.read() }
+}

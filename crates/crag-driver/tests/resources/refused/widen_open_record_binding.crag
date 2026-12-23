@@ -1,0 +1,8 @@
+// Ruling 10: "A value of a resource type is never converted to a type that
+// does not have that resource type as a member; such a conversion is an
+// escape of the borrow (E0661, §23.3.3 rule 1)."
+// [E0661]
+fn f(p: Res) -> Int {
+  let kept: (n: Int, ..) = p
+  kept.n
+}

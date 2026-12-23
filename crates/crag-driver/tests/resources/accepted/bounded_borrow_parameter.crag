@@ -1,0 +1,14 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form". §23.3.3 rule 1:
+// "Passing it on to another borrowing call ... is fine."
+fn peekAny[T: Closable](x: T) -> Int {
+  1
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.use { h -> peekAny(h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

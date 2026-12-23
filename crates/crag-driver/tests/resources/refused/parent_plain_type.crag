@@ -1,0 +1,11 @@
+// Ruling 10: "A resource type has only resource types as parents: declaring
+// one with a parent that is not a resource type is an error." [E0678]
+type Base(n: Int)
+
+opaque type Kid(..Base) is { Closable, Immediate } on Dispose abandonKid
+
+fn close(k: Kid) -> () | CloseError {
+  ()
+}
+
+fn abandonKid(k: Kid) -> () {}

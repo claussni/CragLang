@@ -1,0 +1,9 @@
+// §23.1 item 2: "The scope of the ext binding owns the resource and must
+// release it." The scope is the block of the `if`.
+fn f(flag: Bool) -> Int {
+  if flag {
+    ext r = fresh()
+    let done = r.close()
+  }
+  1
+}

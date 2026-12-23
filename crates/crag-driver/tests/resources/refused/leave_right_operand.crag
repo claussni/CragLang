@@ -1,0 +1,14 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, an else
+// part, and an error value leaving the block."
+// The right operand of `and` runs on one path only; on the other `r` is live
+// at the end. §23.3.4 rule 3: "Where paths join ..., the binding must be in
+// the same state on all of them."
+fn ok(u: () | CloseError) -> Bool {
+  True
+}
+
+fn f(flag: Bool) -> Bool {
+  ext r = fresh()
+  flag and ok(r.close())
+}

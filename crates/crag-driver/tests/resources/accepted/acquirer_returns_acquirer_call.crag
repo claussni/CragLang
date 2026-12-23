@@ -1,0 +1,6 @@
+// §23.3.1, position 2: "as the result expression of an acquirer, including
+// after return, where it flows on to the caller."
+fn again(n: Int) -> Res | MakeError {
+  if n == 0 { return fresh() }
+  make(n)
+}

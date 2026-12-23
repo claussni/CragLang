@@ -1,0 +1,15 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// The `A` of `apply` takes `Res`. [E0676]
+fn apply[A, B](f: (A) -> B, a: A) -> B {
+  f(a)
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.use { h -> apply(read, h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

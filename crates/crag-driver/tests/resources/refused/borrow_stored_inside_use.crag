@@ -1,0 +1,11 @@
+// §23.3.3: a borrow is the value "for one call, as the parameter of an ext
+// closure" is; rule 1: "A borrow cannot be stored in a data structure or a
+// ref". [E0661]
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let n = r.use { h ->
+    let kept = [h]
+    1
+  }
+  r.close()
+}

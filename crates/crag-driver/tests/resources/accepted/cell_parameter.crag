@@ -1,0 +1,22 @@
+// §23.3.3 rule 4: "A function that needs the binding itself ... takes a
+// parameter of type Ext[T] and is called with the binding". Ruling 2: "A
+// function whose first parameter is Ext[T] may be called on the binding in
+// method form, r.f(…) ...; the function's name does not matter."
+fn peek(p: Ext[Res]) -> Int {
+  p.use { h -> h.read() }
+}
+
+fn update(p: Ext[Res], n: Int) -> Int {
+  p.use { h -> h.read() + n }
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let a = r.peek()
+  let b = peek(r)
+  let c = r.update(3)
+  let d = update(r, 3)
+  let done = r.close()
+  if done is CloseError { return done }
+  a + b + c + d
+}

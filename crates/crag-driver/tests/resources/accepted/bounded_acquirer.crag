@@ -1,0 +1,11 @@
+// Ruling 1: "inside that function the parameter counts as a resource type",
+// so `build` is an acquirer (§23.3.1: "A function whose result type has a
+// resource member is an acquirer") and `mk()` is its result expression.
+fn build[T: Closable](mk: () -> T) -> T {
+  mk()
+}
+
+fn f() -> () | CloseError {
+  ext r = build(fresh)
+  r.close()
+}

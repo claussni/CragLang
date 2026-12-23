@@ -1,0 +1,9 @@
+// §23.3.2: "Calling it on the binding itself, as f.read(16), is a compile
+// error, so every lock a program takes is visible." [E0675]
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.read()
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

@@ -1,0 +1,8 @@
+// §23.3.3: a borrow is the value "for one call, as the parameter of an ext
+// closure" is; rule 2: "A borrow cannot be released. Calling a consume
+// function on one is a compile error." [E0666]
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let first = r.use { h -> h.close() }
+  r.close()
+}

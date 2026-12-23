@@ -1,0 +1,12 @@
+// Ruling 1: "inside that function the parameter counts as a resource type and
+// every rule of Chapter 23 applies to it". §23.3.3 rule 4, of an Ext[T]
+// parameter: "It borrows in the same way and cannot release it." [E0666]
+fn shut[T: Closable](c: Ext[T]) -> () | CloseError {
+  c.close()
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let first = shut(r)
+  r.close()
+}

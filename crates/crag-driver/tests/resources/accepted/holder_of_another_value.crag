@@ -1,0 +1,10 @@
+// Ruling 3 is of "A closure that captures a resource binding"; this closure
+// captures the Int that `use` gave, so it lives on after the release.
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.use { h -> h.read() }
+  let g = { -> n + 1 }
+  let done = r.close()
+  if done is CloseError { return done }
+  g() + n
+}

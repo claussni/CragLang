@@ -1,0 +1,9 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, an else
+// part, and an error value leaving the block."
+// Ruling 1: "inside that function the parameter counts as a resource type and
+// every rule of Chapter 23 applies to it". [E0663]
+fn hold[T: Closable](mk: () -> T) -> Int {
+  ext x = mk()
+  1
+}

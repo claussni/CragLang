@@ -1,0 +1,5 @@
+// §23.3.3 rule 1: "A borrow cannot be stored in a data structure or a ref,
+// returned, or captured by a closure that escapes (§6.4.1)." [E0661]
+fn f(p: Res) -> () -> Int {
+  { -> p.read() }
+}

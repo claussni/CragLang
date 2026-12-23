@@ -1,0 +1,16 @@
+// Ruling 2: "A function whose first parameter is Ext[T] may be called on the
+// binding in method form ...; the function's name does not matter." Rulings
+// 10 to 12, plain fixes: "whether a call on the binding is a consume call is
+// decided by the function the call resolves to, never by its name". The
+// first call borrows; the second is the consume function of `Closable`.
+fn close(c: Ext[Res], hard: Int) -> Int {
+  hard
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.close(1)
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

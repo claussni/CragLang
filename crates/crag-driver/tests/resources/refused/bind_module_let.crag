@@ -1,0 +1,4 @@
+// §23.1 item 1: "Only an ext binding (§9.6) names a resource. A let, var or
+// ref binding of a resource type is a compile error". §23.3.1: an acquirer
+// call "is allowed in exactly two positions".
+let global = fresh()

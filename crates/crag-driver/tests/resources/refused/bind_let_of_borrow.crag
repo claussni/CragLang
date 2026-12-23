@@ -1,0 +1,6 @@
+// §23.1 item 1: "A let, var or ref binding of a resource type is a compile
+// error". [E0660]
+fn f(p: Res) -> Int {
+  let again = p
+  0
+}

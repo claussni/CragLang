@@ -1,0 +1,14 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, an else
+// part, and an error value leaving the block."
+// The scope is the body of the group task (§10.2.1). [E0663]
+import std.task
+
+fn f() -> () {
+  all { g ->
+    g.start { ->
+      ext r = fresh()
+      ()
+    }
+  }
+}

@@ -1,0 +1,13 @@
+// Ruling 4: "A type whose parent is a resource type is a resource type, with
+// its parent's resource forms." §23.1 item 1: "A let, var or ref binding of a
+// resource type is a compile error".
+opaque type Sub(..Res, m: Int)
+
+fn sub() -> Sub {
+  Sub(n: 1, m: 2)
+}
+
+fn f() -> Int {
+  let s = sub()
+  0
+}

@@ -1,0 +1,12 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// The `T` of `build` takes `Res`. [E0676]
+fn build[T](mk: () -> T) -> T {
+  mk()
+}
+
+fn f() -> () | CloseError {
+  ext r = build(fresh)
+  r.close()
+}

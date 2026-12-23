@@ -1,0 +1,15 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// "This closes ... fn same[T](x: T) -> T { x }". §23.3.3 rule 3: "Only an
+// acquirer can have a resource type in its result".
+fn same[T](x: T) -> T {
+  x
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  ext r2 = r.use { h -> same(h) }
+  let first = r2.close()
+  r.close()
+}

@@ -1,0 +1,6 @@
+// §23.2 rule 8: "The automatic forms that compare or copy values, such as Eq,
+// are switched off for it (§3.11)." Ruling 7. E0303 is the code of a call no
+// function fits; `==` is the call of the function of Eq. [E0303]
+fn alike(a: Res, b: Res) -> Bool {
+  a == b
+}

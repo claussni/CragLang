@@ -1,0 +1,10 @@
+// §23.3.3 rule 1: "A borrow cannot be ... returned"; rule 3: "Only an
+// acquirer can have a resource type in its result, so a borrow cannot be
+// passed through to the caller." §23.7: "an acquirer that returns a borrow".
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let id: (Res) -> Res = { x -> x }
+  ext r2 = r.use { h -> id(h) }
+  let first = r2.close()
+  r.close()
+}

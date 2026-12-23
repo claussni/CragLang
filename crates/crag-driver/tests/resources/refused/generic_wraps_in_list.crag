@@ -1,0 +1,13 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// §23.1 item 1: "a resource is never stored in a data structure". [E0676]
+fn one[T](x: T) -> List[T] {
+  [x]
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let kept = r.use { h -> one(h) }
+  r.close()
+}

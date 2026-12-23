@@ -1,0 +1,11 @@
+// §23.3.4 rule 1: "On every path out of the binding's scope, exactly one
+// consume function of the form has run: normal completion, return, an else
+// part, and an error value leaving the block."
+// The scope is the block of the `if`. [E0663]
+fn f(flag: Bool) -> Int {
+  if flag {
+    ext r = fresh()
+    let n = r.use { h -> h.read() }
+  }
+  1
+}
