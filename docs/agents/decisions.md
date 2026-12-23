@@ -696,3 +696,17 @@ Format:
   §4.2); E0669 for ruling 10 (rejected: the type is nominal; the fix is
   to drop the parent or make it a resource type).
 - By: test-author, 2026-12-23
+
+## 2026-12-23: Ruling 10 of Chapter 23, a clarification
+- Context: the test-author read ruling 10's second sentence ("never
+  converted to a type that does not have that resource type as a
+  member") as also refusing a subtype of a resource type used as its
+  parent, against ruling 4.
+- Decision: the sentence is about leaving the resource types. A value
+  of a resource type converted to a type that is not a resource type
+  and has no resource member (an open record of §3.8.1, a
+  non-resource parent) is the escape. A subtype of a resource type
+  used as its resource parent stays a resource value and a borrow
+  where it was one; the rules of Chapter 23 go on applying to it.
+- By: the session, 2026-12-23, wording of its own recommendation; for
+  the maintainer to confirm with rulings 6 to 9.
