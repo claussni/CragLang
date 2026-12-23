@@ -76,7 +76,8 @@ pub(crate) fn bindings(pattern: &SyntaxNode, arm: bool, out: &mut Vec<Binding>) 
     }
 }
 
-fn idents(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
+/// The identifiers among the direct children of `node`.
+pub(crate) fn idents(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
     node.tokens()
         .filter(|t| t.kind() == LeafKind::Token(T::Ident))
 }

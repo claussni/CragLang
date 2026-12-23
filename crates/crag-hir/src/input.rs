@@ -68,6 +68,12 @@ pub struct Program {
     #[default]
     #[returns(ref)]
     pub type_indices: TypeIndices,
+    /// The function a REPL wraps the input at its prompt in: its module
+    /// and its name. A resource binding of that body has the session as
+    /// its scope (§23.8 item 7). None outside a session.
+    #[default]
+    #[returns(ref)]
+    pub prompt: Option<(ModuleId, String)>,
 }
 
 /// The type indices of another program by the canonical hash of each type

@@ -50,7 +50,7 @@ use crate::def::{
     HeaderKind, TypeLowerer, alias_target, place_positional, prelude_item, signature, type_header,
     value_type,
 };
-use crate::effect::{EffectSet, Walker};
+use crate::effect::{EffectSet, Inferred, Walker};
 use crate::escape::{EscapeLevel, EscapeWalker, Escapes};
 use crate::generic::{
     CallSite, Filling, Slot, bind, function_at, instantiate, mentions, slots, type_param_names,
@@ -60,6 +60,7 @@ use crate::group::{
 };
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{declared_fields, fields_of, is_subtype, join, normalize};
+use crate::resource::resource_cell;
 use crate::result::{
     Callee, Dispatch, DispatchArm, ErrorKind, InferenceResult, Iteration, Optional, Site, TypeError,
 };
@@ -168,16 +169,7 @@ pub fn infer_in_group<'db>(
         }
         _ => {
             let effects_of = |f: ItemId<'db>| cx.effects_of(f);
-            let mut walker = Walker::new(
-                db,
-                program,
-                body,
-                &cx.exprs,
-                &cx.bindings,
-                &cx.callees,
-                &effects_of,
-            );
-            walker.consumes = &cx.consumes;
+            let walker = Walker::new(db, program, body, cx.inferred(), &effects_of);
             let walked = walker.walk_body(body.pure);
             cx.lower.errors.extend(walked.errors);
             walked.effects
@@ -682,6 +674,16 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
     }
 
+    /// What is inferred so far, for a walk over the body.
+    fn inferred(&self) -> Inferred<'_, 'db> {
+        Inferred {
+            exprs: &self.exprs,
+            bindings: &self.bindings,
+            callees: &self.callees,
+            consumes: &self.consumes,
+        }
+    }
+
     // Expressions.
 
     fn synth(&mut self, id: ExprId) -> Ty<'db> {
@@ -773,7 +775,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                         )
                     });
                 }
-                if let Some(resource) = self.resource_cell(receiver_ty) {
+                if let Some(resource) = resource_cell(db, self.program, receiver_ty) {
                     let call = BindingCall {
                         id,
                         receiver: *receiver,
@@ -828,7 +830,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                         this.field(id, *receiver, present, *name, functions, None)
                     });
                 }
-                if let Some(resource) = self.resource_cell(receiver_ty) {
+                if let Some(resource) = resource_cell(db, self.program, receiver_ty) {
                     let call = BindingCall {
                         id,
                         receiver: *receiver,

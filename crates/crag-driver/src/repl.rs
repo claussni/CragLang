@@ -311,6 +311,11 @@ impl Repl {
     /// A session in the project, with the scratch image that runs it.
     pub fn new(mut project: Project, scratch: Scratch) -> Repl {
         let module = project.add_module(SESSION, SESSION, String::new());
+        // A resource binding at the prompt has the session as its scope,
+        // so the release check passes over the input's own bindings; a
+        // function defined at the prompt is checked as any (§23.8 item 7).
+        let prompt = Some((module, INPUT.to_string()));
+        project.program.set_prompt(&mut project.db).to(prompt);
         Repl {
             project,
             session: SessionModule {

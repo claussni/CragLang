@@ -416,6 +416,16 @@ impl<'a, 'db> Infer<'a, 'db> {
             expected,
             success,
         );
+        // What a resource binding does not offer (§23.3.2).
+        let offered = match &selection {
+            Selection::One(i) => &candidates[*i..=*i],
+            Selection::NoneViable => &candidates[..],
+            Selection::Several(_) => &[],
+        };
+        if self.access_refused(id, name, offered, &positional, fields.is_some()) {
+            self.unresolved(&positional, fields);
+            return self.err_ty();
+        }
         if matches!(selection, Selection::NoneViable)
             && let Some(ty) = self.lift(
                 id,

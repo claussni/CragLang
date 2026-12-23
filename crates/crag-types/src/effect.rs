@@ -301,6 +301,12 @@ fn cell_access<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) ->
     }
 }
 
+/// Whether a function is an access function of `ext`: the prelude's
+/// `use`, `update`, `swap` or `empty` on an `Ext[T]` (§9.3, §9.6).
+pub(crate) fn ext_access<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> bool {
+    matches!(cell_access(db, program, function), Some(Cell::Ext))
+}
+
 /// One operation with effects in a body: where it is, what it does, and
 /// the ref or `ext` binding it accesses directly.
 #[derive(Clone, Copy)]
@@ -317,6 +323,17 @@ pub struct Walked<'db> {
     pub errors: Vec<TypeError<'db>>,
 }
 
+/// What inference found in the body a walk is over.
+#[derive(Clone, Copy)]
+pub struct Inferred<'a, 'db> {
+    pub exprs: &'a [Option<Ty<'db>>],
+    pub bindings: &'a [Option<Ty<'db>>],
+    pub callees: &'a [(ExprId, Callee<'db>)],
+    /// The consume calls made on a resource binding: each takes the
+    /// binding's lock, an `ext` access (§23.6).
+    pub consumes: &'a [ExprId],
+}
+
 /// Walks the body of a function, test or value.
 pub struct Walker<'a, 'db> {
     pub db: &'db dyn Db,
@@ -328,9 +345,7 @@ pub struct Walker<'a, 'db> {
     /// The effects of a declared function: of its group's solution so
     /// far, or solved.
     pub effects_of: &'a dyn Fn(ItemId<'db>) -> EffectSet,
-    /// The consume calls made on a resource binding: each takes the
-    /// binding's lock, an `ext` access (§23.6).
-    pub consumes: &'a [ExprId],
+    consumes: &'a [ExprId],
     by_expr: HashMap<ExprId, usize>,
     /// The value each simple `let` binds.
     values: HashMap<BindingId, ExprId>,
@@ -349,11 +364,15 @@ impl<'a, 'db> Walker<'a, 'db> {
         db: &'db dyn Db,
         program: Program,
         body: &'a Body<'db>,
-        exprs: &'a [Option<Ty<'db>>],
-        bindings: &'a [Option<Ty<'db>>],
-        callees: &'a [(ExprId, Callee<'db>)],
+        inferred: Inferred<'a, 'db>,
         effects_of: &'a dyn Fn(ItemId<'db>) -> EffectSet,
     ) -> Self {
+        let Inferred {
+            exprs,
+            bindings,
+            callees,
+            consumes,
+        } = inferred;
         let by_expr = callees
             .iter()
             .enumerate()
@@ -395,7 +414,7 @@ impl<'a, 'db> Walker<'a, 'db> {
             bindings,
             callees,
             effects_of,
-            consumes: &[],
+            consumes,
             by_expr,
             values,
             dur_values,

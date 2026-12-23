@@ -14,33 +14,56 @@
 // You should have received a copy of the GNU General Public License along with
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
-//! Calls written on a resource binding (Specification §23.3.2, §23.3.4):
-//! a consume call, which is resolved on the resource in the cell, and
-//! `use` with a closure. The binding offers nothing else.
+//! Calls on a resource binding (Specification §23.3.2, §23.3.4): a
+//! consume call, which is resolved on the resource in the cell, and `use`
+//! with a closure. The binding offers nothing else, in whichever form the
+//! call is written.
 
 use super::*;
-use crate::resource::{consume_functions, resource_members};
+use crate::effect::ext_access;
+use crate::resource::{consume_functions, resource_cell};
 
 impl<'a, 'db> Infer<'a, 'db> {
-    /// The resource an `ext` cell of this type holds, if it holds one.
-    pub(super) fn resource_cell(&self, cell: Ty<'db>) -> Option<Ty<'db>> {
-        match cell.as_builtin(self.db) {
-            Some((Builtin::Ext, &[inner]))
-                if !resource_members(self.db, self.program, inner).is_empty() =>
-            {
-                Some(inner)
-            }
+    /// Whether a call is refused because its first argument is a resource
+    /// binding, or an `Ext[T]` parameter that borrows one, and `offered`,
+    /// the function it resolves to or, when none fits, its candidates,
+    /// has an access function of `ext` (§9.3) other than `use` with a
+    /// closure: the closure-less `use` would hand the resource out, and
+    /// `update`, `swap` and `empty` would move it (§23.3.2). The call may
+    /// be written `use(r)` or `r.use()`.
+    pub(super) fn access_refused(
+        &mut self,
+        id: ExprId,
+        name: Name<'db>,
+        offered: &[Candidate<'db>],
+        positional: &[Arg<'db>],
+        named: bool,
+    ) -> bool {
+        let (db, program) = (self.db, self.program);
+        let resource = match positional.first() {
+            Some(Arg::Typed(_, cell) | Arg::Receiver(_, cell)) => resource_cell(db, program, *cell),
             _ => None,
+        };
+        let Some(ty) = resource else {
+            return false;
+        };
+        let with_closure = name.text(db) == "use" && positional.len() == 2 && !named;
+        if with_closure || !offered.iter().any(|c| ext_access(db, program, c.function)) {
+            return false;
         }
+        let consumes = consume_functions(db, program, ty);
+        let kind = ErrorKind::ResourceBindingCall { name, ty, consumes };
+        self.error(Site::Expr(id), kind);
+        true
     }
 
     /// `r.name(args)`, or `r.name` without arguments, on a resource
     /// binding `r`. A consume function of the resource's form is called
     /// on the resource itself: the call takes the lock, runs the function
-    /// and ends the binding (§23.3.4). `use` with a closure is the one
-    /// access function (§23.3.2). Anything else is an error: a borrowing
-    /// call goes through `use`, and `use()`, `update`, `swap` and `empty`
-    /// would move the resource.
+    /// and ends the binding (§23.3.4). An access function is resolved on
+    /// the cell, where `access_refused` lets only `use` with a closure
+    /// pass (§23.3.2). Anything else is an error: a borrowing call goes
+    /// through `use`.
     pub(super) fn binding_call(
         &mut self,
         call: BindingCall<'_, 'db>,
@@ -60,7 +83,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         let receiver_ty = if consumes.contains(&name) {
             self.consumes.push(id);
             resource
-        } else if name.text(db) == "use" && matches!(args, Some(([_], None))) {
+        } else if functions.iter().any(|&f| ext_access(db, self.program, f)) {
             cell
         } else {
             let kind = ErrorKind::ResourceBindingCall {

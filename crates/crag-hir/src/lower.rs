@@ -39,6 +39,7 @@ use crate::hir::*;
 use crate::input::Program;
 use crate::items::{ItemId, ItemKind, Name, form_slots};
 use crate::literal::{self, Literal, Piece};
+use crate::patterns::idents;
 use crate::scope::{ModuleScope, Resolution};
 use crate::shadow::{Previous, Redeclaration};
 
@@ -411,10 +412,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
                     // `consume name(…)`: the name is the last of the
                     // identifiers, `consume` the one before it (§23.2
                     // rule 1).
-                    let mut names: Vec<SyntaxToken> = entry
-                        .tokens()
-                        .filter(|t| t.kind() == LeafKind::Token(T::Ident))
-                        .collect();
+                    let mut names: Vec<SyntaxToken> = idents(&entry).collect();
                     let Some(token) = names.pop() else {
                         continue;
                     };

@@ -84,10 +84,7 @@ pub use relate::{
     declared_fields, fields_of, is_subtype, join, normalize, parent, record_subtypes, subst,
     tested, unrefined,
 };
-pub use resource::{
-    consume_functions, consumed_by, contains_resource, resource_form, resource_forms,
-    resource_members, resource_type,
-};
+pub use resource::{resource_form, resource_type};
 pub use result::{
     Callee, Dispatch, DispatchArm, ErrorKind, Escape, Exit, InferenceResult, Iteration, Optional,
     Site, TypeError,

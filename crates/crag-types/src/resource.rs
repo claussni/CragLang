@@ -40,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use crag_db::Db;
 use crag_hir::{
     BindingId, BindingKind, Body, Expr, ExprId, FieldArg, ItemId, ItemKind, ModuleId, Name, Owner,
-    Program, Resolution, SESSION, Stmt, StrPart, hir_body, item_tree, module_scope, type_identity,
+    Program, Resolution, Stmt, StrPart, hir_body, item_tree, module_scope, type_identity,
 };
 
 use crate::def::{signature, type_def, type_header};
@@ -63,7 +63,7 @@ pub fn resource_form<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) 
 /// The resource forms a type declares in its `is` clause, which make it a
 /// resource type (§23.2 rule 2): defining the functions is not enough.
 #[crag_db::tracked(returns(ref))]
-pub fn resource_forms<'db>(
+pub(crate) fn resource_forms<'db>(
     db: &'db dyn Db,
     program: Program,
     item: ItemId<'db>,
@@ -88,22 +88,43 @@ pub fn resource_forms<'db>(
 
 /// Whether a type is a resource type: a declared type that names a
 /// resource form in its `is` clause (§23.2).
+#[crag_db::tracked(returns(copy))]
 pub fn resource_type<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
     matches!(ty.kind(db), TyKind::Named(item, _) if !resource_forms(db, program, *item).is_empty())
 }
 
 /// The members of a type that are resource types: what makes a function
 /// with this result an acquirer (§23.3.1).
-pub fn resource_members<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Vec<Ty<'db>> {
+pub(crate) fn resource_members<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+) -> Vec<Ty<'db>> {
     ty.members(db)
         .into_iter()
         .filter(|&m| resource_type(db, program, m))
         .collect()
 }
 
+/// The resource an `ext` cell of this type holds, if it holds one: the
+/// type of a resource binding and of an `Ext[T]` parameter that borrows
+/// one (§23.3.2, §23.3.3 rule 4).
+pub(crate) fn resource_cell<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    cell: Ty<'db>,
+) -> Option<Ty<'db>> {
+    match cell.as_builtin(db) {
+        Some((Builtin::Ext, &[inner])) if !resource_members(db, program, inner).is_empty() => {
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
 /// Whether a type contains a resource type: as a member, a type argument,
 /// a field of an anonymous record, or in a function type.
-pub fn contains_resource<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
+pub(crate) fn contains_resource<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
     let go = |t: &Ty<'db>| contains_resource(db, program, *t);
     match ty.kind(db) {
         TyKind::Error | TyKind::Param(..) => false,
@@ -137,7 +158,11 @@ fn form_functions<'db>(
 
 /// The names of the consume functions of a resource type: the calls that
 /// end it (§23.2).
-pub fn consume_functions<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Vec<Name<'db>> {
+pub(crate) fn consume_functions<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+) -> Vec<Name<'db>> {
     let mut names = Vec::new();
     for member in ty.members(db) {
         for (_, name, consume) in form_functions(db, program, member) {
@@ -152,7 +177,7 @@ pub fn consume_functions<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) ->
 /// The resource type a function is a consume function of: it is declared
 /// in the type's module under the name of a consume function of a form
 /// the type declares, and takes the type first (§23.2 rule 3).
-pub fn consumed_by<'db>(
+pub(crate) fn consumed_by<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
@@ -332,9 +357,9 @@ struct Walk<'a, 'db> {
     /// The resource type the body's own function consumes, whose first
     /// parameter it owns.
     consuming: Option<Ty<'db>>,
-    /// Whether the body is an input of the REPL, whose resource bindings
-    /// have the session as their scope (§23.8 item 7).
-    session: bool,
+    /// Whether the body is the input at a REPL's prompt, whose resource
+    /// bindings have the session as their scope (§23.8 item 7).
+    prompt: bool,
     owned: Vec<Owned<'db>>,
     reachable: bool,
     frames: u32,
@@ -376,7 +401,11 @@ impl<'a, 'db> Checker<'a, 'db> {
             callees: self.callees.iter().map(|(e, c)| (*e, c)).collect(),
             consumes: self.consumes.iter().copied().collect(),
             consuming: function.and_then(|f| consumed_by(db, program, f)),
-            session: self.owner.module(db).path(db) == SESSION,
+            prompt: function.is_some_and(|f| {
+                program.prompt(db).as_ref().is_some_and(|(module, name)| {
+                    f.module(db) == module && f.name(db).text(db) == name
+                })
+            }),
             owned: Vec::new(),
             reachable: true,
             frames: 0,
@@ -413,16 +442,6 @@ impl<'a, 'db> Walk<'a, 'db> {
     fn resources(&self, ty: Option<Ty<'db>>) -> Vec<Ty<'db>> {
         ty.map(|t| resource_members(self.cx.db, self.cx.program, t))
             .unwrap_or_default()
-    }
-
-    /// The resource an `ext` cell of this type holds.
-    fn cell_resource(&self, ty: Option<Ty<'db>>) -> Option<Ty<'db>> {
-        match ty?.as_builtin(self.cx.db) {
-            Some((Builtin::Ext, &[inner])) if !self.resources(Some(inner)).is_empty() => {
-                Some(inner)
-            }
-            _ => None,
-        }
     }
 
     fn name(&self, binding: BindingId) -> Option<Name<'db>> {
@@ -521,6 +540,14 @@ impl<'a, 'db> Walk<'a, 'db> {
         }
     }
 
+    /// A `return` or a `pass`: the way out of every scope of the function
+    /// or the closure it is written in.
+    fn leave(&mut self, exit: Exit, site: Option<Site>) {
+        let frames = self.frames;
+        self.exit(exit, site, |_, o| o.frames == frames);
+        self.reachable = false;
+    }
+
     fn exprs(&mut self, exprs: &[ExprId], position: Position) {
         for &e in exprs {
             self.expr(e, position);
@@ -555,7 +582,10 @@ impl<'a, 'db> Walk<'a, 'db> {
         let body = self.cx.body;
         let db = self.cx.db;
         match body.expr(id) {
-            Expr::Missing | Expr::Hole | Expr::Literal(_) | Expr::Embed | Expr::Pass => {}
+            Expr::Missing | Expr::Hole | Expr::Literal(_) | Expr::Embed => {}
+            // The unhandled alternatives leave the function or the closure
+            // with the error values among them (§8.2, §23.3.4 rule 1).
+            Expr::Pass => self.leave(Exit::Pass, Some(Site::Expr(id))),
             Expr::Str(parts) => {
                 for part in parts {
                     if let StrPart::Expr(e) = part {
@@ -814,6 +844,7 @@ impl<'a, 'db> Walk<'a, 'db> {
 
     fn block(&mut self, id: ExprId, stmts: &[Stmt], tail: Option<ExprId>, position: Position) {
         let body = self.cx.body;
+        let db = self.cx.db;
         let start = self.owned.len();
         for stmt in stmts {
             match stmt {
@@ -859,7 +890,9 @@ impl<'a, 'db> Walk<'a, 'db> {
                         self.otherwise(*otherwise);
                     }
                     if kind == BindingKind::Ext
-                        && let Some(ty) = self.cell_resource(self.binding_ty(*binding))
+                        && let Some(ty) = self
+                            .binding_ty(*binding)
+                            .and_then(|cell| resource_cell(db, self.cx.program, cell))
                     {
                         self.owned.push(Owned {
                             binding: *binding,
@@ -890,10 +923,7 @@ impl<'a, 'db> Walk<'a, 'db> {
                         let position = self.results.last().copied();
                         self.expr(*value, position.unwrap_or(Position::Plain));
                     }
-                    let frames = self.frames;
-                    let site = value.map(Site::Expr);
-                    self.exit(Exit::Return, site, |_, o| o.frames == frames);
-                    self.reachable = false;
+                    self.leave(Exit::Return, value.map(Site::Expr));
                 }
                 Stmt::On { handler, .. } => self.expr(*handler, Position::Plain),
                 Stmt::Fn { function, .. } => {
@@ -911,7 +941,7 @@ impl<'a, 'db> Walk<'a, 'db> {
         }
         // A resource binding at the prompt has the session as its scope
         // (§23.8 item 7).
-        let session = self.session && self.frames == 0 && Some(id) == body.root;
+        let session = self.prompt && self.frames == 0 && Some(id) == body.root;
         if !session {
             self.exit(Exit::End, None, |i, _| i >= start);
         }

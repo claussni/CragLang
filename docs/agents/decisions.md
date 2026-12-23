@@ -369,3 +369,59 @@ Format:
   REPL); rewriting the input into a session `let` that holds the cell,
   which needs E0603 lifted for session values and evaluates lazily.
 - By: implementer, 2026-12-23
+
+## 2026-12-23: Resource forms after the review (structure)
+- Context: plan `resource-forms`, the architect-reviewer's findings on
+  `0361ab5` (Spec §23.3.2, §23.3.4 rule 1, §23.8 item 7). It changes
+  items 2 and 4 of "How resource forms are built (structure)" where
+  said; the rest of that entry stands.
+- Decision:
+  1. A `pass` arm is an exit of its own, `Exit::Pass`, beside
+     `Exit::Return` and `Exit::End`, checked as a `return` is: every
+     binding of the function or closure it is written in must be
+     released (§23.3.4 rule 1, "an error value leaving the block";
+     §8.2). E0663 keeps its code; its message says "is not released
+     where this `pass` hands a value on" and points at the `pass`.
+     §23.7 gives no wording for this exit.
+  2. E0675 for the access functions is decided where a call is
+     resolved (`Infer::access_refused`, called from `resolve`), so the
+     plain form `use(r)` and the method form `r.use()` take one path.
+     A call is refused when its first argument has type `Ext[T]` with
+     a resource `T`, a binding or a parameter alike, and the function
+     it resolves to is the prelude's `use`, `update`, `swap` or `empty`
+     on `Ext` (`effect::ext_access`), unless it is `use` with one more
+     positional argument, the closure. When no candidate fits
+     (`empty(r)` on an `Ext[Res]`, which is no `Ext[Option[T]]`), the
+     call is refused if any candidate is such an access function, so
+     the error is E0675 and not E0303. A function of the program that
+     takes `Ext[T]` and happens to be named `update` is still called
+     with the binding (§23.3.3 rule 4). `binding_call` keeps only what
+     resolution cannot see: the consume call, resolved on the resource,
+     and the borrowing call `r.read()`, which is E0675 there. The
+     plain-call form of a consume call, `close(r)`, stays E0303 (item 4
+     of the earlier entry).
+  3. The REPL exemption is a flag the driver passes: the input
+     `Program::prompt`, the module and name of the function the REPL
+     wraps an input in, set once in `Repl::new`
+     (`crates/crag-driver/src/repl.rs`). The release check passes over
+     the end of the root block of that function only; every other body
+     of the session module is checked as any (§23.8 item 7). The driver
+     cannot filter the error out instead: `crag_mir` builds no MIR for
+     a body with type errors (`crates/crag-mir/src/build.rs`), so the
+     input would be refused all the same.
+  4. `crag_types` exports `resource_form` and `resource_type` only, as
+     the plan lists; `resource_type` is a tracked query. The other
+     queries of `crag_types::resource` are `pub(crate)`, and
+     `resource_cell` there is the one function that says which resource
+     an `Ext[T]` holds.
+  5. `effect::Walker::new` takes what inference found as one value,
+     `effect::Inferred` (types of expressions and bindings, callees,
+     consume calls), in place of a `consumes` field set after it: an
+     eighth argument would need a lint exemption.
+- Alternatives: a constant for the input function's name in `crag-hir`
+  beside `SESSION` (rejected: the type checker would know the REPL's
+  naming, and the plan puts the exemption in `repl.rs`); checking the
+  access functions in the release walk, after inference (rejected:
+  `empty(r)` does not resolve, so there is no callee to look at, and
+  the call would keep a resource type that later checks report again).
+- By: implementer, 2026-12-23

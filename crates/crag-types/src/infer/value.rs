@@ -340,15 +340,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             return ty;
         };
         let effects_of = |f: ItemId<'db>| self.effects_of(f);
-        let mut walker = Walker::new(
-            db,
-            self.program,
-            self.body,
-            &self.exprs,
-            &self.bindings,
-            &self.callees,
-            &effects_of,
-        );
+        let mut walker = Walker::new(db, self.program, self.body, self.inferred(), &effects_of);
         let mut pure = walker.closure(closure).is_empty();
         // A closure that captures what is not Solid is never Pure, so that
         // every Pure function value is Solid (§3.11). Where it must be, the

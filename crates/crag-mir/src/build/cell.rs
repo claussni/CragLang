@@ -450,16 +450,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let result = f_ty.as_fn(db).map(|(_, result, _)| result);
             (b.typed(f, f_ty), result)
         };
-        self.assign(
-            unit,
-            Rvalue::Intrinsic(Intrinsic::ExtLock, vec![cell.clone()]),
-        );
-        let value = |b: &mut Self| {
-            b.assign(
-                ty,
-                Rvalue::Intrinsic(Intrinsic::ExtValue, vec![cell.clone()]),
-            )
-        };
+        self.ext_lock(&cell);
+        let value = |b: &mut Self| b.ext_value(&cell, ty);
         let result = match access {
             Access::Get => value(self),
             Access::Use => {
@@ -531,8 +523,31 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 Operand::Local(out)
             }
         };
-        self.assign(unit, Rvalue::Intrinsic(Intrinsic::ExtUnlock, vec![cell]));
+        self.ext_unlock(cell);
         result
+    }
+
+    /// Takes the lock of an `ext` cell: what follows, up to `ext_unlock`,
+    /// runs once while the task holds it (§9.6).
+    fn ext_lock(&mut self, cell: &Operand<'db>) {
+        let unit = Ty::unit(self.db);
+        self.assign(
+            unit,
+            Rvalue::Intrinsic(Intrinsic::ExtLock, vec![cell.clone()]),
+        );
+    }
+
+    /// The value in an `ext` cell whose lock is held.
+    fn ext_value(&mut self, cell: &Operand<'db>, ty: Ty<'db>) -> Operand<'db> {
+        self.assign(
+            ty,
+            Rvalue::Intrinsic(Intrinsic::ExtValue, vec![cell.clone()]),
+        )
+    }
+
+    fn ext_unlock(&mut self, cell: Operand<'db>) {
+        let unit = Ty::unit(self.db);
+        self.assign(unit, Rvalue::Intrinsic(Intrinsic::ExtUnlock, vec![cell]));
     }
 
     /// A consume call on a resource binding (§23.3.4): it takes the
@@ -549,14 +564,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let unit = Ty::unit(db);
         let cell = self.expr(binding);
         let cell = Operand::Local(self.materialize(cell, cell_ty));
-        self.assign(
-            unit,
-            Rvalue::Intrinsic(Intrinsic::ExtLock, vec![cell.clone()]),
-        );
-        let value = self.assign(
-            ty,
-            Rvalue::Intrinsic(Intrinsic::ExtValue, vec![cell.clone()]),
-        );
+        self.ext_lock(&cell);
+        let value = self.ext_value(&cell, ty);
         let value = self.materialize(value, ty);
         if crag_types::dispose_handler(db, self.program, ty).is_some() {
             self.assign(
@@ -570,7 +579,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.given.remove(&binding);
         let result_ty = self.ty(expr);
         let result = Operand::Local(self.materialize(result, result_ty));
-        self.assign(unit, Rvalue::Intrinsic(Intrinsic::ExtUnlock, vec![cell]));
+        self.ext_unlock(cell);
         result
     }
 

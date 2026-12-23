@@ -707,6 +707,8 @@ pub enum Escape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
 pub enum Exit {
     Return,
+    /// A `pass` arm, which hands an error value to the caller (§8.2).
+    Pass,
     End,
 }
 
@@ -1256,6 +1258,7 @@ impl<'db> ErrorKind<'db> {
             } => {
                 let exit = match exit {
                     Exit::Return => "at this `return`",
+                    Exit::Pass => "where this `pass` hands a value on",
                     Exit::End => "at the end of its scope",
                 };
                 format!(
