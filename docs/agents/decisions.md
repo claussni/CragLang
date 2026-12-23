@@ -627,3 +627,40 @@ Format:
   leaving consume functions as values alone (rejected: a second
   release).
 - By: implementer, 2026-12-23
+
+## 2026-12-23: Chapter 23, closing by restriction (rulings 10 to 12)
+- Context: plan `resource-forms`. The third architect review (of
+  `3a700c1`) found five more ways around the rules, three of them
+  through language features the checker does not follow: parent types,
+  form bounds, structural fitting. The maintainer chose on 2026-12-23
+  to close these by restricting what a resource type may take part
+  in, as the session recommended, rather than by following every
+  route. The spec text is to be brought in line by the maintainer.
+- Decision:
+  10. Parents and widening. A resource type has only resource types
+      as parents: declaring one with a parent that is not a resource
+      type is an error. A value of a resource type is never converted
+      to a type that does not have that resource type as a member;
+      such a conversion is an escape of the borrow (E0661, §23.3.3
+      rule 1).
+  11. Bounds. A type parameter that is instantiated with a resource
+      type may be bounded by resource forms only, in its bound and in
+      `where` clauses alike. Any other bound on it makes the
+      instantiation E0676. So no function that fills a slot of an
+      ordinary form ever receives a resource. This narrows ruling 1.
+  12. Fitting. A resource form is fitted only by a type that declares
+      it with `is` (§23.2 rule 2: "A type fits it only by declaring it
+      with `is`; defining the functions is not enough"), by a type
+      whose parent does (ruling 4), or by a type parameter bounded by
+      it. This holds for bounds and `where` clauses too.
+  Without a ruling, as plain fixes of the same review: whether a call
+  on the binding is a consume call is decided by the function the
+  call resolves to, never by its name; a holder of a resource binding
+  (ruling 3) is dead once that binding's scope has ended, and a
+  `let … else`, a `case` arm pattern and a `for` pattern that bind a
+  holder make holders.
+- Alternatives: following widening, slot fillers and structural
+  fitting in the checker (the route of the first three rounds);
+  merging with the gaps recorded; a new design that tracks resource
+  values rather than types and call forms.
+- By: maintainer, 2026-12-23 (recorded by the session)
