@@ -233,3 +233,50 @@ Format:
   format change outside this plan); printing any pattern after `else`
   and letting the re-check fail with a syntax error.
 - By: implementer, 2026-11-20
+
+## 2026-12-23: Diagnostic codes of Chapter 23
+- Context: plan `resource-forms` (Spec §23.7). The plan says "E06NN, a
+  free run after E0659" and leaves the numbers open; the tests in
+  `crates/crag-driver/tests/resources.rs` assert codes, so the numbers
+  are fixed here, one per error kind, following the bullets of §23.7.
+- Decision:
+
+  | Code | Name | Rule | Section |
+  | --- | --- | --- | --- |
+  | E0660 | ResourceBinding | A `let`, `var` or `ref` binding of a resource type. The message suggests `ext`. | §23.1 item 1, §23.7 bullet 1 |
+  | E0661 | ResourceEscape | A borrowed resource stored in a data structure or a ref, returned (also by an acquirer: "an acquirer that returns a borrow"), or captured by a closure that escapes. | §23.3.3 rules 1 and 3, §23.7 bullets 2 and 10 |
+  | E0662 | AcquirerPosition | An acquirer call or the constructor of a resource type that is neither the initializer of an `ext` binding nor the result expression of an acquirer. | §23.3.1, §23.7 bullet 3 |
+  | E0663 | ResourceNotReleased | A resource not released on some path out of its owner's scope. The message names the exit (a `return` or the end of the scope) and lists the consume functions. | §23.3.4 rule 1, §23.7 bullet 4 |
+  | E0664 | ResourceUsedAfterRelease | A resource used after its release, or released twice. The message names the earlier consume call. | §23.3.4 rule 2, §23.7 bullet 5 |
+  | E0665 | ReleaseOutsideOwner | A consume call inside a closure, a combinator branch, a group task, an `atomic` block or an update closure. | §23.3.4 rule 4, §23.7 bullet 6 |
+  | E0666 | ReleaseOfBorrow | A consume call on a borrow: a parameter of the resource type or of `Ext[T]`. | §23.3.3 rules 2 and 4, §23.7 bullet 7 |
+  | E0667 | ResourceStatesDiffer | Paths that join with the binding in different states. The message names the arms: the one that releases (§23.7) and the other (§23.3.4 rule 3). | §23.3.4 rule 3, §23.7 bullet 8 |
+  | E0668 | ResourceFormFunctions | A type that declares a resource form without defining every function of the form in its own module. | §23.2 rule 3, §23.7 bullet 9 |
+  | E0669 | ResourceTypeNotNominal | A type that declares a resource form and is neither `opaque` nor `distinct`. | §23.2 rule 3, §23.7 bullet 9 |
+  | E0670 | ReleaseInLoop | A consume call inside a loop, on a binding declared outside it. | §23.3.4 rule 2, §23.7 bullet 10 |
+  | E0671 | ResourceFormParameters | A resource form without exactly one type parameter. | §23.2 rule 4, §23.7 bullet 10 |
+  | E0672 | ConsumeResult | A consume function whose result contains a resource type (the form's type parameter included). | §23.2 rule 6, §23.7 bullet 10 |
+  | E0673 | ExtInitializerElse | An `ext` initializer whose type has other members than the resource, without an `else` part. | §23.3.1, §23.7 bullet 10 |
+  | E0674 | DisposeHandlerCall | A direct call of the function a resource type names in `on Dispose`. | §23.2 rule 3, §23.7 bullet 10 |
+  | E0675 | ResourceBindingCall | A call on a resource binding that is neither `use` with a closure nor a consume call: a borrowing call (`f.read(16)`), the closure-less `use()`, `update`, `swap`, `empty`. | §23.3.2, §23.8 item 1 (no bullet in §23.7) |
+
+  Existing codes keep their rules for resources: E0601 for a resource
+  used in an `is Pure` function, an `atomic` block or an update closure
+  (§23.6, §23.3.2); E0607 for a resource type asserted `is Solid` (§23.2
+  rule 8); E0806 for an `else` part on `var` and `ref`, no longer on
+  `ext`. Where a program breaks two rules (`let r = make(1)` is both a
+  `let` of a resource type and an acquirer call outside an `ext`
+  initializer; a consume call in an `atomic` block is both E0665 and
+  E0601), the tests ask only for the code of the rule they state.
+  No code is assigned yet to the parts of §23.7 outside the plan: a type
+  with a resource field that declares no resource form (§23.5.4), the
+  `using` errors (§23.4) and moves.
+- Alternatives: one code for bullets 6 and the loop of bullet 10
+  (rejected: §23.3.4 gives them different rules, 4 and 2, with different
+  fixes); separate codes for a stored, a returned and a captured borrow
+  (rejected: one rule, §23.3.3 rule 1); separate codes for the borrowing
+  call on the binding and the missing access functions (rejected: both
+  say what a resource binding offers, §23.3.2); reusing E0603
+  (bindings-only escape) for E0661 (rejected: a borrowed value is not a
+  binding, and §23.7 asks that the message name the resource).
+- By: test-author, 2026-12-23

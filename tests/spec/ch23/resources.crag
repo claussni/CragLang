@@ -1,0 +1,177 @@
+// Conformance: Specification Chapter 23, linear resources: the binding
+// form of §23.3 on a type that declares `Closable` (§23.2), and what a
+// consume call returns (§23.3.4, §23.6).
+
+import std.resource
+import std.test
+
+type MakeError(..Error, n: Int)
+type Odd
+
+opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
+
+// The acquirer: a negative number gives no resource.
+fn make(n: Int) -> Res | MakeError {
+  if n < 0 { return MakeError(n: n) }
+  Res(n: n)
+}
+
+fn read(r: Res) -> Int {
+  r.n
+}
+
+fn even(r: Res) -> Int | Odd {
+  if r.n == 3 { return Odd }
+  r.n
+}
+
+fn twice(r: Res) -> Int {
+  r.read() + r.read()
+}
+
+// The consume function of `Closable`: the release of 13 fails.
+fn close(r: Res) -> () | CloseError {
+  if r.n == 13 { return CloseError(message: "unlucky") }
+  ()
+}
+
+fn abandonRes(r: Res) -> () {}
+
+fn failedWith(n: Int) -> Int {
+  ext r = make(n) else e { return e.n }
+  case r.close() {
+    _ -> ()
+  }
+  0
+}
+
+fn readOnce(n: Int) -> Int | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  let value = r.use { h -> h.read() }
+  let done = r.close()
+  if done is CloseError { return done }
+  value
+}
+
+fn readTwice(n: Int) -> Int | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  let value = r.use { h ->
+    let first = h.read()
+    first + h.read()
+  }
+  let done = r.close()
+  if done is CloseError { return done }
+  value
+}
+
+fn passedOn(n: Int) -> Int | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  let value = r.use { h -> twice(h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  value
+}
+
+fn peek(r: Ext[Res]) -> Int {
+  r.use { h -> h.read() }
+}
+
+fn throughBinding(n: Int) -> Int | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  let value = peek(r)
+  let done = r.close()
+  if done is CloseError { return done }
+  value
+}
+
+fn shut(n: Int) -> () | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  r.close()
+}
+
+fn quiet(n: Int) -> () | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  ~ r.close()
+}
+
+fn evenOnly(n: Int) -> Int | Odd | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  let value: Int = r.use { h -> h.even() } else e {
+    case r.close() {
+      _ -> ()
+    }
+    return e
+  }
+  let done = r.close()
+  if done is CloseError { return done }
+  value
+}
+
+// "the else part runs when the value is not the resource member, receives
+// the remainder (the error members) and must leave"; the example
+// "ext f = File.open(path) else e { return e }".
+test "23.3.1 an ext initializer's else part receives the error members" {
+  assertEqual(readOnce(-1), MakeError(n: -1))
+}
+
+// "An ext initializer needs no annotation for this: its implicit pattern
+// is the resource member, so the else part receives exactly the other
+// members." `e.n` is a field of `MakeError` alone.
+test "23.3.1 the implicit pattern of an ext initializer is the resource member" {
+  assertEqual(failedWith(-4), -4)
+  assertEqual(failedWith(4), 0)
+}
+
+// "A borrowing function … is called on the value inside the binding's
+// lock, through use"; the example "let n = f.use { h -> h.read(16) }".
+test "23.3.2 a borrowing call goes through use" {
+  assertEqual(readOnce(7), 7)
+}
+
+// "The use call takes the binding's lock, runs its closure once on the
+// value and releases the lock"; the example "several steps under one
+// lock".
+test "23.3.2 a use closure takes several steps under one lock" {
+  assertEqual(readTwice(7), 14)
+}
+
+// "Passing it on to another borrowing call, or capturing it in a closure
+// that does not escape, is fine."
+test "23.3.3 a borrow is passed on to another borrowing call" {
+  assertEqual(passedOn(5), 10)
+}
+
+// "A function that needs the binding itself rather than one call's value
+// … takes a parameter of type Ext[T] and is called with the binding".
+test "23.3.3 a function takes the binding as Ext[T]" {
+  assertEqual(throughBinding(9), 9)
+}
+
+// "The owner releases a resource by calling a consume function on its
+// binding … The call takes the lock, runs the function and ends the
+// binding."
+test "23.3.4 a consume call ends the binding" {
+  assertEqual(shut(1), ())
+}
+
+// "An else part (§7.1.1) is not such a closure: it runs at most once, in
+// the owner's scope, and must leave."; the example `firstLine`, whose
+// else part releases with "case f.close() { _ -> () }".
+test "23.3.4 an else part releases on its own path" {
+  assertEqual(evenOnly(3), Odd)
+  assertEqual(evenOnly(4), 4)
+}
+
+// "The prefixes of §2.8 and §8.4 apply to a consume call like to any
+// call; ~ f.close() discards the result but keeps its errors in the
+// type."
+test "23.3.4 a discarded consume call keeps its errors" {
+  assertEqual(quiet(1), ())
+  assertEqual(quiet(13), CloseError(message: "unlucky"))
+}
+
+// "A failed release: The error is the result of the consume call.
+// Nothing retries it."
+test "23.6 a failed release is the result of the consume call" {
+  assertEqual(shut(13), CloseError(message: "unlucky"))
+}
