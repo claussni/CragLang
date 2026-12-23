@@ -425,3 +425,58 @@ Format:
   `empty(r)` does not resolve, so there is no callee to look at, and
   the call would keep a resource type that later checks report again).
 - By: implementer, 2026-12-23
+
+## 2026-12-23: Chapter 23 rulings after the two reviews
+- Context: plan `resource-forms`. Two architect reviews (of `0361ab5`
+  and `5d7a306`) found behaviour the spec does not settle. The
+  maintainer accepted the session's recommendation on each point on
+  2026-12-23; rulings 6 to 9 had no recommendation on the table when
+  the maintainer answered and are the session's choice under that
+  answer, so they are the first to revisit. The spec text is to be
+  brought in line by the maintainer.
+- Decision:
+  1. Generics. A type parameter of a function may be instantiated
+     with a resource type only when it is bounded by a resource form
+     (as `Pool[T: Closable]`, §23.5.3); inside that function the
+     parameter counts as a resource type and every rule of Chapter 23
+     applies to it. The one exception is the prelude's `use` with a
+     closure, `use[T, U](r: Ext[T], f: (T) -> U)`, whose `T` takes the
+     resource type of the binding (§23.3.2); its `U` does not. This
+     closes `fn through[T](c: Ext[T]) -> T { use(c) }` and
+     `fn same[T](x: T) -> T { x }` (§23.3.3 rule 3: "Only an acquirer
+     can have a resource type in its result").
+  2. Method form. A function whose first parameter is `Ext[T]` may be
+     called on the binding in method form, `r.f(…)`, as §23.5.2 and
+     §23.5.3 write it (`listener.serve(…)`, `p.borrow { … }`); the
+     function's name does not matter. §23.8 item 1 ("The only calls
+     made on the binding itself are consume calls") is read as
+     excluding borrowing functions, whose first parameter is the
+     resource type: `r.read()` stays E0675. The prelude's access
+     functions stay as §23.3.2 says: only `use` with a closure.
+  3. A closure that captures a resource binding is dead once the
+     binding is released: calling or passing it afterwards is E0664
+     (§23.3.4 rule 2, "any later use is a compile error").
+  4. A type whose parent is a resource type is a resource type, with
+     its parent's resource forms.
+  5. An `ext` initializer with more than one resource member is
+     refused (§23.3.1: "the resource member").
+  6. An `else` part on an `ext` whose initializer has no other member
+     stays as built: it follows `let … else` (§23.3.1, §7.1.1).
+  7. §23.2 rule 8 switches off `Eq` and `Ordered` only, the forms
+     that compare; `Hash` and `Show` stay, as built.
+  8. No exemption from E0666 inside a consume function: a consume
+     call on a parameter is a release of a borrow there too (§23.3.3
+     rule 2). Holders (§23.5.4), which need one, are out of scope.
+  9. The REPL. Session bindings for `ext` at the prompt are not part
+     of this plan. The test
+     `a_resource_binding_at_the_prompt_has_the_session_as_its_scope`
+     is narrowed to what the plan lists: the binding is accepted at
+     the prompt without a release. Using it in a later input needs a
+     follow-up plan and spec answers (when the initializer runs, what
+     an `else` part may do at the prompt); until then §23.8 item 7 is
+     met only in part.
+- Alternatives: 1: allowing any instantiation and tracking borrows
+  through generic results. 2: the literal §23.8 item 1. 4: a subtype
+  is no resource (the first implementation). 5: binding the union.
+  8: exempting the first parameter. 9: building session bindings now.
+- By: maintainer, 2026-12-23 (recorded by the session)
