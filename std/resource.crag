@@ -1,0 +1,32 @@
+// This file is part of Crag.
+//
+// Copyright (C) 2026 Ralf Claussnitzer
+//
+// Crag is free software: you can redistribute it and/or modify it under the
+// terms of the GNU General Public License as published by the Free Software
+// Foundation, either version 3 of the License, or (at your option) any later
+// version.
+//
+// Crag is distributed in the hope that it will be useful, but WITHOUT ANY
+// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+// A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along with
+// Crag. If not, see <https://www.gnu.org/licenses/>.
+
+// Linear resources (Specification Chapter 23), as far as `Store` needs
+// them: the resource form `Closable` and the error and signal types of a
+// release. `using`, `Pool` and `Registry` (§23.4, §23.5.3) come later.
+
+// The form of a resource that one function, `close`, ends (§23.2). A
+// type becomes a resource type by declaring it: `is Closable`.
+pub form Closable[T] {
+  consume close(r: T) -> () | CloseError
+}
+
+// What a failed release reports (§23.2 rule 5).
+pub type CloseError(..Error, message: Str)
+
+// A release error that no result can carry; `resource` names the
+// resource type (§23.8 item 6).
+pub type ReleaseFailed(..Signal, resource: Str, error: Error)

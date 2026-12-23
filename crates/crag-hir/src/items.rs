@@ -346,8 +346,11 @@ impl<'db> Collector<'db> {
                     let fns = node.children().filter(|n| n.kind() == S::FormFn);
                     for (index, slot) in fns.enumerate() {
                         let signature = slot.green().without_trivia();
-                        if let Some(item) = self.item(ItemKind::Slot, &slot, false, decl, signature)
-                        {
+                        // The name is the last identifier: `consume`
+                        // comes before it (§23.2 rule 1).
+                        if let Some(name) = idents(&slot).last() {
+                            let item =
+                                self.item_named(ItemKind::Slot, &name, false, decl, signature);
                             self.tree.slots.push(SlotItem {
                                 id: item.id,
                                 form,

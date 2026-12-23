@@ -328,6 +328,9 @@ pub struct Walker<'a, 'db> {
     /// The effects of a declared function: of its group's solution so
     /// far, or solved.
     pub effects_of: &'a dyn Fn(ItemId<'db>) -> EffectSet,
+    /// The consume calls made on a resource binding: each takes the
+    /// binding's lock, an `ext` access (§23.6).
+    pub consumes: &'a [ExprId],
     by_expr: HashMap<ExprId, usize>,
     /// The value each simple `let` binds.
     values: HashMap<BindingId, ExprId>,
@@ -392,6 +395,7 @@ impl<'a, 'db> Walker<'a, 'db> {
             bindings,
             callees,
             effects_of,
+            consumes: &[],
             by_expr,
             values,
             dur_values,
@@ -529,8 +533,17 @@ impl<'a, 'db> Walker<'a, 'db> {
                         }
                         Stmt::Expr(e)
                         | Stmt::Let { value: e, .. }
-                        | Stmt::Bind { value: e, .. }
                         | Stmt::Assign { value: e, .. } => self.walk(*e, found),
+                        // The `else` part of a `dur` or an `ext` binding
+                        // runs in the frame (§7.1.1).
+                        Stmt::Bind {
+                            value, otherwise, ..
+                        } => {
+                            self.walk(*value, found);
+                            if let Some((_, otherwise)) = otherwise {
+                                self.walk(*otherwise, found);
+                            }
+                        }
                         Stmt::LetElse {
                             value, otherwise, ..
                         } => {
@@ -583,12 +596,21 @@ impl<'a, 'db> Walker<'a, 'db> {
             && self.is_call(expr)
         {
             let callee = self.callees[i].1.clone();
-            let effects = self.call(expr, &callee);
+            let mut effects = self.call(expr, &callee);
+            let mut cell = self.cell_of(expr, &callee);
+            // A release is an `ext` access, and so `io` (§23.6).
+            if self.consumes.contains(&expr) {
+                effects = effects.union(EffectSet::of(Cell::Ext.bits()));
+                cell = self.args(expr).0.first().and_then(|&r| match body.expr(r) {
+                    Expr::Name { local, .. } => *local,
+                    _ => None,
+                });
+            }
             if !effects.is_empty() {
                 found.push(Occurrence {
                     site: expr,
                     effects,
-                    cell: self.cell_of(expr, &callee),
+                    cell,
                 });
             }
         }

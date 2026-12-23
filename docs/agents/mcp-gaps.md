@@ -6,3 +6,4 @@ commands. This list feeds M9 (Plan ch. 13, §11.12).
 
 | Date | Tool wanted | Task | What happened |
 | --- | --- | --- | --- |
+| 2026-12-23 | `check`/`test` against a worktree's build | resource-forms (implementer) | The server runs the main checkout's `target/debug/crag`, which has no `std.resource`: `test` on `tests/spec/ch23` gave 46 errors (E0101, E0806, …) for a chapter that passes 10/10 with the worktree's own binary. No tool or parameter selects the binary; fell back to `target/debug/crag test`. |

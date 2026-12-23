@@ -54,6 +54,7 @@ const STD: &[(&str, &str)] = &[
     ("std.env", include_str!("../../../std/env.crag")),
     ("std.c", include_str!("../../../std/c.crag")),
     ("std.transport", include_str!("../../../std/transport.crag")),
+    ("std.resource", include_str!("../../../std/resource.crag")),
 ];
 
 /// The module paths of `std` bundled with the tool.

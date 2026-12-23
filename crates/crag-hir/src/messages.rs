@@ -136,12 +136,9 @@ pub fn lower_message(db: &dyn Db, error: &LowerError) -> (Range<u32>, String) {
             range.clone(),
             "only `Pure` marks a function or a function type".into(),
         ),
-        LowerError::BindElse { ext, range } => (
+        LowerError::BindElse { range, .. } => (
             range.clone(),
-            match ext {
-                true => "the `else` part of an `ext` binding is not supported yet".into(),
-                false => "only a `dur` binding takes an `else` part here".into(),
-            },
+            "only a `dur` or an `ext` binding takes an `else` part here".into(),
         ),
         LowerError::ClosureElse { name, range } => {
             let fix = match name {

@@ -396,6 +396,9 @@ pub enum Intrinsic<'db> {
     ExtValue,
     /// Places the value in the `ext`, giving up the one it held.
     ExtStore,
+    /// Marks the resource in the `ext` released: its `Dispose` handler
+    /// never runs for it (Specification §23.2 rule 5).
+    ExtReleased,
     /// A lazy value computed by the function value, a `Lazy[T]` (§6.10).
     LazyNew,
     /// Reads the lazy value: 0 when it is there for `LazyValue`, 1 when
@@ -662,6 +665,7 @@ impl Intrinsic<'_> {
             | Intrinsic::ExtUnlock
             | Intrinsic::ExtValue
             | Intrinsic::ExtStore
+            | Intrinsic::ExtReleased
             | Intrinsic::LazyNew
             | Intrinsic::LazyGet
             | Intrinsic::LazyValue
@@ -794,6 +798,7 @@ impl Intrinsic<'_> {
             | Intrinsic::ExtUnlock
             | Intrinsic::ExtValue
             | Intrinsic::ExtStore
+            | Intrinsic::ExtReleased
             | Intrinsic::LazyNew
             | Intrinsic::LazyGet
             | Intrinsic::LazyValue

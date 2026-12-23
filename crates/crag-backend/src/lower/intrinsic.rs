@@ -130,6 +130,26 @@ impl<'a, 'db> Lower<'a, 'db> {
                     .map(|k| self.load(ptr, at + 8 * k as i32))
                     .collect())
             }
+            (Intrinsic::ExtReleased, [cell]) => {
+                let cell_ty = self.operand_ty(cell, ty);
+                let Some((Builtin::Ext, &[value_ty])) = cell_ty.as_builtin(self.db) else {
+                    return Err("cells of this type");
+                };
+                // The resource's box holds the address of its dispose
+                // code; without it the box is freed as it is.
+                let word = box_form(self.db, self.program, value_ty).and_then(|b| b.dispose);
+                if let Some(at) = word {
+                    let ptr = self.box_of(cell)?;
+                    let resource = self.load(ptr, HEADER_SIZE as i32 + 8);
+                    let zero = self.constant(0);
+                    self.push(Inst::Store {
+                        src: zero,
+                        addr: resource,
+                        offset: at as i32,
+                    });
+                }
+                Ok(Vec::new())
+            }
             (Intrinsic::ExtStore, [cell, value]) => {
                 let cell_ty = self.operand_ty(cell, ty);
                 let Some((Builtin::Ext, &[value_ty])) = cell_ty.as_builtin(self.db) else {

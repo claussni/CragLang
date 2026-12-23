@@ -254,6 +254,11 @@ fn derives<'db>(
     if bans(db, program, ty, form) {
         return false;
     }
+    // The automatic forms that compare values are switched off for a
+    // resource type (§23.2 rule 8).
+    if matches!(form, "Eq" | "Ordered") && crate::resource::resource_type(db, program, ty) {
+        return false;
+    }
     let parts = |seen: &mut Vec<Ty<'db>>, parts: Vec<Ty<'db>>| {
         seen.push(ty);
         parts

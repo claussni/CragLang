@@ -107,6 +107,9 @@ impl<'a, 'db> Infer<'a, 'db> {
                 if self.body.binding(*binding).kind == BindingKind::Dur {
                     return self.dur_bind(*binding, *ty, *value, otherwise);
                 }
+                if self.body.binding(*binding).kind == BindingKind::Ext {
+                    return self.ext_bind(*binding, *ty, *value, otherwise);
+                }
                 let ty = match self.written(*ty) {
                     Some(ty) => {
                         self.check(*value, ty);
@@ -237,17 +240,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             self.error(Site::Binding(binding), ErrorKind::DurNeedsType);
             self.synth(value);
             let err = Ty::error(db);
-            if let Some((rest, otherwise)) = otherwise {
-                let start = self.narrowed.clone();
-                if let Some(rest) = rest {
-                    self.pattern(*rest, err);
-                }
-                let leaves = self.synth(*otherwise);
-                if !leaves.is_never(db) && !leaves.is_error(db) {
-                    self.error(Site::Expr(*otherwise), ErrorKind::MustLeave);
-                }
-                self.narrowed = start;
-            }
+            self.else_part(otherwise, err);
             self.bindings[binding.index()] = Some(self.builtin_of(Builtin::Dur, vec![err]));
             return unit;
         };
@@ -275,19 +268,83 @@ impl<'a, 'db> Infer<'a, 'db> {
                 }
                 // The `else` part sees the members the slot is not.
                 let unmatched = self.rest(value_ty, slot);
-                let start = self.narrowed.clone();
-                if let Some(rest) = rest {
-                    self.pattern(*rest, unmatched);
-                }
-                let leaves = self.synth(*otherwise);
-                if !leaves.is_never(db) && !leaves.is_error(db) {
-                    self.error(Site::Expr(*otherwise), ErrorKind::MustLeave);
-                }
-                self.narrowed = start;
+                self.else_part(&Some((*rest, *otherwise)), unmatched);
             }
         }
         self.bindings[binding.index()] = Some(self.builtin_of(Builtin::Dur, vec![inner]));
         unit
+    }
+
+    /// The `else` part of a `dur` or an `ext` binding, if it has one: its
+    /// name receives the unmatched value, and its block must leave
+    /// (§7.1.1).
+    fn else_part(&mut self, otherwise: &Option<(Option<PatId>, ExprId)>, unmatched: Ty<'db>) {
+        let Some((rest, otherwise)) = otherwise else {
+            return;
+        };
+        let db = self.db;
+        let start = self.narrowed.clone();
+        if let Some(rest) = rest {
+            self.pattern(*rest, unmatched);
+        }
+        let leaves = self.synth(*otherwise);
+        if !leaves.is_never(db) && !leaves.is_error(db) {
+            self.error(Site::Expr(*otherwise), ErrorKind::MustLeave);
+        }
+        self.narrowed = start;
+    }
+
+    /// An `ext` binding (§9.6, §23.3.1): the binding is the cell, of type
+    /// `Ext[T]`. The initializer follows `let … else`: its pattern is the
+    /// annotation, or else the resource member of its type, and the
+    /// `else` part receives the other members and must leave. Without
+    /// `else`, an initializer that gives a resource must give nothing
+    /// else.
+    fn ext_bind(
+        &mut self,
+        binding: BindingId,
+        ty: Option<TypeRefId>,
+        value: ExprId,
+        otherwise: &Option<(Option<PatId>, ExprId)>,
+    ) -> Ty<'db> {
+        let db = self.db;
+        let written = self.written(ty);
+        let value_ty = match (written, otherwise) {
+            (Some(written), None) => {
+                self.check(value, written);
+                written
+            }
+            _ => self.synth(value),
+        };
+        let resources = crate::resource::resource_members(db, self.program, value_ty);
+        let inner = match written {
+            Some(written) => written,
+            None if resources.is_empty() => value_ty,
+            None => self.join_all(resources),
+        };
+        if let Some(written) = written
+            && otherwise.is_some()
+            && !value_ty.is_error(db)
+            && !written.is_error(db)
+            && self.refine(value_ty, written).is_none()
+        {
+            let kind = ErrorKind::NeverMatches {
+                pattern: written,
+                subject: value_ty,
+            };
+            self.error(Site::Expr(value), kind);
+        }
+        let others = self.rest(value_ty, inner);
+        if otherwise.is_none() && written.is_none() && !others.is_never(db) {
+            let kind = ErrorKind::ExtInitializerElse {
+                resource: inner,
+                others,
+            };
+            self.error(Site::Expr(value), kind);
+        }
+        self.else_part(otherwise, others);
+        self.bindings[binding.index()] = Some(self.builtin_of(Builtin::Ext, vec![inner]));
+        Ty::unit(db)
     }
 
     fn frame_site(&self) -> Site {

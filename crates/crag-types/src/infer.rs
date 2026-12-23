@@ -70,6 +70,7 @@ mod closure;
 mod construct;
 mod narrow;
 mod pattern;
+mod resource;
 mod select;
 mod stmt;
 mod value;
@@ -109,6 +110,7 @@ pub fn infer_in_group<'db>(
         iterations: Vec::new(),
         shows: Vec::new(),
         sent: Vec::new(),
+        consumes: Vec::new(),
         trap_handlers: Vec::new(),
         typed: HashMap::new(),
         frames: Vec::new(),
@@ -166,7 +168,7 @@ pub fn infer_in_group<'db>(
         }
         _ => {
             let effects_of = |f: ItemId<'db>| cx.effects_of(f);
-            let walker = Walker::new(
+            let mut walker = Walker::new(
                 db,
                 program,
                 body,
@@ -175,6 +177,7 @@ pub fn infer_in_group<'db>(
                 &cx.callees,
                 &effects_of,
             );
+            walker.consumes = &cx.consumes;
             let walked = walker.walk_body(body.pure);
             cx.lower.errors.extend(walked.errors);
             walked.effects
@@ -204,6 +207,21 @@ pub fn infer_in_group<'db>(
             cx.lower.errors.extend(walked.errors);
             let captures = crate::marker::capture_errors(db, program, body, &cx.bindings);
             cx.lower.errors.extend(captures);
+            // The resources of the body, with the closures that escape
+            // known (Chapter 23).
+            let resources = crate::resource::Checker {
+                db,
+                program,
+                owner,
+                body,
+                exprs: &cx.exprs,
+                bindings: &cx.bindings,
+                callees: &cx.callees,
+                consumes: &cx.consumes,
+                escapes: &walked.escapes,
+                result,
+            };
+            cx.lower.errors.extend(resources.check());
             walked.escapes
         }
     };
@@ -220,6 +238,7 @@ pub fn infer_in_group<'db>(
         shows: cx.shows,
         trap_handlers: cx.trap_handlers,
         sent: cx.sent,
+        consumes: cx.consumes,
         effects,
         escapes,
         errors: cx.lower.errors,
@@ -258,6 +277,8 @@ struct Infer<'a, 'db> {
     shows: Vec<(ExprId, Filling<'db>)>,
     trap_handlers: Vec<(ExprId, Ty<'db>)>,
     sent: Vec<ExprId>,
+    /// The consume calls made on a resource binding (§23.3.4).
+    consumes: Vec<ExprId>,
     /// Expressions already typed, which their next check takes as they
     /// are: the field values a construction infers its type arguments
     /// from.
@@ -347,6 +368,17 @@ type Lifted<'db> = (Vec<usize>, Vec<Vec<Ty<'db>>>, Vec<(usize, Vec<Arg<'db>>)>);
 enum Failure<'db> {
     None(Vec<Ty<'db>>),
     Several(Vec<ItemId<'db>>),
+}
+
+/// A call written on a resource binding: `r.name(…)` or `r.name`, with
+/// the type of the cell and of the resource in it (§23.3.2, §23.3.4).
+struct BindingCall<'a, 'db> {
+    id: ExprId,
+    receiver: ExprId,
+    cell: Ty<'db>,
+    resource: Ty<'db>,
+    name: Name<'db>,
+    functions: &'a [ItemId<'db>],
 }
 
 /// How the arguments of a call meet one candidate's parameters.
@@ -741,6 +773,17 @@ impl<'a, 'db> Infer<'a, 'db> {
                         )
                     });
                 }
+                if let Some(resource) = self.resource_cell(receiver_ty) {
+                    let call = BindingCall {
+                        id,
+                        receiver: *receiver,
+                        cell: receiver_ty,
+                        resource,
+                        name: *name,
+                        functions,
+                    };
+                    return self.binding_call(call, Some((args, fields.as_deref())), expected);
+                }
                 self.method_call(
                     id,
                     *receiver,
@@ -784,6 +827,17 @@ impl<'a, 'db> Infer<'a, 'db> {
                     return self.optional(id, receiver_ty, |this, present| {
                         this.field(id, *receiver, present, *name, functions, None)
                     });
+                }
+                if let Some(resource) = self.resource_cell(receiver_ty) {
+                    let call = BindingCall {
+                        id,
+                        receiver: *receiver,
+                        cell: receiver_ty,
+                        resource,
+                        name: *name,
+                        functions,
+                    };
+                    return self.binding_call(call, None, expected);
                 }
                 self.field(id, *receiver, receiver_ty, *name, functions, expected)
             }

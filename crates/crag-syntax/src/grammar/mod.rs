@@ -354,6 +354,12 @@ fn form_decl(p: &mut Parser) {
 
 fn form_fn(p: &mut Parser) {
     p.start(S::FormFn);
+    // `consume` is a keyword only here, before the name of a form's
+    // function (§23.2 rule 1, Appendix D.2); it stays an identifier
+    // token, the first of two.
+    if p.at_word("consume") && p.nth(1) == T::Ident {
+        p.bump();
+    }
     p.expect(T::Ident, "a function name");
     if p.at(T::LBracket) {
         type_params(p);

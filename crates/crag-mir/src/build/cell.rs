@@ -535,6 +535,45 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         result
     }
 
+    /// A consume call on a resource binding (§23.3.4): it takes the
+    /// binding's lock, marks the resource released, so that `Dispose`
+    /// never runs for it, also when the function traps (§23.2 rule 5),
+    /// and calls the function on the resource. The cell is freed with its
+    /// binding.
+    pub(super) fn release(&mut self, expr: ExprId, binding: ExprId) -> Operand<'db> {
+        let db = self.db;
+        let cell_ty = self.ty(binding);
+        let Some((Builtin::Ext, &[ty])) = cell_ty.as_builtin(db) else {
+            return self.trap(TrapKind::Error, Some(expr));
+        };
+        let unit = Ty::unit(db);
+        let cell = self.expr(binding);
+        let cell = Operand::Local(self.materialize(cell, cell_ty));
+        self.assign(
+            unit,
+            Rvalue::Intrinsic(Intrinsic::ExtLock, vec![cell.clone()]),
+        );
+        let value = self.assign(
+            ty,
+            Rvalue::Intrinsic(Intrinsic::ExtValue, vec![cell.clone()]),
+        );
+        let value = self.materialize(value, ty);
+        if crag_types::dispose_handler(db, self.program, ty).is_some() {
+            self.assign(
+                unit,
+                Rvalue::Intrinsic(Intrinsic::ExtReleased, vec![cell.clone()]),
+            );
+        }
+        // The call sees the resource where the binding is written.
+        self.given.insert(binding, (Some(value), ty));
+        let result = self.call(expr, false);
+        self.given.remove(&binding);
+        let result_ty = self.ty(expr);
+        let result = Operand::Local(self.materialize(result, result_ty));
+        self.assign(unit, Rvalue::Intrinsic(Intrinsic::ExtUnlock, vec![cell]));
+        result
+    }
+
     /// The current value of a ref cell, with a reference of its own.
     pub(super) fn ref_get(&mut self, cell: Operand<'db>, ty: Ty<'db>) -> Operand<'db> {
         let int = self.int();

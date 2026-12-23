@@ -399,7 +399,7 @@ fn declaring_args<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> 
 
 /// A type with its own parameters as its arguments: what its handlers are
 /// declared for.
-fn declaring<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Ty<'db> {
+pub(crate) fn declaring<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Ty<'db> {
     Ty::new(db, TyKind::Named(item, declaring_args(db, program, item)))
 }
 

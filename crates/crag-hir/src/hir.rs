@@ -114,6 +114,9 @@ pub struct SlotDecl<'db> {
     pub result: TypeRefId,
     /// Whether it declares type parameters of its own.
     pub generic: bool,
+    /// Whether it is marked `consume`: it ends the resource it takes, and
+    /// makes its form a resource form (§23.2).
+    pub consume: bool,
 }
 
 /// A type declaration (§3.2–3.9), with its lifecycle handlers and, for a
@@ -632,9 +635,10 @@ pub enum Stmt {
         binding: BindingId,
         ty: Option<TypeRefId>,
         value: ExprId,
-        /// The `else` part of a `dur` binding (§21.2), as in `let … else`
-        /// (§7.1.1): the name of `else rest { … }`, which receives the
-        /// value that is not the `Slot[T]` member, and the block, which
+        /// The `else` part of a `dur` or an `ext` binding (§21.2,
+        /// §23.3.1), as in `let … else` (§7.1.1): the name of
+        /// `else rest { … }`, which receives the value that is not the
+        /// `Slot[T]` member or the resource member, and the block, which
         /// must leave.
         otherwise: Option<(Option<PatId>, ExprId)>,
     },

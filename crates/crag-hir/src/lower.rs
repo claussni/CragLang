@@ -125,9 +125,11 @@ pub enum LowerError<'db> {
     Marker {
         range: Range<u32>,
     },
-    /// An `else` part on a binding that takes none: a `ref`, or an `ext`
-    /// until its component lands (§21.2, §23.3.1).
+    /// An `else` part on a binding that takes none, a `var` or a `ref`:
+    /// only `dur` and `ext` initializers have one (§21.2, §23.3.1).
     BindElse {
+        /// Whether the binding is an `ext`: never, since an `ext` takes
+        /// an `else` part (§23.3.1). Kept for the callers that match it.
         ext: bool,
         range: Range<u32>,
     },
@@ -406,9 +408,17 @@ impl<'a, 'db> Lowerer<'a, 'db> {
         for entry in node.children() {
             match entry.kind() {
                 S::FormFn => {
-                    let Some(token) = ident(&entry) else {
+                    // `consume name(…)`: the name is the last of the
+                    // identifiers, `consume` the one before it (§23.2
+                    // rule 1).
+                    let mut names: Vec<SyntaxToken> = entry
+                        .tokens()
+                        .filter(|t| t.kind() == LeafKind::Token(T::Ident))
+                        .collect();
+                    let Some(token) = names.pop() else {
                         continue;
                     };
+                    let consume = !names.is_empty();
                     let name = self.name(token.text());
                     let generic = child(&entry, S::TypeParams).is_some();
                     let params = child(&entry, S::ParamList)
@@ -430,6 +440,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
                         params,
                         result,
                         generic,
+                        consume,
                     });
                 }
                 S::TypeParams | S::WhereClause => {}
@@ -809,14 +820,14 @@ impl<'a, 'db> Lowerer<'a, 'db> {
                     None
                 };
                 let value = self.boundary_or_missing(nodes.next().as_ref(), node);
-                // Only a `dur` binding takes an `else` part (§21.2); for
-                // an `ext` it waits for its component (§23.3.1).
+                // Only a `dur` and an `ext` binding take an `else` part
+                // (§21.2, §23.3.1, Appendix D.2).
                 let else_part = child(node, S::LetElse);
                 let otherwise = match (kind, else_part) {
-                    (BindingKind::Dur, Some(n)) => Some(self.otherwise(&n)),
+                    (BindingKind::Dur | BindingKind::Ext, Some(n)) => Some(self.otherwise(&n)),
                     (_, Some(n)) => {
                         self.errors.push(LowerError::BindElse {
-                            ext: kind == BindingKind::Ext,
+                            ext: false,
                             range: n.range(),
                         });
                         None

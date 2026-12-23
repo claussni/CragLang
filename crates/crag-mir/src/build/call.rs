@@ -333,6 +333,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 _ => unreachable!("only calls are called"),
             };
         let positional: Vec<ExprId> = receiver.into_iter().chain(args.iter().copied()).collect();
+        if let Some(binding) = receiver.filter(|_| self.types.consumes(expr))
+            && !self.given.contains_key(&binding)
+        {
+            return self.release(expr, binding);
+        }
         match self.types.callee(expr).cloned() {
             Some(callee @ (Callee::Function(_) | Callee::Instance(_) | Callee::Slot(_))) => {
                 match self.callee_instance(&callee) {

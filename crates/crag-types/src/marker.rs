@@ -80,6 +80,8 @@ pub enum Why {
     C,
     /// A type with an `on Dispose` handler.
     Dispose,
+    /// A resource type, which is never `Solid` (§23.2 rule 8).
+    Resource,
     /// A type whose `where` conditions have effects.
     Condition,
     /// `is not Solid`, or a type parameter required not to be.
@@ -99,6 +101,7 @@ impl Why {
             Why::Handle => "is a handle of the runtime",
             Why::C => "is a C type",
             Why::Dispose => "has an `on Dispose` handler",
+            Why::Resource => "is a resource type",
             Why::Condition => "has conditions with effects",
             Why::Marked => "is marked or required `not Solid`",
             Why::Open => "is an open record, so it may hold any fields",
@@ -248,6 +251,11 @@ impl<'db> Walk<'db> {
             TyKind::Named(item, args) => {
                 if bans(db, self.program, ty, Marker::Solid.name()) {
                     return self.not(ty, Why::Marked);
+                }
+                // Not Solid, so not Storable either: it appears in no
+                // signal and no durable slot (§23.2 rule 8).
+                if crate::resource::resource_type(db, self.program, ty) {
+                    return self.not(ty, Why::Resource);
                 }
                 if dispose_handler(db, self.program, ty).is_some() {
                     return self.not(ty, Why::Dispose);

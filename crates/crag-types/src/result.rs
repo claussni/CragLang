@@ -81,6 +81,9 @@ pub struct InferenceResult<'db> {
     /// The closure literals and named functions that become `Expr`
     /// values, whose code travels as trees (§18.6).
     pub sent: Vec<ExprId>,
+    /// The consume calls made on a resource binding, which take its lock
+    /// and end it (§23.3.4).
+    pub consumes: Vec<ExprId>,
     /// What the body does beyond computing (§3.14).
     pub effects: EffectSet,
     /// Where its parameters and closures go (§11.5.8).
@@ -123,6 +126,11 @@ impl<'db> InferenceResult<'db> {
 
     pub fn optional(&self, id: ExprId) -> Option<&Optional<'db>> {
         self.optional.iter().find(|(e, _)| *e == id).map(|(_, o)| o)
+    }
+
+    /// Whether a call is a consume call on a resource binding.
+    pub fn consumes(&self, id: ExprId) -> bool {
+        self.consumes.contains(&id)
     }
 
     pub fn callee(&self, id: ExprId) -> Option<&Callee<'db>> {
@@ -584,9 +592,122 @@ pub enum ErrorKind<'db> {
     },
     /// `T is X` where `X` is not a marker that describes types (§4.2).
     NotAMarker,
+    /// A `let`, `var` or `ref` binding of a resource type (§23.1).
+    ResourceBinding {
+        name: Option<Name<'db>>,
+        ty: Ty<'db>,
+        kind: BindingKind,
+    },
+    /// A borrowed resource stored in a data structure or a ref, returned,
+    /// or captured by a closure that escapes (§23.3.3).
+    ResourceEscape {
+        ty: Ty<'db>,
+        how: Escape,
+    },
+    /// An acquirer call or the constructor of a resource type that is
+    /// neither the initializer of an `ext` binding nor the result of an
+    /// acquirer (§23.3.1).
+    AcquirerPosition {
+        ty: Ty<'db>,
+    },
+    /// A resource not released on a path out of its owner's scope, with
+    /// the consume functions that would end it (§23.3.4 rule 1).
+    ResourceNotReleased {
+        name: Name<'db>,
+        exit: Exit,
+        consumes: Vec<Name<'db>>,
+    },
+    /// A resource used after the consume call `consume`, or released a
+    /// second time (§23.3.4 rule 2).
+    ResourceUsedAfterRelease {
+        name: Name<'db>,
+        consume: Name<'db>,
+        again: bool,
+    },
+    /// A consume call where the owner's scope is not: in a closure, a
+    /// combinator branch, a group task, an `atomic` block or an update
+    /// closure (§23.3.4 rule 4).
+    ReleaseOutsideOwner {
+        name: Name<'db>,
+        atomic: bool,
+    },
+    /// A consume call on a borrow (§23.3.3 rules 2 and 4).
+    ReleaseOfBorrow {
+        consume: Name<'db>,
+        ty: Ty<'db>,
+    },
+    /// Paths that join with a resource released on some and not on the
+    /// others, each named as the message says it (§23.3.4 rule 3).
+    ResourceStatesDiffer {
+        name: Name<'db>,
+        released: Vec<String>,
+        live: Vec<String>,
+    },
+    /// A type that declares a resource form and does not define these
+    /// functions of it in its own module (§23.2 rule 3).
+    ResourceFormFunctions {
+        ty: Ty<'db>,
+        form: Name<'db>,
+        missing: Vec<Name<'db>>,
+    },
+    /// A type that declares a resource form and is neither `opaque` nor
+    /// `distinct` (§23.2 rule 3).
+    ResourceTypeNotNominal {
+        ty: Ty<'db>,
+        form: Name<'db>,
+    },
+    /// A consume call inside a loop, on a binding declared outside it
+    /// (§23.3.4 rule 2).
+    ReleaseInLoop {
+        name: Name<'db>,
+    },
+    /// A resource form without exactly one type parameter (§23.2 rule 4).
+    ResourceFormParameters {
+        found: usize,
+    },
+    /// A consume function whose result contains a resource type (§23.2
+    /// rule 6).
+    ConsumeResult {
+        function: Name<'db>,
+        result: Ty<'db>,
+    },
+    /// An `ext` initializer with other members than the resource and no
+    /// `else` part (§23.3.1).
+    ExtInitializerElse {
+        resource: Ty<'db>,
+        others: Ty<'db>,
+    },
+    /// A direct call of the function a resource type names in
+    /// `on Dispose` (§23.2 rule 3).
+    DisposeHandlerCall {
+        function: ItemId<'db>,
+        ty: Ty<'db>,
+    },
+    /// A call on a resource binding that is neither `use` with a closure
+    /// nor a consume call (§23.3.2).
+    ResourceBindingCall {
+        name: Name<'db>,
+        ty: Ty<'db>,
+        consumes: Vec<Name<'db>>,
+    },
     /// Something core inference does not handle yet; later milestones of
     /// the Implementation Plan add it.
     Unsupported(&'static str),
+}
+
+/// How a borrowed resource would outlive its call (§23.3.3 rule 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
+pub enum Escape {
+    Stored,
+    Returned,
+    Captured,
+}
+
+/// A way out of the scope that owns a resource (§23.3.4 rule 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
+pub enum Exit {
+    Return,
+    End,
 }
 
 impl<'db> ErrorKind<'db> {
@@ -678,6 +799,22 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::MarkerNotAType { .. } => crag_diag::MARKER_NOT_A_TYPE,
             ErrorKind::MarkerBound { .. } => crag_diag::MARKER_BOUND,
             ErrorKind::NotAMarker { .. } => crag_diag::NOT_A_MARKER,
+            ErrorKind::ResourceBinding { .. } => crag_diag::RESOURCE_BINDING,
+            ErrorKind::ResourceEscape { .. } => crag_diag::RESOURCE_ESCAPE,
+            ErrorKind::AcquirerPosition { .. } => crag_diag::ACQUIRER_POSITION,
+            ErrorKind::ResourceNotReleased { .. } => crag_diag::RESOURCE_NOT_RELEASED,
+            ErrorKind::ResourceUsedAfterRelease { .. } => crag_diag::RESOURCE_USED_AFTER_RELEASE,
+            ErrorKind::ReleaseOutsideOwner { .. } => crag_diag::RELEASE_OUTSIDE_OWNER,
+            ErrorKind::ReleaseOfBorrow { .. } => crag_diag::RELEASE_OF_BORROW,
+            ErrorKind::ResourceStatesDiffer { .. } => crag_diag::RESOURCE_STATES_DIFFER,
+            ErrorKind::ResourceFormFunctions { .. } => crag_diag::RESOURCE_FORM_FUNCTIONS,
+            ErrorKind::ResourceTypeNotNominal { .. } => crag_diag::RESOURCE_TYPE_NOT_NOMINAL,
+            ErrorKind::ReleaseInLoop { .. } => crag_diag::RELEASE_IN_LOOP,
+            ErrorKind::ResourceFormParameters { .. } => crag_diag::RESOURCE_FORM_PARAMETERS,
+            ErrorKind::ConsumeResult { .. } => crag_diag::CONSUME_RESULT,
+            ErrorKind::ExtInitializerElse { .. } => crag_diag::EXT_INITIALIZER_ELSE,
+            ErrorKind::DisposeHandlerCall { .. } => crag_diag::DISPOSE_HANDLER_CALL,
+            ErrorKind::ResourceBindingCall { .. } => crag_diag::RESOURCE_BINDING_CALL,
             ErrorKind::Unsupported { .. } => crag_diag::UNSUPPORTED,
         }
     }
@@ -1078,7 +1215,157 @@ impl<'db> ErrorKind<'db> {
                 ty.display(db),
                 ty.display(db)
             ),
+            ErrorKind::ResourceBinding { name: n, ty, kind } => {
+                let keyword = match kind {
+                    BindingKind::Var => "var",
+                    BindingKind::Ref => "ref",
+                    _ => "let",
+                };
+                let fix = match n {
+                    Some(n) => format!("`ext {} = …`", name(n)),
+                    None => "an `ext` binding".into(),
+                };
+                format!(
+                    "{} is a resource type, which a `{keyword}` cannot bind: only an `ext` binding \
+                     names a resource; write {fix}",
+                    ty.display(db)
+                )
+            }
+            ErrorKind::ResourceEscape { ty, how } => {
+                let how = match how {
+                    Escape::Stored => "cannot be stored in a data structure or a ref",
+                    Escape::Returned => {
+                        "cannot be returned; only its owner, an `ext` binding, ends it"
+                    }
+                    Escape::Captured => "cannot be captured by a closure that escapes",
+                };
+                format!(
+                    "this {} is a borrowed resource, the value for one call: it {how}",
+                    ty.display(db)
+                )
+            }
+            ErrorKind::AcquirerPosition { ty } => format!(
+                "this makes a resource, a {}, which only the initializer of an `ext` binding or \
+                 the result of an acquirer may take",
+                ty.display(db)
+            ),
+            ErrorKind::ResourceNotReleased {
+                name: n,
+                exit,
+                consumes,
+            } => {
+                let exit = match exit {
+                    Exit::Return => "at this `return`",
+                    Exit::End => "at the end of its scope",
+                };
+                format!(
+                    "the resource `{}` is not released {exit}; call {} on it on every path",
+                    name(n),
+                    calls(db, consumes)
+                )
+            }
+            ErrorKind::ResourceUsedAfterRelease {
+                name: n,
+                consume,
+                again,
+            } => {
+                let what = match again {
+                    true => "released a second time",
+                    false => "used",
+                };
+                format!(
+                    "the resource `{0}` is {what} after `{0}.{1}()` released it",
+                    name(n),
+                    name(consume)
+                )
+            }
+            ErrorKind::ReleaseOutsideOwner { name: n, atomic } => {
+                let place = match atomic {
+                    true => "an `atomic` block, which may run again",
+                    false => "a closure, which may run zero times, several times or after the owner",
+                };
+                format!(
+                    "the resource `{}` is released only in its owner's own scope, not in {place}",
+                    name(n)
+                )
+            }
+            ErrorKind::ReleaseOfBorrow { consume, ty } => format!(
+                "`{}` would release a borrowed {}; only the scope of the `ext` binding that owns \
+                 the resource releases it",
+                name(consume),
+                ty.display(db)
+            ),
+            ErrorKind::ResourceStatesDiffer {
+                name: n,
+                released,
+                live,
+            } => format!(
+                "the resource `{}` is released in {} and not in {}; release it on every path or \
+                 on none",
+                name(n),
+                released.join(" and "),
+                live.join(" and ")
+            ),
+            ErrorKind::ResourceFormFunctions { ty, form, missing } => format!(
+                "{} declares the resource form `{}`, so its module must define {} for it",
+                ty.display(db),
+                name(form),
+                calls(db, missing)
+            ),
+            ErrorKind::ResourceTypeNotNominal { ty, form } => format!(
+                "{} declares the resource form `{}`, so it must be `opaque` or `distinct`",
+                ty.display(db),
+                name(form)
+            ),
+            ErrorKind::ReleaseInLoop { name: n } => format!(
+                "the resource `{}` is declared outside this loop, so the loop cannot release it: \
+                 the call would run once per pass",
+                name(n)
+            ),
+            ErrorKind::ResourceFormParameters { found } => format!(
+                "a resource form has exactly one type parameter, the resource type; this one has \
+                 {found}"
+            ),
+            ErrorKind::ConsumeResult {
+                function,
+                result,
+            } => format!(
+                "the consume function `{}` ends its resource, so its result, {}, cannot contain \
+                 a resource type",
+                name(function),
+                result.display(db)
+            ),
+            ErrorKind::ExtInitializerElse { resource, others } => format!(
+                "this gives a {} or {}; add an `else` part that receives what is not the \
+                 resource and leaves: `else e {{ return e }}`",
+                resource.display(db),
+                others.display(db)
+            ),
+            ErrorKind::DisposeHandlerCall { function, ty } => format!(
+                "`{}` is the `on Dispose` handler of {}, which the runtime alone calls",
+                item(function),
+                ty.display(db)
+            ),
+            ErrorKind::ResourceBindingCall {
+                name: n,
+                ty,
+                consumes,
+            } => format!(
+                "a resource binding offers only `use` with a closure and its consume \
+                 function{} {}, not `{}`; reach the {} through `use {{ h -> … }}`",
+                if consumes.len() == 1 { "" } else { "s" },
+                calls(db, consumes),
+                name(n),
+                ty.display(db)
+            ),
             ErrorKind::Unsupported(what) => format!("{what} are not supported yet"),
         }
     }
+}
+
+/// Function names as a message lists them: `close`, or `commit` or
+/// `abort`.
+fn calls(db: &dyn Db, names: &[Name<'_>]) -> String {
+    let names: Vec<String> = names.iter().map(|n| format!("`{}`", n.text(db))).collect();
+    names.join(" or ")
 }

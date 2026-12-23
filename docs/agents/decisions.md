@@ -280,3 +280,92 @@ Format:
   (bindings-only escape) for E0661 (rejected: a borrowed value is not a
   binding, and §23.7 asks that the message name the resource).
 - By: test-author, 2026-12-23
+
+## 2026-12-23: How resource forms are built (structure)
+- Context: plan `resource-forms` (Spec §23.1–§23.3, §23.6, §23.8). The
+  plan names the pieces and leaves their shape open.
+- Decision:
+  1. `consume` adds no token and no syntax kind: before the name of a
+     form's function it stays an identifier token, so a `FormFn` node
+     has two identifiers and the name is the last one (§23.2 rule 1,
+     §2.5). HIR carries it as `SlotDecl::consume`.
+  2. `crag_types::resource` holds the queries (`resource_form`,
+     `resource_forms`, `resource_type`, `resource_members`,
+     `contains_resource`, `consume_functions`, `consumed_by`), the
+     declaration rules (`resource_errors`, per module, beside
+     `marker_errors`) and the body checker (`resource::Checker`), which
+     runs after the escape walk because §23.3.3 rule 1 needs the
+     closures that escape. A type is a resource type only by its own
+     `is` clause: a parent's resource form is not inherited (no spec
+     sentence says it is; a subtype of a resource type is not treated
+     as a resource).
+  3. One walk over the HIR checks positions (§23.3.1), borrows
+     (§23.3.3) and release (§23.3.4). A binding is Live, Released or,
+     after a reported join, Unknown, which silences further errors on
+     it. Closures, `lazy` bodies, local functions and trap handlers are
+     walked where they are written, one frame deeper: a use after the
+     release inside them is E0664, a consume call inside them E0665.
+     E0667 names the paths as "the `if` arm", "the `else` arm", "the
+     `else` arm, which is not written", "arm N of the `case`", "the
+     right operand" of `and`/`or` and "the path that skips it".
+  4. A consume call is recognised on the binding in method form,
+     `r.close()` or `r.close`, in inference: the receiver has type
+     `Ext[T]`, the call is resolved with `T` as the receiver's type and
+     recorded in `InferenceResult::consumes`. The plain-call form
+     `close(r)` is not recognised and stays a type error (E0303);
+     §23.3.4 writes only the method form.
+  5. Where one statement breaks two rules, one error: a `let`, `var`
+     or `ref` of a resource type reports E0660 and no E0662 for its
+     value. E0674 is reported only for the `on Dispose` handler of a
+     resource type (§23.1 item 4). E0666 is not reported inside a
+     consume function of the same type, which owns its parameter
+     (§23.5.4).
+  6. `ext x = v else e { … }` on an initializer without a resource
+     member follows `let x = v else e { … }` with the plain name as
+     its pattern: everything matches and `e` has type Never. With an
+     annotation, the annotation is the type test, as in `let … else`.
+     An initializer with several resource members binds their union.
+  7. Runtime (§23.2 rule 5): the MIR intrinsic `ExtReleased` clears the
+     word of the dispose code in the resource's box before the consume
+     function is called, inside the binding's lock, so a trap in the
+     function leaves nothing for `Dispose`. The cell itself is freed by
+     reference counting when the binding dies, not by the call.
+  8. Automatic forms (§23.2 rule 8, "that compare or copy values, such
+     as Eq"): `Eq` and `Ordered` are switched off for a resource type;
+     `Hash` and `Show` are left, since they neither compare nor copy.
+     The maintainer may want this confirmed.
+  9. `LowerError::BindElse` keeps its field `ext`, now always false:
+     `crates/crag-hir/tests/hir.rs` matches on it and tests are not the
+     implementer's to edit.
+  10. The effect walk now also walks the `else` part of a `dur` or
+      `ext` binding (it walked only the initializer).
+- Alternatives: a `Consume` syntax kind or token (rejected: nothing but
+  lowering reads it, and the formatter prints the two identifiers as
+  they are); a release check on MIR (rejected: the messages need the
+  arms and exits of the source); freeing the cell in the consume call
+  (rejected: `Ext[T]` parameters and captures still hold counted
+  references to it until the scope ends, §10.1).
+- By: implementer, 2026-12-23
+
+## 2026-12-23: Open: a resource binding at the REPL prompt is not a session binding yet
+- Context: plan `resource-forms`, task 10 and its `repl.rs` row (Spec
+  §23.8 item 7, §5.5 "Bindings entered at the REPL prompt are session
+  bindings"). The plan asks only that top-level input be exempt from
+  the release check. That is built: `ext r = fresh()` at the prompt is
+  accepted without a release. The test
+  `a_resource_binding_at_the_prompt_has_the_session_as_its_scope` also
+  uses `r` in the next input, and fails there with E0201.
+- Finding: the REPL wraps every input that is not a definition in a
+  function of its own (`SessionModule::layout`), so no `var`, `ref` or
+  `ext` entered at the prompt outlives its input today; only `let`
+  does, as a module-level value of the session module. A session
+  `ext` needs a mechanism the plan does not have, and the spec leaves
+  its behaviour open: when the initializer runs (at the input, or on
+  first use as a module-level `let` does), and what an `else` part may
+  do at the prompt, where `return` has no function to leave.
+- Decision: none taken; stopped and reported to the maintainer.
+- Alternatives seen: module-level `ext` declarations accepted only in
+  the session module (a new item kind through hir, types, mir and the
+  REPL); rewriting the input into a session `let` that holds the cell,
+  which needs E0603 lifted for session values and evaluates lazily.
+- By: implementer, 2026-12-23

@@ -76,7 +76,12 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     None => self.matched(*pat, op, self.ty(*value), Some(otherwise)),
                 }
             }
-            Stmt::Bind { binding, value, .. } => {
+            Stmt::Bind {
+                binding,
+                value,
+                otherwise,
+                ..
+            } => {
                 let local = self.binding(*binding);
                 match body.binding(*binding).kind {
                     BindingKind::Var if self.celled(*binding) => {
@@ -99,7 +104,18 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                             return;
                         };
                         let op = self.expr(*value);
-                        let op = self.coerce(op, self.ty(*value), ty);
+                        let op = match otherwise {
+                            // The `else` part takes what the cell does
+                            // not hold, and leaves (§23.3.1).
+                            Some((rest, body)) if kind == BindingKind::Ext => {
+                                let otherwise = Otherwise {
+                                    rest: *rest,
+                                    body: *body,
+                                };
+                                self.narrowed(op, self.ty(*value), ty, otherwise)
+                            }
+                            _ => self.coerce(op, self.ty(*value), ty),
+                        };
                         let new = match kind {
                             BindingKind::Ref => Intrinsic::RefNew,
                             _ => Intrinsic::ExtNew,
@@ -272,6 +288,19 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         test: Ty<'db>,
         otherwise: Otherwise,
     ) {
+        let narrowed = self.narrowed(op, ty, test, otherwise);
+        self.matched(pat, narrowed, test, Some(otherwise));
+    }
+
+    /// A value of type `ty` as a `test`, a member of it or several: what
+    /// is none of them goes to the `else` part, which leaves (§7.1.1).
+    fn narrowed(
+        &mut self,
+        op: Operand<'db>,
+        ty: Ty<'db>,
+        test: Ty<'db>,
+        otherwise: Otherwise,
+    ) -> Operand<'db> {
         let subject = self.materialize(op, ty);
         let (fits, fail) = (self.new_block(), self.new_block());
         let cases = test
@@ -290,7 +319,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.switch_to(fits);
         let narrowed = self.temp(test);
         self.assign_to(narrowed, Operand::Local(subject), ty);
-        self.matched(pat, Operand::Local(narrowed), test, Some(otherwise));
+        Operand::Local(narrowed)
     }
 
     /// `for` over a source of a stream: takes each value until the stream

@@ -44,6 +44,7 @@ mod marker;
 mod overload;
 mod refine;
 mod relate;
+mod resource;
 mod result;
 mod transport;
 mod ty;
@@ -83,8 +84,13 @@ pub use relate::{
     declared_fields, fields_of, is_subtype, join, normalize, parent, record_subtypes, subst,
     tested, unrefined,
 };
+pub use resource::{
+    consume_functions, consumed_by, contains_resource, resource_form, resource_forms,
+    resource_members, resource_type,
+};
 pub use result::{
-    Callee, Dispatch, DispatchArm, ErrorKind, InferenceResult, Iteration, Optional, Site, TypeError,
+    Callee, Dispatch, DispatchArm, ErrorKind, Escape, Exit, InferenceResult, Iteration, Optional,
+    Site, TypeError,
 };
 pub use transport::{Untransported, module_values};
 pub use ty::{Builtin, Ty, TyKind};
@@ -128,6 +134,7 @@ pub fn module_type_errors<'db>(
         .chain(&derive::ban_errors(db, program, module))
         .chain(&c::c_errors(db, program, module))
         .chain(&marker::marker_errors(db, program, module))
+        .chain(&resource::resource_errors(db, program, module))
         .map(|(item, e)| (Owner::Item(*item), e.clone()))
         .collect();
     for owner in owners(db, module) {
