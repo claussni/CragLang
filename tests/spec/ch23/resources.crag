@@ -107,6 +107,21 @@ fn evenOnly(n: Int) -> Int | Odd | MakeError | CloseError {
   value
 }
 
+fn positive(n: Int) -> Int | MakeError {
+  if n < 0 { return MakeError(n: n) }
+  n
+}
+
+fn releasedFirst(n: Int) -> Int | MakeError | CloseError {
+  ext r = make(1) else e { return e }
+  let done = r.close()
+  if done is CloseError { return done }
+  case positive(n) {
+    i: Int -> i
+    pass
+  }
+}
+
 // "the else part runs when the value is not the resource member, receives
 // the remainder (the error members) and must leave"; the example
 // "ext f = File.open(path) else e { return e }".
@@ -160,6 +175,16 @@ test "23.3.4 a consume call ends the binding" {
 test "23.3.4 an else part releases on its own path" {
   assertEqual(evenOnly(3), Odd)
   assertEqual(evenOnly(4), 4)
+}
+
+// "On every path out of the binding's scope, exactly one consume function
+// of the form has run: normal completion, return, an else part, and an
+// error value leaving the block." §8.2: "pass inside a case hands every
+// unhandled alternative to the caller". The release ran before the error
+// of `positive` leaves through `pass`.
+test "23.3.4 an error value leaves the block after the release" {
+  assertEqual(releasedFirst(-2), MakeError(n: -2))
+  assertEqual(releasedFirst(2), 2)
 }
 
 // "The prefixes of §2.8 and §8.4 apply to a consume call like to any

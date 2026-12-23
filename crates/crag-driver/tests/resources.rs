@@ -272,6 +272,68 @@ fn a_resource_binding_offers_only_use_with_a_closure() {
     }
 }
 
+#[test]
+fn the_plain_call_forms_of_the_access_functions_are_e0675_too() {
+    // §23.3.2: "Of the access functions of §9.3 a resource binding offers
+    // only `use` with a closure; the closure-less use() would hand the
+    // value out, so it does not exist for it. `update`, `swap` and
+    // `empty` would move a resource into or out of the binding, so they
+    // do not exist for it." §9.3 gives them as functions,
+    // `swap[T](r: Ref[T], new: T) -> T`, so `use(r)` is the same call as
+    // `r.use()`. In the first program the value handed out would become
+    // a second owner of the one resource.
+    let cases = [
+        ("use-rebound", "ext r2 = use(r)\n  let a = r2.close()"),
+        ("use", "let n = use(r).read()"),
+        ("update", "update(r) { h -> h }"),
+        ("swap", "swap(r, fresh())"),
+        ("empty", "empty(r)"),
+    ];
+    for (name, statement) in cases {
+        let body = format!(
+            "fn f() -> () | CloseError {{\n  ext r = fresh()\n  {statement}\n  r.close()\n}}\n"
+        );
+        refused_with_res(&format!("plain-access-{name}"), &body, "E0675");
+    }
+}
+
+#[test]
+fn the_closure_less_use_does_not_exist_for_an_ext_parameter_either() {
+    // §23.3.2: "a resource binding offers only `use` with a closure; the
+    // closure-less use() would hand the value out, so it does not exist
+    // for it." §23.3.3 rule 4: a function that needs "the binding itself
+    // … takes a parameter of type `Ext[T]` and is called with the
+    // binding", so the parameter is that resource binding. Nothing is
+    // returned, stored or captured here, so §23.3.2 is the one rule
+    // broken.
+    for (name, call) in [("plain", "use(p)"), ("method", "p.use()")] {
+        let body = format!("fn peek(p: Ext[Res]) -> Int {{\n  {call}.read()\n}}\n");
+        refused_with_res(&format!("parameter-use-{name}"), &body, "E0675");
+    }
+}
+
+#[test]
+fn a_resource_taken_out_of_an_ext_parameter_and_returned_is_refused() {
+    // §23.3.2: "the closure-less use() would hand the value out, so it
+    // does not exist for it" (E0675). §23.3.3 rule 1: "A borrow cannot be
+    // stored in a data structure or a ref, returned, or captured by a
+    // closure that escapes"; rule 4, of an `Ext[T]` parameter: "It
+    // borrows in the same way"; §23.7: "an acquirer that returns a
+    // borrow" (E0661). The program breaks both rules; the spec does not
+    // say which of them is reported, so either code refuses it.
+    let body = "fn steal(p: Ext[Res]) -> Res {\n  use(p)\n}\n";
+    let found = diagnose("parameter-steal", &format!("{RES}{body}"));
+    for other in ["E0001", "E0101"] {
+        assert!(!codes(&found).contains(&other), "{found:?}");
+    }
+    assert!(
+        codes(&found)
+            .iter()
+            .any(|code| ["E0675", "E0661"].contains(code)),
+        "{found:?}"
+    );
+}
+
 // ---- §23.3.4: release ----
 
 #[test]
@@ -299,6 +361,28 @@ fn a_return_path_without_a_release_is_e0663_naming_the_return() {
                 if done is CloseError { return done }\n  1\n}\n";
     let message = refused_with_res("leak-return", body, "E0663");
     assert!(message.contains("return"), "{message}");
+    assert!(message.contains("close"), "{message}");
+}
+
+#[test]
+fn an_error_passed_on_with_the_resource_live_is_e0663() {
+    // §23.3.4 rule 1: "On every path out of the binding's scope, exactly
+    // one consume function of the form has run: normal completion,
+    // `return`, an `else` part, and an error value leaving the block."
+    // §8.2: "`pass` inside a `case` hands every unhandled alternative to
+    // the caller". §23.6: "Normal completion, `return`, an `else` part,
+    // an error value: Checked: a consume function must have run on the
+    // path". The `MakeError` of `other` leaves `f` through `pass` before
+    // `r.close()`. §23.7: the message "lists the consume functions that
+    // would end it"; it gives no wording for this exit.
+    let body = "fn other(n: Int) -> Int | MakeError {\n  \
+                if n < 0 { return MakeError(n: n) }\n  n\n}\n\n\
+                fn f(n: Int) -> Int | MakeError | CloseError {\n  \
+                ext r = make(1) else e { return e }\n  \
+                let v = case other(n) {\n    i: Int -> i\n    pass\n  }\n  \
+                let done = r.close()\n  \
+                if done is CloseError { return done }\n  v\n}\n";
+    let message = refused_with_res("leak-pass", body, "E0663");
     assert!(message.contains("close"), "{message}");
 }
 
@@ -632,5 +716,36 @@ fn a_resource_binding_at_the_prompt_has_the_session_as_its_scope() {
     assert_eq!(eval("import demo.res"), "");
     assert_eq!(eval("ext r = fresh()"), "");
     assert_eq!(eval("r.use { h -> h.read() }"), "1\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_function_defined_at_the_prompt_must_release_its_resource() {
+    // §23.8 item 7: "A resource binding at the prompt has the session as
+    // its scope." The binding of `leak` is not at the prompt: its scope
+    // is the function's body, so §23.3.4 rule 1 holds for it: "On every
+    // path out of the binding's scope, exactly one consume function of
+    // the form has run". §23.7: "A resource not released on some path.
+    // The message … lists the consume functions that would end it."
+    common::watchdog(900, "the resource checks hung");
+    let module = "import std.resource\n\n\
+                  pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
+                  pub fn fresh() -> Res {\n  Res(n: 1)\n}\n\n\
+                  pub fn close(r: Res) -> () | CloseError {\n  ()\n}\n\n\
+                  fn abandonRes(r: Res) -> () {}\n";
+    let dir = common::project(
+        "res-repl-fn",
+        &[("package.crag", MANIFEST), ("res.crag", module)],
+    );
+    let scratch = Scratch::start(common::image_command()).unwrap();
+    let mut repl = Repl::new(Project::load(&dir).unwrap(), scratch);
+    let mut eval = |text: &str| match repl.eval_input(text) {
+        Ok(output) => output.render(),
+        Err(errors) => errors,
+    };
+    assert_eq!(eval("import demo.res"), "");
+    let refused = eval("fn leak() -> () {\n  ext r = fresh()\n}");
+    assert!(refused.contains("E0663"), "{refused:?}");
+    assert!(refused.contains("close"), "{refused:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
