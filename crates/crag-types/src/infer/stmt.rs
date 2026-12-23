@@ -299,7 +299,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// annotation, or else the resource member of its type, and the
     /// `else` part receives the other members and must leave. Without
     /// `else`, an initializer that gives a resource must give nothing
-    /// else.
+    /// else. An initializer with several resource members is refused.
     fn ext_bind(
         &mut self,
         binding: BindingId,
@@ -317,10 +317,20 @@ impl<'a, 'db> Infer<'a, 'db> {
             _ => self.synth(value),
         };
         let resources = crate::resource::resource_members(db, self.program, value_ty);
-        let inner = match written {
-            Some(written) => written,
-            None if resources.is_empty() => value_ty,
-            None => self.join_all(resources),
+        // The binding holds the one resource member (§23.3.1); it is not
+        // typed otherwise, so nothing follows from it.
+        if resources.len() > 1 {
+            let kind = ErrorKind::ExtInitializerResources { resources };
+            self.error(Site::Expr(value), kind);
+            let err = self.err_ty();
+            self.else_part(otherwise, err);
+            self.bindings[binding.index()] = Some(err);
+            return Ty::unit(db);
+        }
+        let inner = match (written, resources.first()) {
+            (Some(written), _) => written,
+            (None, Some(&resource)) => resource,
+            (None, None) => value_ty,
         };
         if let Some(written) = written
             && otherwise.is_some()

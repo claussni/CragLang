@@ -505,3 +505,125 @@ Format:
   bound the parameter); reusing E0673 for ruling 5 (rejected: an `else`
   part does not help).
 - By: test-author, 2026-12-23
+
+## 2026-12-23: Building the Chapter 23 rulings (structure)
+- Context: plan `resource-forms`, third round: the nine rulings of
+  "Chapter 23 rulings after the two reviews" and the second review's
+  findings on `5d7a306`. It replaces items 2 (last sentence), 4 (the
+  E0666 exemption of item 5) and 6 (last sentence) of "How resource
+  forms are built (structure)" and item 2 of "Resource forms after the
+  review (structure)" where said; the rest of both entries stands.
+- Decision:
+  1. Ruling 1, what "instantiated with a resource type" means
+     (`resource::holds_resource`). A type argument holds a resource
+     when one of its members (the type itself, or a member of the
+     union it is) is a resource type, or is `Ext[X]` with an `X` that
+     holds one. So `Res`, `Res | MakeError`, `Option[Res]`, `Ext[Res]`
+     and a type parameter bounded by a resource form are refused for
+     an unbounded parameter; a function type that mentions a resource
+     (`(Res) -> Int`, `() -> Res`), `List[Res]`, `Lazy[Res]` and a
+     record type with a resource field are not, since no value of them
+     is a resource and the rules on storing, capturing and acquirer
+     positions already refuse building one. A parameter bounded by a
+     resource form takes a resource type itself and nothing else that
+     holds one (`Ext[Res]` and unions stay E0676, if the bound has not
+     refused them already).
+  2. Ruling 1, where it is checked: after inference, in
+     `resource::Walk::type_arguments`, over every instance of a generic
+     function the body records as a callee: calls in every form
+     (plain, method, named arguments, explicit type arguments, lifted
+     over a union) and generic functions named as values or partially
+     applied. The exemption is the first type parameter of the
+     function `resource::use_with_closure` recognises: the prelude's
+     two-parameter `use` on `Ext`. Not checked: the functions that fill
+     the slots of a bound, and the type arguments of generic types
+     (`Box[Res]`), which the ruling does not name; building a value of
+     one is refused by E0661 or E0662.
+  3. Ruling 1, "the parameter counts as a resource type":
+     `resource_type` is true for a type parameter that a resource form
+     bounds (`bounds(owner).forms`), and `consume_functions` gives the
+     consume functions of those forms. So inside
+     `fn f[T: Closable](…)` a `T` is bound only with `ext`, is a borrow
+     as a parameter, makes `() -> T` an acquirer type, and
+     `x.close()` on an owned `ext x` of `T` is the consume call, through
+     the slot. A consume call is recognised by its callee
+     (`Walk::consume_of`): a consume function of a declared type, the
+     slot of a resource form's consume function, or a lifted call one
+     of whose arms is one. The escape walk takes the consume calls and
+     keeps the receiver of one Local, since a slot has no summary and
+     the cell would count as passed to an unknown function (E0603).
+  4. Open, seen while building ruling 1 and not built: §23.2 rule 2
+     ("A resource form is nominal. A type fits it only by declaring it
+     with `is`") is not enforced on a bound. A type that only defines
+     `close` fits `T: Closable` where the call is written; the function
+     then treats a plain value as a resource, which refuses nothing
+     wrongly. No code is assigned to it.
+  5. Ruling 2, replacing item 2 of "Resource forms after the review".
+     A call on a resource binding, or on an `Ext[T]` parameter, that is
+     not a consume call by its name is resolved on the cell like a call
+     on any `ext` binding, in method form and plain form alike, so a
+     function whose first parameter is `Ext[T]` is called whatever its
+     name. `Infer::access_refused`, called from `resolve`, then decides
+     by the function the call resolves to: E0675 when it is the
+     prelude's `use` without a closure, `update`, `swap` or `empty` on
+     `Ext`; `use` with a closure passes, positional or named `f:`.
+     When no candidate fits, the call is E0675 if a candidate is one of
+     the prelude's access functions on `Ext` or takes the resource
+     itself first (a borrowing call, `r.read()` or `read(r)`), unless a
+     function of the program takes the binding first and failed for
+     another reason, which keeps its own error (E0303). `r.n`, a field
+     of the resource, stays E0675. A name that is a consume function of
+     the resource's form is always the consume call, in method form;
+     the plain form `close(r)` stays E0303.
+  6. `use` with its closure by name is lowered: `crag-mir` puts the
+     named arguments of an access function of `ref` and `ext` in the
+     order of its parameters (`access_args`); before, any access
+     function called with a named argument trapped as unsupported code,
+     for a plain `ext r = 5` too.
+  7. Ruling 3. A local binding holds a resource binding when it is a
+     `let` or `var` of a function, `lazy` or `Ext` type, or a local
+     function, and its value contains a closure that captures the
+     resource binding (`Escapes::captures`) or names it or another
+     holder; an assignment to a `var` adds to what it holds, without
+     following which value it has. A use of a holder after the release
+     is E0664 with the message "`g` holds the resource `r` and is used
+     after `r.close()` released it". Not followed: a holder bound by a
+     pattern of a `case` arm or by a closure parameter; the use of the
+     holder that hands it there is checked.
+  8. Ruling 4. `resource_forms` of a declared type are those of its
+     own `is` clause and of its parents (`type_parent`, which makes a
+     conditioned alias of a resource type one too). E0668 and E0669 ask
+     only about the forms a type declares itself. Open, not decided by
+     the ruling and not checked: whether a subtype of a resource type
+     must itself be `opaque` or `distinct`, whether it may or must
+     define the form's functions for itself, and which `on Dispose`
+     handler it has. As built, `s.close()` on an `ext s` of the subtype
+     calls the parent's `close`, or the subtype's own when its module
+     defines one.
+  9. Ruling 5. An `ext` initializer whose type has more than one
+     resource member is E0677, with or without an annotation or an
+     `else` part; its binding gets the error type, so no E0663 and no
+     error at its uses follows. For that, a call one of whose arguments
+     failed to type no longer reports E0305 (several candidates fit),
+     as it already reported no E0303.
+  10. Ruling 8. E0666 has no exemption: `Walk::consuming` is gone. A
+      consume function named as a value (`r.use(close)`,
+      `let c = close`) is E0666 where it is named: it is called only on
+      the binding that owns the resource (§23.3.4), so as a value it
+      could only be applied to a borrow (§23.3.3 rule 2), and
+      `r.use(close)` would release the resource under a live binding.
+      The maintainer may want this confirmed: the spec has no sentence
+      on consume functions as values.
+  11. `Program::prompt` is `Program::session_scope`. It goes when
+      session bindings are built (ruling 9): the REPL will then own the
+      bindings of its inputs, and the release check will need no
+      exemption for a wrapped input.
+- Alternatives: 1: `contains_resource`, any depth (rejected: it would
+  refuse `apply[F](f: F)` on a borrowing function, which hands nothing
+  out). 2: checking in `generic_call` (rejected: function values,
+  lifted calls and partial applications instantiate elsewhere). 5: the
+  second review's shape is the one built. 7: an error where the closure
+  is made (rejected: ruling 3 allows it before the release). 10:
+  leaving consume functions as values alone (rejected: a second
+  release).
+- By: implementer, 2026-12-23

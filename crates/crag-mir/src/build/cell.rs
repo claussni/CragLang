@@ -165,6 +165,35 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         )
     }
 
+    /// The arguments of a call of an access function in the order of its
+    /// parameters: the positional ones, then those passed by name, as
+    /// `r.use(f: { h -> … })` (§5.6.2). None when a named argument names
+    /// no parameter or a parameter is left without one.
+    pub(super) fn access_args(
+        &self,
+        instance: &Instance<'db>,
+        positional: &[ExprId],
+        fields: Option<&[FieldArg<'db>]>,
+    ) -> Option<Vec<ExprId>> {
+        let Some(fields) = fields else {
+            return Some(positional.to_vec());
+        };
+        let sig = self.instance_signature(instance);
+        let mut ordered = positional.to_vec();
+        for param in sig.params.get(positional.len()..)? {
+            let value = fields.iter().find_map(|f| match f {
+                FieldArg::Field { path, value }
+                    if Some(path[0]) == param.name && path.len() == 1 =>
+                {
+                    Some(*value)
+                }
+                _ => None,
+            })?;
+            ordered.push(value);
+        }
+        (ordered.len() == positional.len() + fields.len()).then_some(ordered)
+    }
+
     /// A call of an access function of a ref: the read, the update or the
     /// swap of its cell.
     pub(super) fn ref_access(

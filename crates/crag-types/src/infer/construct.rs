@@ -749,7 +749,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
     }
 
-    fn field_ty(&self, ty: Ty<'db>, name: Name<'db>) -> Option<Ty<'db>> {
+    pub(super) fn field_ty(&self, ty: Ty<'db>, name: Name<'db>) -> Option<Ty<'db>> {
         fields_of(self.db, self.program, ty)?
             .into_iter()
             .find(|(n, _)| *n == name)

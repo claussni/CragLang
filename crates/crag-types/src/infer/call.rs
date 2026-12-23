@@ -417,12 +417,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             success,
         );
         // What a resource binding does not offer (§23.3.2).
-        let offered = match &selection {
-            Selection::One(i) => &candidates[*i..=*i],
-            Selection::NoneViable => &candidates[..],
-            Selection::Several(_) => &[],
-        };
-        if self.access_refused(id, name, offered, &positional, fields.is_some()) {
+        if self.access_refused(id, name, &candidates, &selection, &positional) {
             self.unresolved(&positional, fields);
             return self.err_ty();
         }
@@ -461,11 +456,14 @@ impl<'a, 'db> Infer<'a, 'db> {
                 None
             }
             Selection::Several(several) => {
-                let kind = ErrorKind::Ambiguous {
-                    name,
-                    candidates: several.iter().map(|&i| candidates[i].function).collect(),
-                };
-                self.error(Site::Expr(id), kind);
+                // An argument that failed to type fits every candidate.
+                if !self.any_error(&positional) {
+                    let kind = ErrorKind::Ambiguous {
+                        name,
+                        candidates: several.iter().map(|&i| candidates[i].function).collect(),
+                    };
+                    self.error(Site::Expr(id), kind);
+                }
                 None
             }
         };

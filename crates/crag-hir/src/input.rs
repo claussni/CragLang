@@ -73,7 +73,7 @@ pub struct Program {
     /// its scope (§23.8 item 7). None outside a session.
     #[default]
     #[returns(ref)]
-    pub prompt: Option<(ModuleId, String)>,
+    pub session_scope: Option<(ModuleId, String)>,
 }
 
 /// The type indices of another program by the canonical hash of each type

@@ -314,8 +314,11 @@ impl Repl {
         // A resource binding at the prompt has the session as its scope,
         // so the release check passes over the input's own bindings; a
         // function defined at the prompt is checked as any (§23.8 item 7).
-        let prompt = Some((module, INPUT.to_string()));
-        project.program.set_prompt(&mut project.db).to(prompt);
+        let session_scope = Some((module, INPUT.to_string()));
+        project
+            .program
+            .set_session_scope(&mut project.db)
+            .to(session_scope);
         Repl {
             project,
             session: SessionModule {

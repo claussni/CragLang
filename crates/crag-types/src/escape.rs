@@ -146,6 +146,8 @@ pub struct EscapeWalker<'a, 'db> {
     body: &'a Body<'db>,
     bindings: &'a [Option<Ty<'db>>],
     callees: HashMap<ExprId, &'a Callee<'db>>,
+    /// The consume calls made on a resource binding (§23.3.4).
+    consumes: &'a [ExprId],
     summary_of: &'a dyn Fn(ItemId<'db>) -> Vec<EscapeLevel>,
     signature_of: &'a dyn Fn(ItemId<'db>) -> Vec<(Option<crag_hir::Name<'db>>, bool)>,
     levels: Vec<EscapeLevel>,
@@ -172,6 +174,7 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
         body: &'a Body<'db>,
         bindings: &'a [Option<Ty<'db>>],
         callees: &'a [(ExprId, Callee<'db>)],
+        consumes: &'a [ExprId],
         summary_of: &'a dyn Fn(ItemId<'db>) -> Vec<EscapeLevel>,
         signature_of: &'a dyn Fn(ItemId<'db>) -> Vec<(Option<crag_hir::Name<'db>>, bool)>,
     ) -> Self {
@@ -180,6 +183,7 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
             body,
             bindings,
             callees: callees.iter().map(|(e, c)| (*e, c)).collect(),
+            consumes,
             summary_of,
             signature_of,
             levels: vec![EscapeLevel::Local; body.bindings.len()],
@@ -701,8 +705,15 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
                 .max()
                 .unwrap_or(Escaping)
         };
+        // A consume call takes the binding's lock and runs on the value
+        // in it (§23.3.4): the cell goes nowhere, also when the function
+        // is a slot, which has no summary.
+        let consume = self.consumes.contains(&call);
         for (i, &arg) in positional.iter().enumerate() {
-            let level = level_of(self, Some(i), None);
+            let level = match consume && i == 0 {
+                true => Local,
+                false => level_of(self, Some(i), None),
+            };
             self.walk(arg, level);
         }
         for &(name, value) in &named {

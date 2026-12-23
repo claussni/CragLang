@@ -193,8 +193,15 @@ pub fn infer_in_group<'db>(
                     .map(|p| (p.name, p.default))
                     .collect()
             };
-            let walker =
-                EscapeWalker::new(db, body, &cx.bindings, &cx.callees, &summary_of, &names_of);
+            let walker = EscapeWalker::new(
+                db,
+                body,
+                &cx.bindings,
+                &cx.callees,
+                &cx.consumes,
+                &summary_of,
+                &names_of,
+            );
             let walked = walker.walk_body();
             cx.lower.errors.extend(walked.errors);
             let captures = crate::marker::capture_errors(db, program, body, &cx.bindings);

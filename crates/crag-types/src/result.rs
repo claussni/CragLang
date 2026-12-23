@@ -623,6 +623,9 @@ pub enum ErrorKind<'db> {
         name: Name<'db>,
         consume: Name<'db>,
         again: bool,
+        /// The closure that captured the resource and is used in its
+        /// place, by its binding.
+        through: Option<Name<'db>>,
     },
     /// A consume call where the owner's scope is not: in a closure, a
     /// combinator branch, a group task, an `atomic` block or an update
@@ -689,6 +692,19 @@ pub enum ErrorKind<'db> {
         name: Name<'db>,
         ty: Ty<'db>,
         consumes: Vec<Name<'db>>,
+    },
+    /// A type parameter of a function instantiated with a resource type
+    /// without a resource form that bounds it (ruling 1 of 2026-12-23;
+    /// §23.3.3 rule 3).
+    ResourceTypeArgument {
+        function: ItemId<'db>,
+        param: Name<'db>,
+        arg: Ty<'db>,
+    },
+    /// An `ext` initializer whose type has more than one resource member
+    /// (ruling 5 of 2026-12-23; §23.3.1).
+    ExtInitializerResources {
+        resources: Vec<Ty<'db>>,
     },
     /// Something core inference does not handle yet; later milestones of
     /// the Implementation Plan add it.
@@ -817,6 +833,8 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::ExtInitializerElse { .. } => crag_diag::EXT_INITIALIZER_ELSE,
             ErrorKind::DisposeHandlerCall { .. } => crag_diag::DISPOSE_HANDLER_CALL,
             ErrorKind::ResourceBindingCall { .. } => crag_diag::RESOURCE_BINDING_CALL,
+            ErrorKind::ResourceTypeArgument { .. } => crag_diag::RESOURCE_TYPE_ARGUMENT,
+            ErrorKind::ExtInitializerResources { .. } => crag_diag::EXT_INITIALIZER_RESOURCES,
             ErrorKind::Unsupported { .. } => crag_diag::UNSUPPORTED,
         }
     }
@@ -1271,16 +1289,26 @@ impl<'db> ErrorKind<'db> {
                 name: n,
                 consume,
                 again,
+                through,
             } => {
                 let what = match again {
                     true => "released a second time",
                     false => "used",
                 };
-                format!(
-                    "the resource `{0}` is {what} after `{0}.{1}()` released it",
-                    name(n),
-                    name(consume)
-                )
+                match through {
+                    Some(holder) => format!(
+                        "`{2}` holds the resource `{0}` and is used after `{0}.{1}()` released \
+                         it",
+                        name(n),
+                        name(consume),
+                        name(holder)
+                    ),
+                    None => format!(
+                        "the resource `{0}` is {what} after `{0}.{1}()` released it",
+                        name(n),
+                        name(consume)
+                    ),
+                }
             }
             ErrorKind::ReleaseOutsideOwner { name: n, atomic } => {
                 let place = match atomic {
@@ -1361,6 +1389,26 @@ impl<'db> ErrorKind<'db> {
                 name(n),
                 ty.display(db)
             ),
+            ErrorKind::ResourceTypeArgument {
+                function,
+                param,
+                arg,
+            } => format!(
+                "the type parameter `{0}` of `{1}` takes {2}, which holds a resource, only when \
+                 a resource form bounds it, as `{0}: Closable`: `{1}` could hand the resource \
+                 out",
+                name(param),
+                item(function),
+                arg.display(db)
+            ),
+            ErrorKind::ExtInitializerResources { resources } => {
+                let resources: Vec<String> = resources.iter().map(|t| t.display(db)).collect();
+                format!(
+                    "this gives {}; an `ext` binding holds the one resource member of its \
+                     initializer's type",
+                    resources.join(" or ")
+                )
+            }
             ErrorKind::Unsupported(what) => format!("{what} are not supported yet"),
         }
     }

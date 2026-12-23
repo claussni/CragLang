@@ -676,10 +676,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let lazy = Operand::Local(self.materialize(op, ty));
             return self.lazy_value(expr, lazy, value);
         }
-        if fields.is_none()
-            && let Some(access) = self.cell_access(instance)
+        if let Some(access) = self.cell_access(instance)
+            && let Some(ordered) = self.access_args(instance, positional, fields)
         {
-            return self.ref_access(expr, access, instance, positional);
+            return self.ref_access(expr, access, instance, &ordered);
         }
         if fields.is_none()
             && let [value] = positional
