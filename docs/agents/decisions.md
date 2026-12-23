@@ -480,3 +480,28 @@ Format:
   is no resource (the first implementation). 5: binding the union.
   8: exempting the first parameter. 9: building session bindings now.
 - By: maintainer, 2026-12-23 (recorded by the session)
+
+## 2026-12-23: Diagnostic codes of Chapter 23: the rulings
+- Context: plan `resource-forms`; "Chapter 23 rulings after the two
+  reviews" adds two rules that have no code. It extends the table of
+  "Diagnostic codes of Chapter 23"; the tests in
+  `crates/crag-driver/tests/resources.rs` assert these numbers.
+- Decision:
+
+  | Code | Name | Rule | Section |
+  | --- | --- | --- | --- |
+  | E0676 | ResourceTypeArgument | A type parameter of a function instantiated with a resource type without being bounded by a resource form. The `T` of the prelude's `use` with a closure is exempt; its `U` is not. | Ruling 1; §23.3.3 rule 3, §23.3.2 |
+  | E0677 | ExtInitializerResources | An `ext` initializer whose type has more than one resource member. | Ruling 5; §23.3.1 |
+
+  The other rulings keep existing codes: E0664 for a closure that
+  captured the binding, called after the release (ruling 3); E0660 for
+  a `let` of a type whose parent is a resource type (ruling 4); E0666
+  for a consume call on a parameter inside a consume function (ruling
+  8); E0303 for `==` on a resource type (ruling 7). Where a program
+  breaks ruling 1 and hands a borrow out as well (`fn steal(p: Res) ->
+  Res { same(p) }`), the tests accept E0676 or E0661.
+- Alternatives: reusing E0661 for ruling 1 (rejected: `through(r)` on
+  a binding returns no borrow of the caller's, and the fix differs:
+  bound the parameter); reusing E0673 for ruling 5 (rejected: an `else`
+  part does not help).
+- By: test-author, 2026-12-23

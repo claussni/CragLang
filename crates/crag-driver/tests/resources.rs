@@ -16,8 +16,9 @@
 
 //! Linear resources: resource forms, `ext`-owned resources and their
 //! release (Specification Chapter 23, the part `Store` needs; plan
-//! `resource-forms`). The codes E0660–E0675 are those of the decision
-//! "Diagnostic codes of Chapter 23" in `docs/agents/decisions.md`.
+//! `resource-forms`). The codes E0660–E0677 are those of the decisions
+//! "Diagnostic codes of Chapter 23" and "Diagnostic codes of Chapter
+//! 23: the rulings" in `docs/agents/decisions.md`.
 
 mod common;
 
@@ -688,14 +689,229 @@ fn a_trap_disposes_a_live_immediate_resource_at_once() {
     );
 }
 
+// ---- The rulings of 2026-12-23 ("Chapter 23 rulings after the two
+// reviews", `docs/agents/decisions.md`); E0676 and E0677 are those of
+// "Diagnostic codes of Chapter 23: the rulings" there ----
+
+#[test]
+fn an_unbounded_type_parameter_takes_no_resource_type() {
+    // §23.3.3 rule 3: "Only an acquirer can have a resource type in its
+    // result, so a borrow cannot be passed through to the caller."
+    // §23.3.2: "the closure-less use() would hand the value out, so it
+    // does not exist for it." Ruling 1: "A type parameter of a function
+    // may be instantiated with a resource type only when it is bounded
+    // by a resource form (as `Pool[T: Closable]`, §23.5.3) … This closes
+    // `fn through[T](c: Ext[T]) -> T { use(c) }`". `through` would hand
+    // the one resource of `r` to a second owner; the call `through(r)`
+    // is the one rule broken (E0676).
+    let body = "fn through[T](c: Ext[T]) -> T {\n  use(c)\n}\n\n\
+                fn f() -> () | CloseError {\n  ext r = fresh()\n  \
+                ext r2 = through(r)\n  let first = r2.close()\n  r.close()\n}\n";
+    refused_with_res("generic-through", body, "E0676");
+}
+
+#[test]
+fn a_borrow_passed_through_an_unbounded_generic_function_is_refused() {
+    // §23.3.3 rule 1: "A borrow cannot be stored in a data structure or a
+    // ref, returned, or captured by a closure that escapes"; rule 3:
+    // "Only an acquirer can have a resource type in its result, so a
+    // borrow cannot be passed through to the caller." Ruling 1: "A type
+    // parameter of a function may be instantiated with a resource type
+    // only when it is bounded by a resource form … This closes … `fn
+    // same[T](x: T) -> T { x }`"; of the prelude's `use` with a closure:
+    // "whose `T` takes the resource type of the binding (§23.3.2); its
+    // `U` does not." Each program instantiates the `T` of `same` with
+    // `Res` (E0676) and hands a borrow out (E0661); neither the spec nor
+    // the ruling says which is reported, so either code refuses it.
+    let cases = [
+        ("returned", "fn steal(p: Res) -> Res {\n  same(p)\n}\n"),
+        (
+            "out-of-use",
+            "fn f() -> () | CloseError {\n  ext r = fresh()\n  \
+             ext r2 = r.use { h -> same(h) }\n  let first = r2.close()\n  r.close()\n}\n",
+        ),
+    ];
+    for (name, body) in cases {
+        let source = format!("{RES}fn same[T](x: T) -> T {{\n  x\n}}\n\n{body}");
+        let found = diagnose(&format!("generic-same-{name}"), &source);
+        for other in ["E0001", "E0101"] {
+            assert!(!codes(&found).contains(&other), "{name}: {found:?}");
+        }
+        assert!(
+            codes(&found)
+                .iter()
+                .any(|code| ["E0676", "E0661"].contains(code)),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_type_parameter_bounded_by_a_resource_form_takes_a_resource_type() {
+    // Ruling 1: "A type parameter of a function may be instantiated with
+    // a resource type only when it is bounded by a resource form (as
+    // `Pool[T: Closable]`, §23.5.3)". §23.5.3 writes such functions,
+    // `borrow[T: Closable, V](p: Ext[Pool[T]], body: (T) -> V) -> V`.
+    // §23.3.3 rule 4: a function "takes a parameter of type `Ext[T]` and
+    // is called with the binding"; ruling 2: "A function whose first
+    // parameter is `Ext[T]` may be called on the binding in method form".
+    let body = "fn peekAny[T: Closable](c: Ext[T]) -> Int {\n  1\n}\n\n\
+                fn f() -> Int | CloseError {\n  ext r = fresh()\n  \
+                let a = peekAny(r)\n  let b = r.peekAny()\n  \
+                let done = r.close()\n  if done is CloseError { return done }\n  a + b\n}\n";
+    assert_eq!(diagnose("generic-bounded", &format!("{RES}{body}")), []);
+}
+
+#[test]
+fn a_function_that_takes_the_binding_is_called_in_method_form() {
+    // §23.3.3 rule 4: "A function that needs the binding itself rather
+    // than one call's value … takes a parameter of type `Ext[T]` and is
+    // called with the binding, as `Ref[T]` parameters are (§9.3)."
+    // §23.5.2: `listener.serve(limit: 64) { conn -> handle(conn) }`;
+    // §23.5.3: `p.borrow { c -> fetchInto(c, url) }` with
+    // `borrow[T: Closable, V](p: Ext[Pool[T]], body: (T) -> V) -> V`.
+    // Ruling 2: "A function whose first parameter is `Ext[T]` may be
+    // called on the binding in method form, `r.f(…)` …; the function's
+    // name does not matter." So a function of the program named as the
+    // access function `update` is called in both forms too.
+    let body = "fn peek(p: Ext[Res]) -> Int {\n  p.use { h -> h.read() }\n}\n\n\
+                fn update(p: Ext[Res], n: Int) -> Int {\n  p.use { h -> h.read() + n }\n}\n\n\
+                fn f() -> Int | CloseError {\n  ext r = fresh()\n  \
+                let a = r.peek()\n  let b = peek(r)\n  \
+                let c = r.update(3)\n  let d = update(r, 3)\n  \
+                let done = r.close()\n  if done is CloseError { return done }\n  \
+                a + b + c + d\n}\n";
+    assert_eq!(diagnose("method-form", &format!("{RES}{body}")), []);
+}
+
+#[test]
+fn use_takes_its_closure_by_name_too() {
+    // §23.3.2: "Of the access functions of §9.3 a resource binding offers
+    // only `use` with a closure". The prelude's function is
+    // `use[T, U](r: Ext[T], f: (T) -> U) -> U` (`std/core.crag`), so
+    // `f: { … }` is that closure, written as a named argument.
+    let body = "fn f() -> Int | CloseError {\n  ext r = fresh()\n  \
+                let a = r.use(f: { h -> h.read() })\n  \
+                let b = use(r, f: { h -> h.read() })\n  \
+                let done = r.close()\n  if done is CloseError { return done }\n  a + b\n}\n";
+    assert_eq!(diagnose("use-named", &format!("{RES}{body}")), []);
+}
+
+#[test]
+fn a_closure_that_captures_the_binding_is_dead_after_the_release() {
+    // §23.3.4 rule 2: "After a consume call the binding is dead, and any
+    // later use is a compile error." Ruling 3: "A closure that captures a
+    // resource binding is dead once the binding is released: calling or
+    // passing it afterwards is E0664". §23.7: "A resource used after its
+    // release … The message names the earlier consume call."
+    let body = "fn f() -> Int | CloseError {\n  ext r = fresh()\n  \
+                let g = { -> r.use { h -> h.read() } }\n  \
+                let done = r.close()\n  if done is CloseError { return done }\n  g()\n}\n";
+    let message = refused_with_res("closure-after-release", body, "E0664");
+    assert!(message.contains("close"), "{message}");
+}
+
+#[test]
+fn a_closure_that_captures_the_binding_is_called_before_the_release() {
+    // §23.3.4 rule 4: "Closures may still borrow: every branch and task
+    // ends before the owner's scope does (§10.1)." §23.6: "A closure that
+    // captures a resource binding borrows it". Ruling 3 makes the closure
+    // dead "once the binding is released", not before.
+    let body = "fn f() -> Int | CloseError {\n  ext r = fresh()\n  \
+                let g = { -> r.use { h -> h.read() } }\n  let n = g()\n  \
+                let done = r.close()\n  if done is CloseError { return done }\n  n\n}\n";
+    assert_eq!(
+        diagnose("closure-before-release", &format!("{RES}{body}")),
+        []
+    );
+}
+
+#[test]
+fn a_type_whose_parent_is_a_resource_type_is_a_resource_type() {
+    // §23.1 item 1: "A `let`, `var` or `ref` binding of a resource type
+    // is a compile error". Ruling 4: "A type whose parent is a resource
+    // type is a resource type, with its parent's resource forms." `Sub`
+    // declares no form itself; its parent `Res` declares `Closable`.
+    // As in `let r = fresh()` above, the test asks only for E0660.
+    let body = "opaque type Sub(..Res, m: Int)\n\n\
+                fn sub() -> Sub {\n  Sub(n: 1, m: 2)\n}\n\n\
+                fn f() -> Int {\n  let s = sub()\n  0\n}\n";
+    let message = refused_with_res("subtype-let", body, "E0660");
+    assert!(message.contains("ext"), "{message}");
+}
+
+#[test]
+fn an_ext_initializer_with_two_resource_members_is_e0677() {
+    // §23.3.1: "the `else` part runs when the value is not the resource
+    // member"; "its implicit pattern is the resource member". Ruling 5:
+    // "An `ext` initializer with more than one resource member is
+    // refused (§23.3.1: \"the resource member\")."
+    let body = "opaque type Other(n: Int) is { Closable, Immediate } on Dispose abandonOther\n\n\
+                fn close(o: Other) -> () | CloseError {\n  ()\n}\n\n\
+                fn abandonOther(o: Other) -> () {}\n\n\
+                fn either(n: Int) -> Res | Other {\n  \
+                if n < 0 { return Other(n: n) }\n  Res(n: n)\n}\n\n\
+                fn f() -> () | CloseError {\n  ext r = either(1)\n  r.close()\n}\n";
+    refused_with_res("two-resource-members", body, "E0677");
+}
+
+#[test]
+fn a_consume_function_cannot_release_its_parameter_either() {
+    // §23.3.3: "A parameter of resource type `T` is a borrow"; rule 2:
+    // "A borrow cannot be released. Calling a consume function on one is
+    // a compile error." Ruling 8: "No exemption from E0666 inside a
+    // consume function: a consume call on a parameter is a release of a
+    // borrow there too". The form is the `Transaction` of §23.2, whose
+    // `commit` here ends the transaction through `abort`.
+    for (name, call) in [("method", "t.abort()"), ("plain", "abort(t)")] {
+        let source = format!(
+            "form Transaction[T] {{\n  consume commit(t: T) -> ()\n  consume abort(t: T) -> ()\n}}\n\n\
+             opaque type Tx(n: Int) is {{ Transaction, Immediate }} on Dispose dropTx\n\n\
+             fn abort(t: Tx) -> () {{\n  ()\n}}\n\n\
+             fn commit(t: Tx) -> () {{\n  {call}\n}}\n\n\
+             fn dropTx(t: Tx) -> () {{}}\n"
+        );
+        refused(&format!("consume-in-consume-{name}"), &source, "E0666");
+    }
+}
+
+#[test]
+fn an_else_part_on_an_ext_without_other_members_follows_let_else() {
+    // §23.3.1: "The initializer follows `let … else` (§7.1.1)". Ruling 6:
+    // "An `else` part on an `ext` whose initializer has no other member
+    // stays as built: it follows `let … else`". The `let` program is the
+    // measure: the `ext` program is refused or accepted as it is.
+    let with = |binding: &str, result: &str| {
+        let source =
+            format!("fn f() -> Int {{\n  {binding} x = 1 else e {{ return 0 }}\n  {result}\n}}\n");
+        diagnose(&format!("else-no-member-{binding}"), &source)
+    };
+    let found = with("ext", "x.use()");
+    assert_eq!(codes(&found), codes(&with("let", "x")), "{found:?}");
+}
+
+#[test]
+fn a_resource_type_has_no_automatic_eq() {
+    // §23.2 rule 8: "The automatic forms that compare or copy values,
+    // such as `Eq`, are switched off for it (§3.11)." Ruling 7: "§23.2
+    // rule 8 switches off `Eq` and `Ordered` only, the forms that
+    // compare". E0303 is the code of a call no function fits; `==` is
+    // the call of `Eq`'s function.
+    let body = "fn alike(a: Res, b: Res) -> Bool {\n  a == b\n}\n";
+    refused_with_res("no-eq", body, "E0303");
+}
+
 // ---- §23.8 item 7: the REPL ----
 
 #[test]
-fn a_resource_binding_at_the_prompt_has_the_session_as_its_scope() {
+fn a_resource_binding_at_the_prompt_is_accepted_without_a_release() {
     // §23.8 item 7: "A resource binding at the prompt has the session as
     // its scope. … bindings still live when the session ends go to their
     // `Dispose` handlers." So no release is asked of the input that binds
-    // it, and a later input borrows it through `use` (§23.3.2).
+    // it. Ruling 9: the test is "narrowed to what the plan lists: the
+    // binding is accepted at the prompt without a release. Using it in a
+    // later input needs a follow-up plan and spec answers", so no later
+    // input uses `r` here.
     common::watchdog(900, "the resource checks hung");
     let module = "import std.resource\n\n\
                   pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
@@ -715,7 +931,6 @@ fn a_resource_binding_at_the_prompt_has_the_session_as_its_scope() {
     };
     assert_eq!(eval("import demo.res"), "");
     assert_eq!(eval("ext r = fresh()"), "");
-    assert_eq!(eval("r.use { h -> h.read() }"), "1\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

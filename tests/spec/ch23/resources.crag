@@ -84,6 +84,20 @@ fn throughBinding(n: Int) -> Int | MakeError | CloseError {
   value
 }
 
+// A function of the program that takes the binding; its name is that of
+// an access function of §9.3.
+fn update(r: Ext[Res], by: Int) -> Int {
+  r.use { h -> h.read() + by }
+}
+
+fn methodForm(n: Int) -> List[Int] | MakeError | CloseError {
+  ext r = make(n) else e { return e }
+  let values = [r.peek(), peek(r), r.update(3), update(r, 3)]
+  let done = r.close()
+  if done is CloseError { return done }
+  values
+}
+
 fn shut(n: Int) -> () | MakeError | CloseError {
   ext r = make(n) else e { return e }
   r.close()
@@ -160,6 +174,17 @@ test "23.3.3 a borrow is passed on to another borrowing call" {
 // … takes a parameter of type Ext[T] and is called with the binding".
 test "23.3.3 a function takes the binding as Ext[T]" {
   assertEqual(throughBinding(9), 9)
+}
+
+// "A function that needs the binding itself rather than one call's value
+// … takes a parameter of type Ext[T] and is called with the binding, as
+// Ref[T] parameters are (§9.3)." §23.5.3 writes the call in method form,
+// "p.borrow { c -> fetchInto(c, url) }". Ruling 2 of 2026-12-23
+// (docs/agents/decisions.md): "A function whose first parameter is Ext[T]
+// may be called on the binding in method form, r.f(…) …; the function's
+// name does not matter."
+test "23.3.3 a function that takes the binding is called in method form" {
+  assertEqual(methodForm(9), [9, 9, 12, 12])
 }
 
 // "The owner releases a resource by calling a consume function on its
