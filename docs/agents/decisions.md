@@ -811,3 +811,38 @@ Format:
   by a scan of its assignments (rejected: it repeats `holds` without
   the bindings the walk knows).
 - By: implementer, 2026-12-23
+
+## 2026-12-24: Chapter 23, rulings 13 to 15 after the fourth review
+- Context: plan `resource-forms`. The fourth architect review (of
+  `0a6665a`) found two routes still open, both confirmed by running:
+  an ordinary form asked of the resource type itself
+  (`where Keeper[Res]`) or a non-consume slot filled by the type's
+  consume function, and an `on` handler that names a resource binding
+  and runs after the release. The maintainer accepted the session's
+  recommendations on 2026-12-24.
+- Decision:
+  13. Ordinary forms. An ordinary form (one that is no resource form)
+      is not asked of a type that holds a resource type: neither
+      through a type parameter (ruling 11) nor written out in a bound
+      or `where` clause (`where Keeper[Res]`, `Keeper[List[Res]]`).
+      It is E0676. So no function that fills a slot of an ordinary
+      form receives a resource.
+  14. Fillers. A consume function of a type fills only a consume
+      slot. Where a bound is fitted and a slot that is not marked
+      `consume` would be filled by a consume function of the type
+      (the function a resource form of the type declares `consume`),
+      the fit is refused. Together with the implementer's rule,
+      confirmed here: the filler of a resource form's slot is the
+      type's own function or the generic caller's slot of the same
+      form, else the fit is refused (E0502).
+  15. Handlers. An `on` handler (§11.3, signal or trap) that names a
+      resource binding is a holder of it (ruling 3) that may run at
+      any point of what the handler covers. A release of that binding
+      inside what the handler covers is refused with E0664.
+  Confirmed as built: a marker requirement (`where T is Immediate`)
+  is no bound for ruling 11 (§4.2). Kept as built for now: a bound
+  alias that requires only resource forms is an ordinary form and so
+  refused for a resource type.
+- Alternatives: following fillings in the release check; merging with
+  the gaps recorded.
+- By: maintainer, 2026-12-24 (recorded by the session)
