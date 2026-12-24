@@ -991,3 +991,23 @@ Format:
   aliases); a bound in each walk (rejected: six walks, and the cycle
   stays unreported).
 - By: implementer, 2026-12-24
+
+## 2026-12-24: Chapter 23 revised in the live specification
+- Context: after five reviews the maintainer revises Chapter 23 so that
+  it states what a resource may do instead of listing what it may not.
+- Decision: the live Specification tab (revision 979 and later) has new
+  text in §23.1, §23.2, §23.3 and §23.7, and declares resources with
+  `resource Name(…) is Form` in place of `opaque type`. It takes up
+  rulings 1 to 15. New against them, each accepted by the maintainer:
+  - a union with a resource member follows the rules of a resource type;
+  - partial applications, `lazy` values and local functions hold a
+    resource as closures do, and capturing a dead holder is an error
+    (§23.3.3 rule 5);
+  - `break`, `continue` and `pass` are exits (§23.3.4 rule 1);
+  - nested blocks belong to the scope and closures do not; an uneven
+    release is one error (rule 3);
+  - a release that rule 4 refuses does not count as the release;
+  - a consume function is not a value (rule 7).
+  `crates/crag-knowledge/knowledge/spec.md` is older than this text.
+  The `resource` declaration needs a plan of its own.
+- By: maintainer, 2026-12-24 (recorded by the session)
