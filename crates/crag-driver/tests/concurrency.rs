@@ -21,6 +21,7 @@
 mod common;
 
 use std::fs;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crag_driver::{EXIT_TRAP, crag_run};
@@ -811,4 +812,615 @@ fn main() -> ExitCode {
 "#,
     );
     assert_eq!(code, 3, "{out}");
+}
+
+// ---- Handlers that a started task inherits (plan resource-declaration, step 1) ----
+
+/// Runs the project's `main` in a child process, first with
+/// `CRAG_TORTURE=1` and then without, and asserts that both runs end with
+/// exit status 0 and print `expected`. With `sorted`, the order of the
+/// lines does not count, for programs whose tasks print side by side.
+///
+/// A handler whose captured values are gone crashes or hangs the program,
+/// which would take the other tests of this file with it. What the
+/// program then finds in the memory depends on its reuse, which the
+/// tortured run varies.
+fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
+    common::watchdog(60, "the concurrency tests hung");
+    for torture in [true, false] {
+        let root = common::project(
+            &format!("conc-child-{name}"),
+            &[
+                (
+                    "package.crag",
+                    "package demo 0.1\nruntime 0.0\nmain demo.app\n",
+                ),
+                (
+                    "app.crag",
+                    &format!("import std.io\nimport std.task\nimport std.time\n\n{app}"),
+                ),
+            ],
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_crag"));
+        command.arg("run").current_dir(&root);
+        if torture {
+            command.env("CRAG_TORTURE", "1");
+        } else {
+            command.env_remove("CRAG_TORTURE");
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&root);
+                panic!("{name} (torture: {torture}) did not finish within 20 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{name} (torture: {torture}): {}\n{out}{err}",
+            output.status
+        );
+        let mut lines: Vec<&str> = out.lines().collect();
+        let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        if sorted {
+            lines.sort_unstable();
+            expected.sort_unstable();
+        }
+        assert_eq!(lines, expected, "{name} (torture: {torture}): {err}");
+    }
+}
+
+#[test]
+fn a_handler_runs_for_a_task_that_emits_after_the_block() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // The program of the fifth review, with a captured value too long to be
+    // stored inline.
+    let expected: Vec<String> = vec!["handler: a value on the heap, number 1".into()];
+    prints(
+        "handler-plain",
+        r#"type Ping(..Signal)
+
+fn work(n: Int) -> () {
+  all { g ->
+    let text = "a value on the heap, number {n}"
+    if 1 < 2 {
+      on Ping { s -> printLine("handler: {text}") }
+      g.start { ->
+        sleep(millis(20))
+        emit Ping()
+      }
+    }
+    ()
+  }
+}
+
+fn main() {
+  work(1)
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_handler_outlives_its_block_for_one_task() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // The body goes on after the handler's block, in the memory the block had,
+    // and the program repeats the whole.
+    let expected: Vec<String> = (1..=20)
+        .flat_map(|n| {
+            [
+                format!("another value on the heap, number {n}, {n}"),
+                format!("handler: a value on the heap, number {n}"),
+            ]
+        })
+        .collect();
+    prints(
+        "handler-one",
+        r#"type Ping(..Signal)
+
+fn main() {
+  for n in 1..20 {
+    all { g ->
+      if n > 0 {
+        let text = "a value on the heap, number {n}"
+        on Ping { s -> printLine("handler: {text}") }
+        g.start { ->
+          sleep(millis(5))
+          emit Ping()
+        }
+      }
+      if n > 0 {
+        let other = "another value on the heap, number {n}"
+        let show = { a: Int -> "{other}, {a}" }
+        printLine(show(n))
+      }
+    }
+  }
+}
+"#,
+        &expected,
+        true,
+    );
+}
+
+#[test]
+fn a_handler_outlives_its_block_for_several_tasks() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // §11.3: "a block may emit any number of" signals, so each of the twenty
+    // tasks reaches the handler twice.
+    let expected: Vec<String> = (1..=20)
+        .chain(101..=120)
+        .map(|n| format!("{n}: a value on the heap, of length 2"))
+        .collect();
+    prints(
+        "handler-several",
+        r#"type Ping(..Signal, n: Int)
+
+fn main() {
+  all { g ->
+    let text = "a value on the heap, of length"
+    if 1 < 2 {
+      let long = "{text} {1 + 1}"
+      on Ping { s -> printLine("{s.n}: {long}") }
+      for k in 1..20 {
+        g.start { ->
+          sleep(millis(5))
+          emit Ping(n: k)
+          sleep(millis(5))
+          emit Ping(n: k + 100)
+        }
+      }
+    }
+    ()
+  }
+}
+"#,
+        &expected,
+        true,
+    );
+}
+
+#[test]
+fn a_task_started_in_a_loop_reaches_the_handler_of_its_iteration() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // The block of the loop's body is entered once for each value, so a task
+    // reaches the handler of the iteration that started it.
+    let expected: Vec<String> = (1..=20)
+        .map(|k| format!("{k}: the handler of iteration {k}, on the heap"))
+        .collect();
+    prints(
+        "handler-loop",
+        r#"type Ping(..Signal, n: Int)
+
+fn main() {
+  all { g ->
+    for k in 1..20 {
+      let text = "the handler of iteration {k}, on the heap"
+      on Ping { s -> printLine("{s.n}: {text}") }
+      g.start { ->
+        sleep(millis(5))
+        emit Ping(n: k)
+      }
+    }
+  }
+}
+"#,
+        &expected,
+        true,
+    );
+}
+
+#[test]
+fn a_task_keeps_the_inner_handler_that_the_body_has_left() {
+    // §11.3: "A signal travels up the scope tree, including across task
+    // boundaries, to the nearest enclosing handler for its type", and a
+    // handler covers "every task started there". "Inside a handler, `emit s`
+    // passes the signal on to the next outer handler." So the task's ping
+    // goes to the inner handler and from there to the outer one, its pong to
+    // the outer one, and the ping of the body, after the inner block, only to
+    // the outer one.
+    let expected: Vec<String> = (1..=10)
+        .flat_map(|n| {
+            [
+                format!("outer handler {n}, on the heap: ping of body"),
+                format!("inner handler {n}, on the heap: ping of task"),
+                format!("outer handler {n}, on the heap: ping of task"),
+                format!("outer handler {n}, on the heap: pong of task"),
+            ]
+        })
+        .collect();
+    prints(
+        "handler-nested",
+        r#"type Ping(..Signal, by: Str)
+type Pong(..Signal, by: Str)
+
+fn main() {
+  for n in 1..10 {
+    let far = "outer handler {n}, on the heap"
+    on Ping { s -> printLine("{far}: ping of {s.by}") }
+    on Pong { s -> printLine("{far}: pong of {s.by}") }
+    all { g ->
+      let near = "inner handler {n}, on the heap"
+      if n > 0 {
+        on Ping { s ->
+          printLine("{near}: ping of {s.by}")
+          emit s
+        }
+        g.start { ->
+          sleep(millis(5))
+          emit Ping(by: "task")
+          emit Pong(by: "task")
+        }
+      }
+      emit Ping(by: "body")
+    }
+  }
+}
+"#,
+        &expected,
+        true,
+    );
+}
+
+#[test]
+fn a_task_started_by_a_task_keeps_the_handlers_of_ended_blocks() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // A task started by a covered task is started there too. Both blocks, and
+    // the task between, have ended when the inner task emits.
+    let expected: Vec<String> = (1..=10)
+        .flat_map(|n| {
+            [
+                format!("inner handler {n}, on the heap: ping"),
+                format!("outer handler {n}, on the heap: pong"),
+            ]
+        })
+        .collect();
+    prints(
+        "handler-task-in-task",
+        r#"type Ping(..Signal)
+type Pong(..Signal)
+
+fn main() {
+  for n in 1..10 {
+    all { g ->
+      let far = "outer handler {n}, on the heap"
+      let near = "inner handler {n}, on the heap"
+      if n > 0 {
+        on Pong { s -> printLine("{far}: pong") }
+        if n > 0 {
+          on Ping { s -> printLine("{near}: ping") }
+          g.start { ->
+            g.start { ->
+              sleep(millis(10))
+              emit Ping()
+              emit Pong()
+            }
+          }
+        }
+      }
+      ()
+    }
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_handler_updates_a_captured_ref_for_a_task() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // §9.1: resolving a ref "always yields the latest value within the
+    // lifetime of the scope", so the updates that the handler makes in the
+    // tasks, 1 + 2 + … + 20, are all there after the group.
+    let expected: Vec<String> = vec![format!("total 210, marks {}", "+".repeat(20))];
+    prints(
+        "handler-ref",
+        r#"type Ping(..Signal, n: Int)
+
+fn main() {
+  ref total = 0
+  ref marks = ""
+  all { g ->
+    if 1 < 2 {
+      on Ping { s ->
+        total.update { t -> t + s.n }
+        marks.update { t -> "{t}+" }
+      }
+      for k in 1..20 {
+        g.start { ->
+          sleep(millis(5))
+          emit Ping(n: k)
+        }
+      }
+    }
+    ()
+  }
+  printLine("total {total.use()}, marks {marks.use()}")
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_handler_reads_a_captured_var_for_a_task() {
+    // §11.3: a signal handler "covers the rest of its block, including
+    // everything called from there and every task started there."
+    // §6.4.1 rule 1: "A closure may read captured `let` and `var` bindings."
+    // The `var` is last written before the handler.
+    let expected: Vec<String> = (1..=20)
+        .map(|n| format!("handler: the second value, number {n}, on the heap"))
+        .collect();
+    prints(
+        "handler-var",
+        r#"type Ping(..Signal)
+
+fn main() {
+  for n in 1..20 {
+    all { g ->
+      var text = "the first value, on the heap"
+      text = "the second value, number {n}, on the heap"
+      if n > 0 {
+        on Ping { s -> printLine("handler: {text}") }
+        g.start { ->
+          sleep(millis(5))
+          emit Ping()
+        }
+      }
+      ()
+    }
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_value_the_handler_captures_lives_until_the_task_ends() {
+    // §13.3: "When the last reference to a value goes away, the runtime runs
+    // the type's `on Dispose` handler", and for an `Immediate` type "at the
+    // drop" (§3.11). The handler still covers the task (§11.3), so the
+    // value is there when it runs, and is disposed once before the group
+    // returns: "Nothing outlives it" (§10.2.1).
+    let expected: Vec<String> = (1..=10)
+        .flat_map(|n| {
+            [
+                format!("handler: token {n}, on the heap"),
+                format!("freed token {n}, on the heap"),
+                format!("end {n}"),
+            ]
+        })
+        .collect();
+    prints(
+        "handler-dispose",
+        r#"type Ping(..Signal)
+
+pub opaque type Token(name: Str) is Immediate on Dispose freed
+
+fn freed(t: Token) -> () {
+  printLine("freed {t.name}")
+}
+
+fn main() {
+  for n in 1..10 {
+    all { g ->
+      if n > 0 {
+        let token = Token(name: "token {n}, on the heap")
+        on Ping { s -> printLine("handler: {token.name}") }
+        g.start { ->
+          sleep(millis(5))
+          emit Ping()
+        }
+      }
+      ()
+    }
+    printLine("end {n}")
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_silent_task_gives_up_the_handlers_it_inherits() {
+    // §13.3: "When the last reference to a value goes away, the runtime runs
+    // the type's `on Dispose` handler", and for an `Immediate` type "at the
+    // drop" (§3.11). A task that never emits
+    // keeps nothing past its end: "Nothing outlives it" (§10.2.1).
+    let expected: Vec<String> = (1..=10)
+        .flat_map(|n| [format!("freed token {n}, on the heap"), format!("end {n}")])
+        .collect();
+    prints(
+        "handler-silent",
+        r#"type Ping(..Signal)
+
+pub opaque type Token(name: Str) is Immediate on Dispose freed
+
+fn freed(t: Token) -> () {
+  printLine("freed {t.name}")
+}
+
+fn main() {
+  for n in 1..10 {
+    all { g ->
+      if n > 0 {
+        let token = Token(name: "token {n}, on the heap")
+        on Ping { s -> printLine("handler: {token.name}") }
+        g.start { -> sleep(millis(5)) }
+      }
+      ()
+    }
+    printLine("end {n}")
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_cancelled_task_gives_up_the_handlers_it_inherits() {
+    // §13.3: "When the last reference to a value goes away, the runtime runs
+    // the type's `on Dispose` handler", and for an `Immediate` type "at the
+    // drop" (§3.11). In `firstResult`, "the
+    // first task to return a `T` wins, and the body and all other tasks are
+    // cancelled" (§10.2.1), and cancellation "unwinds the task as a trap
+    // does, running dispose handlers" (§10.4). The cancelled task never gets
+    // to its `emit`.
+    let expected: Vec<String> = (1..=10)
+        .flat_map(|n| [format!("freed token {n}, on the heap"), format!("end {n}")])
+        .collect();
+    prints(
+        "handler-cancelled",
+        r#"type Ping(..Signal)
+
+pub opaque type Token(name: Str) is Immediate on Dispose freed
+
+fn freed(t: Token) -> () {
+  printLine("freed {t.name}")
+}
+
+fn main() {
+  for n in 1..10 {
+    let won = firstResult[Int] { g ->
+      if n > 0 {
+        let token = Token(name: "token {n}, on the heap")
+        on Ping { s -> printLine("handler: {token.name}") }
+        g.start { ->
+          sleep(millis(60000))
+          emit Ping()
+          Empty
+        }
+      }
+      g.start { ->
+        sleep(millis(5))
+        n
+      }
+    }
+    printLine("end {n}")
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_trap_of_a_task_goes_to_the_handlers_around_the_group() {
+    // The counterpart for traps. §10.4: "a trap in the body or any task
+    // likewise cancels everything else in the group and continues to the
+    // handlers around it." §8.3.1 has no "every task started there": a trap
+    // handler covers the rest of its block, "including everything called from
+    // there". So the handler inside the group does not see the task's trap.
+    let expected: Vec<String> = (1..=20)
+        .map(|n| format!("around group {n}, on the heap: trapped"))
+        .collect();
+    prints(
+        "handler-trap",
+        r#"fn half(n: Int) -> Int {
+  sleep(millis(5))
+  10 / n
+}
+
+fn work(n: Int) -> Str {
+  let far = "around group {n}, on the heap"
+  on DivisionByZero { t -> "{far}: trapped" }
+  all { g ->
+    let near = "inside group {n}, on the heap"
+    if n > 0 {
+      on Trap { t -> printLine("{near}: trapped") }
+      g.start { -> printLine("not reached: {half(n - n)}") }
+    }
+    ()
+  }
+  "no trap"
+}
+
+fn main() {
+  for n in 1..20 {
+    printLine(work(n))
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn a_signal_after_the_block_does_not_reach_its_handler() {
+    // §11.3: a signal handler "covers the rest of its block", and a signal
+    // goes "to the nearest enclosing handler for its type". What is emitted
+    // after the block, by the code that left it, goes to the outer handler.
+    let expected: Vec<String> = [
+        "inner handler, on the heap: 1",
+        "outer handler, on the heap: 2",
+        "inner handler, on the heap, iteration 3: 3",
+        "inner handler, on the heap, iteration 4: 4",
+        "outer handler, on the heap: 5",
+        "inner handler, on the heap, in the group: 6",
+        "outer handler, on the heap: 7",
+    ]
+    .map(String::from)
+    .into();
+    prints(
+        "handler-after-block",
+        r#"type Ping(..Signal, n: Int)
+
+fn main() {
+  let far = "outer handler, on the heap"
+  on Ping { s -> printLine("{far}: {s.n}") }
+  let near = "inner handler, on the heap"
+  if 1 < 2 {
+    on Ping { s -> printLine("{near}: {s.n}") }
+    emit Ping(n: 1)
+  }
+  emit Ping(n: 2)
+  for k in 3..4 {
+    on Ping { s -> printLine("{near}, iteration {k}: {s.n}") }
+    emit Ping(n: k)
+  }
+  emit Ping(n: 5)
+  all { g ->
+    if 1 < 2 {
+      on Ping { s -> printLine("{near}, in the group: {s.n}") }
+      emit Ping(n: 6)
+    }
+    emit Ping(n: 7)
+  }
+}
+"#,
+        &expected,
+        false,
+    );
 }
