@@ -1011,3 +1011,32 @@ Format:
   `crates/crag-knowledge/knowledge/spec.md` is older than this text.
   The `resource` declaration needs a plan of its own.
 - By: maintainer, 2026-12-24 (recorded by the session)
+
+## 2026-12-24: Chapter 23, rulings 16 to 19 after the fifth review
+- Context: plan `resource-forms`. The fifth architect review (of
+  `2659e4d`) found routes through code that is delayed, skipped or
+  repeated; all seven of its programs were confirmed by running. The
+  maintainer decided each on 2026-12-24, and the live specification
+  has the text (§23.3.4 rules 1, 4 and 6, §23.6, §23.7).
+- Decision:
+  16. Guards. A guard of a `case` arm releases and moves nothing.
+  17. Trap handlers. In what a trap handler covers, no resource bound
+      outside the handler's block is released or moved, whether the
+      handler holds it or not.
+  18. Tasks. A resource is released only in the task that binds it: a
+      nested block may release it, a nested task or closure never. A
+      started task holds only a resource bound outside the closure of
+      the group, or a borrow received outside it, and so does a
+      handler that covers the start of a task. The session's reading,
+      for the maintainer to confirm: in a function that is given the
+      group as a parameter, no binding, borrow or `Ext[T]` parameter
+      counts as bound outside.
+  19. A `return` in a trap handler belongs to the trap: resources it
+      leaves open go to `Dispose`. So the review's fifth finding is
+      correct behaviour as built, not a hole.
+  A plain fix, no ruling needed: a closure over the binding that is
+  held by a `var`, or chosen by an `if`, and then stored in a data
+  structure is refused like any bindings-only closure (§3.12).
+- Alternatives: for 17, allowing it when the handler leaves; for 18,
+  a release by the group itself; for 19, refusing the `return`.
+- By: maintainer, 2026-12-24 (recorded by the session)
