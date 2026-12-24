@@ -452,7 +452,13 @@ impl<'a, 'db> Infer<'a, 'db> {
                     .collect();
                 if !self.any_error(&positional) && !candidates.is_empty() {
                     let kind = self
-                        .widened_argument(&candidates, &positional)
+                        .widened_argument(
+                            &candidates,
+                            &positional,
+                            &named,
+                            builds_record,
+                            targs.as_deref(),
+                        )
                         .unwrap_or(ErrorKind::NoMatch { name, args });
                     self.error(Site::Expr(id), kind);
                 }

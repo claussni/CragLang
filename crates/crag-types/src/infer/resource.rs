@@ -154,25 +154,53 @@ impl<'a, 'db> Infer<'a, 'db> {
 
     /// The argument of a call that no candidate takes because it is a
     /// resource and the parameter a type it would fit only as a plain
-    /// record (ruling 10 of 2026-12-23).
+    /// record (ruling 10 of 2026-12-23). That conversion is the one
+    /// obstacle: with it, the candidate would take the call. A call with
+    /// the wrong number of arguments, or with another argument that does
+    /// not fit, keeps its own error.
     pub(super) fn widened_argument(
         &self,
         candidates: &[Candidate<'db>],
         positional: &[Arg<'db>],
+        named: &[(Name<'db>, Arg<'db>)],
+        builds_record: bool,
+        targs: Option<&[Ty<'db>]>,
     ) -> Option<ErrorKind<'db>> {
         candidates.iter().find_map(|c| {
-            positional.iter().zip(&c.params).find_map(|(arg, param)| {
-                let (Arg::Typed(_, found) | Arg::Receiver(_, found)) = *arg else {
-                    return None;
-                };
-                let expected = param.ty;
-                let ty = widened_resource(self.db, self.program, found, expected)?;
-                Some(ErrorKind::ResourceWidened {
-                    ty,
-                    found,
-                    expected,
+            let mut widened = None;
+            // The arguments, with the widened ones taken as fitting.
+            let relaxed: Vec<Arg<'db>> = positional
+                .iter()
+                .enumerate()
+                .map(|(i, &arg)| {
+                    let (Arg::Typed(e, found) | Arg::Receiver(e, found)) = arg else {
+                        return arg;
+                    };
+                    let Some(expected) = c.params.get(i).map(|p| p.ty) else {
+                        return arg;
+                    };
+                    match widened_resource(self.db, self.program, found, expected) {
+                        Some(ty) => {
+                            widened.get_or_insert(ErrorKind::ResourceWidened {
+                                ty,
+                                found,
+                                expected,
+                            });
+                            match arg {
+                                Arg::Receiver(..) => Arg::Receiver(e, self.err_ty()),
+                                _ => Arg::Typed(e, self.err_ty()),
+                            }
+                        }
+                        None => arg,
+                    }
                 })
-            })
+                .collect();
+            let widened = widened?;
+            let plan = self.plan(&c.params, &relaxed, named, builds_record)?;
+            let args = self.provisional_args(c, Some(&plan), targs, &relaxed);
+            let params = self.at_args(c, &args);
+            self.plan_fits(&params, &plan, &relaxed, named)
+                .then_some(widened)
         })
     }
 

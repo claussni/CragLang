@@ -41,7 +41,10 @@ use crate::group::result_type;
 use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
-use crate::resource::{declares, own_function, resource_form};
+use crate::resource::{
+    consume_filler, consume_slot, contains_resource, declares, fills_own, names_resource,
+    resource_form,
+};
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
 
@@ -232,6 +235,18 @@ pub enum FitError<'db> {
     /// parameter: such a form is fitted by declaring it, not by having
     /// its functions (§23.2 rule 2; ruling 12 of 2026-12-23).
     NotDeclared { bound: FormBound<'db>, ty: Ty<'db> },
+    /// An ordinary form asked of a type that contains the resource type
+    /// `ty`: a function that fills its slots would receive a resource
+    /// (ruling 13 of 2026-12-24; §23.3.3 rules 1 and 2).
+    OrdinaryForm { bound: FormBound<'db>, ty: Ty<'db> },
+    /// A slot that is not marked `consume` would be filled by a consume
+    /// function, of the form `consume` (ruling 14 of 2026-12-24; §23.2
+    /// rule 7).
+    ConsumeFills {
+        bound: FormBound<'db>,
+        slot: Name<'db>,
+        consume: ItemId<'db>,
+    },
 }
 
 impl<'db> FitError<'db> {
@@ -246,6 +261,8 @@ impl<'db> FitError<'db> {
             FitError::NotStorable { .. } => crag_diag::PARAM_NOT_STORABLE,
             FitError::Marker { .. } => crag_diag::MARKER_NOT_MET,
             FitError::NotDeclared { .. } => crag_diag::RESOURCE_FORM_NOT_DECLARED,
+            FitError::OrdinaryForm { .. } => crag_diag::RESOURCE_TYPE_ARGUMENT,
+            FitError::ConsumeFills { .. } => crag_diag::CONSUME_FUNCTION_FILLS_SLOT,
         }
     }
 
@@ -307,6 +324,28 @@ impl<'db> FitError<'db> {
                 bound.display(db),
                 bound.form.name(db).text(db),
                 ty.display(db)
+            ),
+            FitError::OrdinaryForm { bound, ty } => format!(
+                "{} is not asked: `{}` is no resource form, and {} holds a resource, which \
+                 takes part in resource forms only; a function that fills `{}` would get the \
+                 resource as a plain value",
+                bound.display(db),
+                bound.form.name(db).text(db),
+                ty.display(db),
+                bound.form.name(db).text(db)
+            ),
+            FitError::ConsumeFills {
+                bound,
+                slot,
+                consume,
+            } => format!(
+                "{} does not hold: `{}` is not marked `consume` in `{}`, and the function that \
+                 would fill it is the consume function of `{}`, which ends the resource; a \
+                 consume function fills only a consume slot",
+                bound.display(db),
+                slot.text(db),
+                bound.form.name(db).text(db),
+                consume.name(db).text(db)
             ),
         }
     }
@@ -463,10 +502,17 @@ pub fn form_def<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) -> Fo
             ty,
             marker: None,
         });
+    let mut written = Vec::new();
     for req in body.requirements.iter().chain(&alias) {
         match requirement(&mut lower, req) {
-            Some(Req::Form(bound)) => def.requires.push(bound),
-            Some(Req::AnyOf(bounds)) => def.any_of.push(bounds),
+            Some(Req::Form(bound)) => {
+                written.push((bound.clone(), req.ty));
+                def.requires.push(bound);
+            }
+            Some(Req::AnyOf(bounds)) => {
+                written.extend(bounds.iter().map(|b| (b.clone(), req.ty)));
+                def.any_of.push(bounds);
+            }
             Some(Req::Type(..)) => {
                 let kind = ErrorKind::Unsupported("named types as bounds of forms");
                 lower.error(Site::Type(req.ty), kind);
@@ -475,6 +521,13 @@ pub fn form_def<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) -> Fo
             None => {}
         }
     }
+    // The type parameter of a resource form is a resource type.
+    let resource = body
+        .form
+        .as_ref()
+        .is_some_and(|f| f.slots.iter().any(|s| s.consume));
+    let params: Vec<u32> = resource.then_some(0).into_iter().collect();
+    refuse_ordinary(&mut lower, form, &written, &params);
     for slot in body.form.iter().flat_map(|f| &f.slots) {
         for &(_, ty) in &slot.params {
             lower.lower(ty);
@@ -576,6 +629,7 @@ pub fn bounds<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Boun
     let mut bounds = Bounds::default();
     let own = own_type_params(db, item) as u32;
     let mut forms = Vec::new();
+    let mut written = Vec::new();
     for req in &body.requirements {
         // Those of local functions, which cannot be generic yet.
         if req.param.is_some_and(|p| p >= own) {
@@ -588,20 +642,39 @@ pub fn bounds<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Boun
                     bounds.markers.push(bound);
                 }
             }
-            Some(Req::Form(bound)) => forms.push(bound),
-            Some(Req::AnyOf(union)) => bounds.any_of.push(union),
+            Some(Req::Form(bound)) => {
+                written.push((bound.clone(), req.ty));
+                forms.push(bound);
+            }
+            Some(Req::AnyOf(union)) => {
+                written.extend(union.iter().map(|b| (b.clone(), req.ty)));
+                bounds.any_of.push(union);
+            }
             None => {}
         }
     }
     for ty in lower.implicit.clone() {
         let param = lower.lower(ty);
         if let Some(bound) = form_bound(&mut lower, ty, Some(param)) {
+            written.push((bound.clone(), ty));
             forms.push(bound);
         }
     }
     for bound in forms {
         expand(db, program, bound, &mut bounds.forms, &mut bounds.any_of);
     }
+    // The type parameters that resource forms bound are resource types
+    // inside the function.
+    let params: Vec<u32> = bounds
+        .forms
+        .iter()
+        .filter(|b| resource_form(db, program, b.form))
+        .filter_map(|b| match b.args.first()?.kind(db) {
+            TyKind::Param(Some(o), i, _) if *o == item => Some(*i),
+            _ => None,
+        })
+        .collect();
+    refuse_ordinary(&mut lower, item, &written, &params);
     // A marker a form requires is required of the type parameter that
     // the bound gives the form (§4.2).
     for form in bounds.forms.clone() {
@@ -787,6 +860,11 @@ fn instantiate_at<'db>(
             .iter()
             .map(|f| f.subst(db, program, function, args))
             .collect();
+        if let Some(refused) = union.iter().find_map(|f| {
+            ordinary_of_resource(db, program, f, &|ty| contains_resource(db, program, ty))
+        }) {
+            return Err(refused);
+        }
         if !union
             .iter()
             .any(|f| fits(db, program, f, at, depth).is_ok())
@@ -822,6 +900,11 @@ fn fits<'db>(
         fit_slots(db, program, form, at, depth)?;
     }
     for union in &any_of {
+        if let Some(refused) = union.iter().find_map(|f| {
+            ordinary_of_resource(db, program, f, &|ty| contains_resource(db, program, ty))
+        }) {
+            return Err(refused);
+        }
         if !union
             .iter()
             .any(|f| fits(db, program, f, at, depth).is_ok())
@@ -834,8 +917,65 @@ fn fits<'db>(
     Ok(())
 }
 
-/// The fillings of a form bound's own functions. A resource form asks
-/// first that its type declares it.
+/// What refuses an ordinary form asked of these types: one of them, or
+/// a parameter of one of the form's functions with them, holds a
+/// resource type. No function that fills a slot of an ordinary form
+/// receives a resource, since such a function is chosen where the call
+/// is written and knows nothing of resources (ruling 13 of 2026-12-24 in
+/// `docs/agents/decisions.md`; §23.3.3 rules 1 and 2).
+fn ordinary_of_resource<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    bound: &FormBound<'db>,
+    holds: &dyn Fn(Ty<'db>) -> bool,
+) -> Option<FitError<'db>> {
+    if resource_form(db, program, bound.form) {
+        return None;
+    }
+    // The form's functions are asked of the declaration, not of
+    // `form_def`: a bound is lowered while forms that require each other
+    // are.
+    let received = || {
+        crag_hir::form_slots(db, bound.form)
+            .iter()
+            .flat_map(|&slot| &signature(db, program, slot).params)
+            .map(|p| subst(db, program, p.ty, bound.form, &bound.args))
+            .find(|&ty| holds(ty))
+    };
+    let asked = bound.args.iter().copied().find(|&ty| holds(ty));
+    let ty = asked.or_else(received)?;
+    let bound = bound.clone();
+    Some(FitError::OrdinaryForm { bound, ty })
+}
+
+/// Reports the bounds written in a declaration that ask an ordinary form
+/// of a resource type: of a declared one, or of one of the type
+/// parameters `params` of `owner`, which resource forms bound. The
+/// declaration is refused for it, whether or not anything is called
+/// through the bound (ruling 13). What a type parameter is otherwise
+/// given is asked where the bound is fitted.
+fn refuse_ordinary<'db>(
+    lower: &mut TypeLowerer<'_, 'db>,
+    owner: ItemId<'db>,
+    written: &[(FormBound<'db>, TypeRefId)],
+    params: &[u32],
+) {
+    let (db, program) = (lower.db, lower.program);
+    let holds = |ty: Ty<'db>| {
+        names_resource(db, program, ty) || mentions(db, ty, owner, &|i| params.contains(&i))
+    };
+    for (bound, site) in written {
+        if let Some(refused) = ordinary_of_resource(db, program, bound, &holds) {
+            lower.error(Site::Type(*site), ErrorKind::Unfit(refused));
+        }
+    }
+}
+
+/// The fillings of a form bound's own functions. Every bound that is
+/// fitted passes here, so what a resource type may take part in is
+/// decided here: an ordinary form is not asked of it, a resource form
+/// asks that its type declares it, and a consume function fills only a
+/// consume slot.
 fn fit_slots<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -843,9 +983,13 @@ fn fit_slots<'db>(
     at: CallSite<'db>,
     depth: u32,
 ) -> Result<Vec<Filling<'db>>, FitError<'db>> {
+    let holds = |ty: Ty<'db>| contains_resource(db, program, ty);
+    if let Some(refused) = ordinary_of_resource(db, program, bound, &holds) {
+        return Err(refused);
+    }
     // A resource form is nominal (§23.2 rule 2): its type declares it,
-    // and the type's own functions fill its slots, or the slots of a
-    // generic caller that the form bounds.
+    // and the type's own functions fill its slots, or the same slots of
+    // a generic caller that the form bounds.
     let nominal = bound
         .args
         .first()
@@ -857,11 +1001,8 @@ fn fit_slots<'db>(
         let bound = bound.clone();
         return Err(FitError::NotDeclared { bound, ty });
     }
-    let own = |filling: &Filling<'db>, slot: ItemId<'db>| match (nominal, filling) {
-        (Some(ty), Filling::Function(instance)) => {
-            own_function(db, program, instance.function, bound.form, slot, ty)
-        }
-        _ => true,
+    let own = |filling: &Filling<'db>, slot: ItemId<'db>| {
+        nominal.is_none_or(|ty| fills_own(db, program, at.caller, filling, bound.form, slot, ty))
     };
     let mut fillings = Vec::new();
     for &slot in &form_def(db, program, bound.form).slots {
@@ -878,24 +1019,33 @@ fn fit_slots<'db>(
                 pure: false,
             },
         );
+        let missing = || FitError::Missing {
+            bound: bound.clone(),
+            slot: name,
+            wanted,
+        };
         match fill(db, program, name, &params, result, at, depth, Lookup::Call) {
-            Ok(filling) if own(&filling, slot) => fillings.push(filling),
-            // Without the type's own function visible, nothing fills
-            // the slot of a resource form.
-            Ok(_) => {
-                return Err(FitError::Missing {
-                    bound: bound.clone(),
-                    slot: name,
-                    wanted,
-                });
+            Ok(filling) => {
+                // A consume function ends the resource it is given, and a
+                // slot that is not marked `consume` only borrows (§23.2
+                // rule 7; ruling 14).
+                if consume_slot(db, program, bound.form, slot).is_none()
+                    && let Some(consume) = consume_filler(db, program, at.caller, &filling)
+                {
+                    return Err(FitError::ConsumeFills {
+                        bound: bound.clone(),
+                        slot: name,
+                        consume,
+                    });
+                }
+                // Without the type's own function visible, nothing fills
+                // the slot of a resource form.
+                if !own(&filling, slot) {
+                    return Err(missing());
+                }
+                fillings.push(filling);
             }
-            Err(candidates) if candidates.is_empty() => {
-                return Err(FitError::Missing {
-                    bound: bound.clone(),
-                    slot: name,
-                    wanted,
-                });
-            }
+            Err(candidates) if candidates.is_empty() => return Err(missing()),
             Err(candidates) => {
                 return Err(FitError::Ambiguous {
                     bound: bound.clone(),

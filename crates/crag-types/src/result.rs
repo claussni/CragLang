@@ -627,6 +627,13 @@ pub enum ErrorKind<'db> {
         /// place, by its binding.
         through: Option<Name<'db>>,
     },
+    /// A consume call on a binding inside what an `on` handler covers that
+    /// names the binding: the handler may run afterwards (ruling 15 of
+    /// 2026-12-24; §11.3, §8.3.1, §23.3.4 rule 2).
+    ReleaseUnderHandler {
+        name: Name<'db>,
+        consume: Name<'db>,
+    },
     /// A consume call where the owner's scope is not: in a closure, a
     /// combinator branch, a group task, an `atomic` block or an update
     /// closure (§23.3.4 rule 4).
@@ -840,6 +847,7 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::AcquirerPosition { .. } => crag_diag::ACQUIRER_POSITION,
             ErrorKind::ResourceNotReleased { .. } => crag_diag::RESOURCE_NOT_RELEASED,
             ErrorKind::ResourceUsedAfterRelease { .. } => crag_diag::RESOURCE_USED_AFTER_RELEASE,
+            ErrorKind::ReleaseUnderHandler { .. } => crag_diag::RESOURCE_USED_AFTER_RELEASE,
             ErrorKind::ReleaseOutsideOwner { .. } => crag_diag::RELEASE_OUTSIDE_OWNER,
             ErrorKind::ReleaseOfBorrow { .. } => crag_diag::RELEASE_OF_BORROW,
             ErrorKind::ResourceStatesDiffer { .. } => crag_diag::RESOURCE_STATES_DIFFER,
@@ -1263,7 +1271,7 @@ impl<'db> ErrorKind<'db> {
                 };
                 let fix = match n {
                     Some(n) => format!("`ext {} = …`", name(n)),
-                    None => "an `ext` binding".into(),
+                    None => "an `ext` binding in the function that uses it".into(),
                 };
                 format!(
                     "{} is a resource type, which a `{keyword}` cannot bind: only an `ext` binding \
@@ -1330,6 +1338,13 @@ impl<'db> ErrorKind<'db> {
                     ),
                 }
             }
+            ErrorKind::ReleaseUnderHandler { name: n, consume } => format!(
+                "the resource `{0}` is released where an `on` handler that names it still \
+                 covers the code: the handler may run after `{0}.{1}()` and would use the \
+                 released resource; release it after the block of the handler has ended",
+                name(n),
+                name(consume)
+            ),
             ErrorKind::ReleaseOutsideOwner { name: n, atomic } => {
                 let place = match atomic {
                     true => "an `atomic` block, which may run again",

@@ -877,3 +877,117 @@ Format:
   name and type); E0676 (rejected: the form is a resource form and the
   type declares it, so no ordinary form is asked of a resource type).
 - By: test-author, 2026-12-24
+
+## 2026-12-24: Building rulings 13 to 15 of Chapter 23 (structure)
+- Context: plan `resource-forms`, fifth round: "Chapter 23, rulings 13
+  to 15 after the fourth review", "Diagnostic codes of Chapter 23:
+  ruling 14", and the fourth review's findings on `0a6665a`. It
+  replaces item 3 of "Building rulings 10 to 12 of Chapter 23
+  (structure)" (`resource::other_bound` is gone) and the last sentence
+  of item 7 of "Building the Chapter 23 rulings (structure)" where
+  said; the rest of both stands.
+- Decision:
+  1. Ruling 13 sits where bounds pass, not in the walk.
+     `generic::ordinary_of_resource` is asked in two places.
+     `generic::fit_slots`, which every bound that is fitted goes
+     through (bounds, `where` clauses, what a form requires, the slots
+     of fillers; the unions of forms ask it before they try their
+     members), refuses an ordinary form whose arguments contain a
+     resource type: `FitError::OrdinaryForm`, E0676. So a candidate
+     with such a bound is not viable, an overload without it is
+     chosen, and a lone candidate reports E0676. And the lowering of
+     bounds (`generic::bounds`, `generic::form_def`, through
+     `refuse_ordinary`) reports the same error at the bound as written,
+     whether or not anything is called: for a declared resource type
+     in its arguments, and for a type parameter that a resource form
+     bounds, which is a resource type inside its function (so
+     `fn hold[T: Closable](x: T) where Keeper[T]` and a resource form
+     that requires an ordinary form of its type are refused where they
+     are declared, not only where they are called).
+  2. Ruling 13, "holds": at any depth (`resource::contains_resource`),
+     as the ruling's own `Keeper[List[Res]]` asks: `List[Res]`,
+     `Ext[Res]`, `Box[Res]`, `(Res) -> Int` and `() -> Res` as an
+     argument of an ordinary form are all refused. Ruling 1 keeps its
+     narrower `holds_resource` for a type parameter without a bound
+     (`apply[F](f: F)` still takes a borrowing function).
+  3. Ruling 13, beyond its letter, from its last sentence ("So no
+     function that fills a slot of an ordinary form receives a
+     resource"): an ordinary form is also refused when a parameter of
+     one of its functions, with the bound's arguments, contains a
+     resource type, though no argument of the form does:
+     `form Odd[T] { keep(x: Res) -> List[Res] }` asked of `Int`.
+     Without it the caller's generic `keep` filled the slot and stored
+     the borrow (run: "read after close"). The result of a slot is not
+     asked: a slot that returns a resource is an acquirer, and its call
+     stands under §23.3.1. The maintainer may want this confirmed.
+  4. The walk keeps ruling 1 and the named bound of ruling 11
+     (`resource::named_bound`): an instance whose type parameter has no
+     resource form as its bound, or a named type as one.
+  5. Ruling 14 is in `generic::fit_slots` too: a filling that is a
+     consume function (`resource::consume_filler`: the function a
+     resource form of its type declares `consume`, or a consume slot of
+     the generic caller) for a slot that is not marked `consume`, of
+     any form, is `FitError::ConsumeFills`, E0680. A slot of the caller
+     fills a slot of a resource form only when it is the same slot of
+     the same form (`resource::fills_own`), else E0502, as the ruling's
+     second sentence has it. In addition `resource_errors` reports
+     E0680 at the type that declares both forms, as the test-author
+     recommends: by ruling 12 the conflict is visible there, also when
+     no bound is fitted.
+  6. Ruling 15. The walk keeps the bindings that the `on` handlers
+     covering a point capture or name (`Walk::handlers`), dropped where
+     the handler's block ends. A consume call on a binding that one of
+     them reaches is E0664 (`ErrorKind::ReleaseUnderHandler`) at the
+     call; the binding counts as released afterwards, so no E0663
+     follows. Consequence, for the maintainer to see: a block that
+     owns the binding and installs a handler that names it has no
+     place to release it; the handler goes into an inner block.
+  7. Holders are followed when they are used, not when they are bound
+     (`Walk::reached`): a holder keeps the bindings its value captures
+     or names, and what those hold is looked up at the use and at the
+     release. A closure sees what a `var` it captured is assigned
+     later, so `let k = { -> g() }` over a `var g` that is assigned a
+     closure over `r` afterwards is dead after the release, and a
+     handler that names `g` holds `r` (both ran "read after close"
+     before).
+  8. Parent cycles (`type Loop(..Loop, n: Int)`, also through other
+     types; plain types too): the compiler did not end, since
+     `marker::spreads` and other walks follow `relate::parent` without
+     a bound and nothing reported the cycle. `def::type_parent` now is
+     None for a type whose written parents lead back to it, as its
+     comment promised, so every walk ends, and `type_def` declares the
+     type without a parent and reports E0901 "parents that lead back
+     to the type itself are not supported yet" at the spread. Open: the
+     specification names no rule and no code for a parent cycle
+     (§3.8). E0901 is the existing code for what the compiler does not
+     take; its entry says "the program is not wrong", which a cycle
+     is. A code of its own (as E0410 for aliases) is the maintainer's
+     and the test-author's to decide.
+  9. One statement, one error (item 5 of "How resource forms are
+     built"): a module-level `let` of a resource type is E0660 beside
+     its E0608 and no E0662 for its value; a consume call on an
+     acquirer call (`fresh().close()`) is E0662 for where the resource
+     is made and no E0666, since the value is no borrow.
+  10. `Infer::widened_argument` relabels a call no candidate takes to
+      E0661 only when the conversion is the one obstacle: with the
+      widened arguments taken as fitting, the candidate's plan and its
+      other arguments must fit.
+  11. Outside Chapter 23, found by the table: a generic function named
+      with its type arguments as a value (`let g = tally[Int]`) had
+      every effect for the effect walk, so calling it in an `ext`
+      closure was E0606. `effect::Walker::value` reads its callee as it
+      does for a plain name. (Calling such a value still traps as
+      unsupported code at run time; not touched.)
+- Alternatives: 1: the check in the walk over recorded instances
+  (the fourth round; rejected by the review: fillers of fillers and
+  bounds never called are not seen). 3: refusing the form where it is
+  declared with such a slot (rejected: a form that only returns or
+  takes resources through a resource-bounded use is not ruled out by
+  any ruling; the fit is where a filler is chosen). 5: the type's `is`
+  clause only (rejected: an ordinary form with a slot over the
+  resource type is fitted without the type's `is` clause). 6: resolving
+  what a handler names when it is installed (rejected: a captured
+  `var`). 8: E0410 with another message (rejected: its entry is about
+  aliases); a bound in each walk (rejected: six walks, and the cycle
+  stays unreported).
+- By: implementer, 2026-12-24

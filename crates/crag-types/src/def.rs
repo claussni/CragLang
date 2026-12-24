@@ -108,9 +108,34 @@ fn alias_cycle<'db>(
 
 /// The parent a type spreads (§3.8). Subtyping asks for it while the
 /// declarations of recursive types are lowered, so it lowers nothing else.
-/// None also for a parent that refers back to the type.
+/// None also for a parent that refers back to the type, directly or
+/// through other types: such a type has no chain of parents to follow,
+/// and every walk over parents asks here.
 #[crag_db::tracked(returns(copy), cycle_result = parent_cycle)]
 pub fn type_parent<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Option<Ty<'db>> {
+    let parent = written_parent(db, program, item)?;
+    // A type is named by the declaration that stands for its identity.
+    let own = crag_hir::type_identity(db, program, item);
+    let mut seen = vec![own];
+    let mut next = Some(parent);
+    while let Some(TyKind::Named(at, _)) = next.map(|p| p.kind(db)) {
+        if *at == own {
+            return None;
+        }
+        // A cycle further up is that of the types in it.
+        if seen.contains(at) {
+            break;
+        }
+        seen.push(*at);
+        next = written_parent(db, program, *at);
+    }
+    Some(parent)
+}
+
+/// The parent as the declaration writes it, which may lead back to the
+/// type.
+#[crag_db::tracked(returns(copy), cycle_result = parent_cycle)]
+fn written_parent<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Option<Ty<'db>> {
     let body = hir_body(db, program, Owner::Item(item));
     let decl = body.type_decl.as_ref()?;
     // A conditioned alias is its target's subtype (§3.10.1).
@@ -196,7 +221,20 @@ pub fn type_def<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Ty
         },
         HeaderKind::Nominal if !decl.record => TypeDefKind::Tag,
         HeaderKind::Nominal => {
-            let parent = decl.parent.map(|p| {
+            // A parent that leads back to the type gives it no field
+            // list to amend (§3.8), so the type is declared without one.
+            let cyclic = decl.parent.is_some() && type_parent(db, program, item).is_none();
+            let parent = decl.parent.and_then(|p| {
+                if cyclic {
+                    lower.error(
+                        Site::Type(p),
+                        ErrorKind::Unsupported("parents that lead back to the type itself"),
+                    );
+                    return None;
+                }
+                Some(p)
+            });
+            let parent = parent.map(|p| {
                 let ty = lower.lower(p);
                 if relate::fields_of(db, program, ty).is_none() && !ty.is_error(db) {
                     lower.error(

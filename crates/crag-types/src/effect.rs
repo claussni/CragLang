@@ -863,7 +863,9 @@ impl<'a, 'db> Walker<'a, 'db> {
                     _ => {}
                 }
             }
-            Expr::Name { local: None, .. } => {
+            // A declared function, also named with its type arguments
+            // (`tally[Int]`).
+            Expr::Name { local: None, .. } | Expr::TypeArgs { .. } => {
                 if let Some(&i) = self.by_expr.get(&expr) {
                     let callee = self.callees[i].1.clone();
                     return match callee {
