@@ -1,0 +1,16 @@
+// Ruling 15: "A release of that binding inside what the handler covers is
+// refused"; §8.3.1: a trap handler "covers the rest of its block", and "When
+// a covered trap occurs, unwinding stops at the handler's block. Dispose
+// handlers run for the values created in it". `r` is made outside the
+// handler's block, the block of the `if`, and released after it has ended.
+fn f(by: Int) -> Int | CloseError {
+  ext r = fresh()
+  var part = 0
+  if by < 10 {
+    on Trap { t -> printLine("read in the handler: {r.use { h -> h.read() }}") }
+    part = 100 / by
+  }
+  let done = r.close()
+  if done is CloseError { return done }
+  part
+}

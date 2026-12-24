@@ -1,14 +1,17 @@
 // Ruling 1: "A type parameter of a function may be instantiated with a
 // resource type only when it is bounded by a resource form (as
 // Pool[T: Closable], §23.5.3)".
-// `T` is bounded; the `V` of `with` is not, and takes `Res` here. [E0676]
+// `T` is bounded; the `V` of `with` is not, and takes `Res` here. The
+// closure hands no borrow out: its result is an acquirer call (§23.3.1: "The
+// result expression of a closure of acquirer type counts as the result of an
+// acquirer"), and `r.with` is the initializer of an `ext` binding. [E0676]
 fn with[T: Closable, V](c: Ext[T], body: (T) -> V) -> V {
   c.use { h -> body(h) }
 }
 
 fn f() -> () | CloseError {
   ext r = fresh()
-  ext r2 = r.with { h -> h }
+  ext r2 = r.with { h -> fresh() }
   let first = r2.close()
   r.close()
 }

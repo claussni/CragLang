@@ -2,6 +2,8 @@
 // in exactly two positions (...), and anywhere else is a compile error".
 // §23.3.4: "The owner releases a resource by calling a consume function on
 // its binding".
+// The value of `fresh()` is no parameter, so no borrow (§23.3.3); the
+// position of the acquirer call is the one rule broken. [E0662]
 fn f() -> () | CloseError {
   fresh().close()
 }

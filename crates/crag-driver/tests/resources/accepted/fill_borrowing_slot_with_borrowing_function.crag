@@ -1,0 +1,41 @@
+// Ruling 14: "A consume function of a type fills only a consume slot."
+// §23.2 rule 7: "Every other function of a resource form borrows (§23.3.3)."
+// Here the consume slot `finish` is filled by the consume function of `Two`
+// and the slot `peek` by a borrowing function of it, so `Two` fits `Peeky`
+// and `g` borrows (ruling 1).
+form Peeky[T] {
+  consume finish(x: T) -> ()
+  peek(x: T) -> Int
+}
+
+opaque type Two(n: Int) is { Closable, Peeky, Immediate } on Dispose abandonTwo
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn peek(t: Two) -> Int {
+  t.n
+}
+
+fn abandonTwo(t: Two) -> () {}
+
+fn g[T: Peeky](x: T) -> Int {
+  x.peek()
+}
+
+fn f() -> Int | CloseError {
+  ext t = two()
+  let n = t.use { h -> g(h) }
+  let done = t.close()
+  if done is CloseError { return done }
+  n
+}

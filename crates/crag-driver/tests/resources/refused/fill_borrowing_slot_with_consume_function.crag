@@ -1,0 +1,38 @@
+// Ruling 14: "A consume function of a type fills only a consume slot. Where a
+// bound is fitted and a slot that is not marked consume would be filled by a
+// consume function of the type (the function a resource form of the type
+// declares consume), the fit is refused."
+// `Peeky` is a resource form (`finish`); its `close` is not marked, so it
+// borrows (§23.2 rule 7: "Every other function of a resource form borrows").
+// For `Two` it would be filled by the consume function of `Closable`, and
+// `g` would release its borrow (§23.3.3 rule 2). [E0680]
+form Peeky[T] {
+  consume finish(x: T) -> ()
+  close(x: T) -> () | CloseError
+}
+
+opaque type Two(n: Int) is { Closable, Peeky, Immediate } on Dispose abandonTwo
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn abandonTwo(t: Two) -> () {}
+
+fn g[T: Peeky](x: T) -> () | CloseError {
+  x.close()
+}
+
+fn f() -> () | CloseError {
+  ext t = two()
+  let first = t.use { h -> g(h) }
+  t.close()
+}

@@ -2,6 +2,7 @@
 // transfer is the move of an owned binding into an acquirer's result
 // (§23.3.1)". §23.3.3 rule 1: "A borrow cannot be stored in a data structure
 // or a ref".
+// [E0661]
 fn f(p: Res) -> () | CloseError {
   ext mine = p
   mine.close()

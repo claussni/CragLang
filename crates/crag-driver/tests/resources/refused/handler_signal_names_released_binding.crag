@@ -1,0 +1,16 @@
+// Ruling 15: "An on handler (§11.3, signal or trap) that names a resource
+// binding is a holder of it (ruling 3) that may run at any point of what the
+// handler covers. A release of that binding inside what the handler covers is
+// refused with E0664."
+// §11.3: the handler "covers the rest of its block, including everything
+// called from there"; §23.3.4 rule 2: "After a consume call the binding is
+// dead, and any later use is a compile error." The `emit` after the release
+// runs the handler on the dead binding. [E0664]
+type Ping(..Signal)
+
+fn f() -> () {
+  ext r = fresh()
+  on Ping { s -> printLine("read in the handler: {r.use { h -> h.read() }}") }
+  let done = r.close()
+  emit Ping()
+}

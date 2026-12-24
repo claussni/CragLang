@@ -1,9 +1,12 @@
 // §23.3.2: "Of the access functions of §9.3 a resource binding offers only
 // use with a closure; the closure-less use() would hand the value out, so it
 // does not exist for it. update, swap and empty would move a resource into or
-// out of the binding, so they do not exist for it." [E0675]
+// out of the binding, so they do not exist for it."
+// The closure hands no borrow out: its result is an acquirer call (§23.3.1:
+// "The result expression of a closure of acquirer type counts as the result
+// of an acquirer"), so the call of `update` is the one fault. [E0675]
 fn f() -> () | CloseError {
   ext r = fresh()
-  r.update { h -> h }
+  r.update { h -> fresh() }
   r.close()
 }

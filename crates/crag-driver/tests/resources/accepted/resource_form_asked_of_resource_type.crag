@@ -1,0 +1,15 @@
+// Ruling 12: "A resource form is fitted only by a type that declares it with
+// is ... This holds for bounds and where clauses too." `Res` declares
+// `Closable`. Ruling 13 is about "An ordinary form (one that is no resource
+// form)", so a resource form written out for the resource type stays.
+fn peek[V](v: V, x: Res) -> Int where Closable[Res] {
+  x.read()
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.use { h -> peek(1, h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

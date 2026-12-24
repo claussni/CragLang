@@ -1,14 +1,16 @@
 // Ruling 11: "A type parameter that is instantiated with a resource type may
 // be bounded by resource forms only, in its bound and in where clauses alike.
 // Any other bound on it makes the instantiation E0676."
-// The bound `Res` is a named type (§4.2), not a resource form. [E0676]
-fn same[T: Res](x: T) -> T {
-  x
+// The bound `Res` is a named type (§4.2), not a resource form. The result is
+// an Int, so the bound is the one fault. [E0676]
+fn tally[T: Res](x: T) -> Int {
+  1
 }
 
-fn f() -> () | CloseError {
+fn f() -> Int | CloseError {
   ext r = fresh()
-  ext r2 = r.use { h -> same(h) }
-  let first = r2.close()
-  r.close()
+  let n = r.use { h -> tally(h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
 }

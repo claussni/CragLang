@@ -1,0 +1,12 @@
+// Ruling 1, of the prelude's `use` with a closure: its `T` "takes the
+// resource type of the binding (§23.3.2); its U does not."
+// The closure hands no borrow out: its result is an acquirer call (§23.3.1:
+// "The result expression of a closure of acquirer type counts as the result
+// of an acquirer"), and `r.use` is the initializer of an `ext` binding. So
+// the `U` of `use` taking `Res` is the one fault. [E0676]
+fn f() -> () | CloseError {
+  ext r = fresh()
+  ext r2 = r.use { h -> fresh() }
+  let first = r2.close()
+  r.close()
+}

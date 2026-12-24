@@ -1,10 +1,12 @@
 // §23.3.3: a borrow is the value "for one call, as the parameter of an ext
 // closure" is; rule 1: "A borrow cannot be ... captured by a closure that
-// escapes (§6.4.1)."
+// escapes (§6.4.1)." The closure that captures `h` leaves the `use` call; it
+// is called before the release, so its escape is the one fault. [E0661]
 fn f() -> Int | CloseError {
   ext r = fresh()
   let g = r.use { h -> { -> h.read() } }
+  let n = g()
   let done = r.close()
   if done is CloseError { return done }
-  g()
+  n
 }

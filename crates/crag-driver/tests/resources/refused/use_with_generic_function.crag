@@ -1,13 +1,16 @@
 // Ruling 1: "A type parameter of a function may be instantiated with a
-// resource type only when it is bounded by a resource form"; of `use`: "its U
-// does not" take the resource type. Here `same` is the closure of `use`.
-fn same[T](x: T) -> T {
-  x
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// Here `tally` is the closure of `use`, at the type `(Res) -> Int`: its `T`
+// takes `Res`. The `U` of `use` is Int. [E0676]
+fn tally[T](x: T) -> Int {
+  1
 }
 
-fn f() -> () | CloseError {
+fn f() -> Int | CloseError {
   ext r = fresh()
-  ext r2 = r.use(same)
-  let first = r2.close()
-  r.close()
+  let n = r.use(tally)
+  let done = r.close()
+  if done is CloseError { return done }
+  n
 }

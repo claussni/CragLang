@@ -1,15 +1,18 @@
 // Ruling 1: "A type parameter of a function may be instantiated with a
 // resource type only when it is bounded by a resource form (as
 // Pool[T: Closable], §23.5.3)".
-// The value `same`, at the type `(Res) -> Res`, is that instantiation.
-fn same[T](x: T) -> T {
-  x
+// The value `tally`, at the type `(Res) -> Int`, is that instantiation;
+// calling `g` on the borrow is a borrowing call (§23.3.3 rule 1: "Passing it
+// on to another borrowing call ... is fine"). [E0676]
+fn tally[T](x: T) -> Int {
+  1
 }
 
-fn f() -> () | CloseError {
+fn f() -> Int | CloseError {
+  let g: (Res) -> Int = tally
   ext r = fresh()
-  let g: (Res) -> Res = same
-  ext r2 = r.use { h -> g(h) }
-  let first = r2.close()
-  r.close()
+  let n = r.use { h -> g(h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
 }

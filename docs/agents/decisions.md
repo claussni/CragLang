@@ -846,3 +846,34 @@ Format:
 - Alternatives: following fillings in the release check; merging with
   the gaps recorded.
 - By: maintainer, 2026-12-24 (recorded by the session)
+
+## 2026-12-24: Diagnostic codes of Chapter 23: ruling 14
+- Context: plan `resource-forms`; "Chapter 23, rulings 13 to 15 after
+  the fourth review". Ruling 13 names E0676 and ruling 15 names E0664;
+  the first sentence of ruling 14 ("the fit is refused") names no code.
+  It extends the tables of the three earlier code entries; the tests in
+  `crates/crag-driver/tests/resources.rs` assert this number.
+- Decision:
+
+  | Code | Name | Rule | Section |
+  | --- | --- | --- | --- |
+  | E0680 | ConsumeFunctionFillsSlot | A slot of a form that is not marked `consume` would be filled by a consume function of the type: the function that a resource form of the type declares `consume` (`close` of `Closable`, for a second resource form of the type with a borrowing `close`). The message names the two forms and the function. | Ruling 14; §23.2 rule 7, §23.3.3 rule 2 |
+
+  The tests assert the code and not the place: the ruling says "where
+  a bound is fitted", and the type's own `is` clause is the other
+  place it can be seen, since a resource form is fitted only by a type
+  that declares it (ruling 12). The second sentence of ruling 14 keeps
+  E0502, as the ruling says. Where a bound breaks ruling 13 and its
+  slot would also be filled by a consume function (`where Shut[Res]`
+  with a slot `close`), the tests ask for E0676 and take E0680 beside
+  it.
+- Alternatives: E0668 (ResourceFormFunctions) (rejected: its entry asks
+  the type to "define every function of the form in its own module",
+  and its fix, defining the function, cannot be followed: a function of
+  that name and those parameters exists and is the consume function;
+  the fix is to rename the slot or drop one form); E0502 (FormMissing)
+  (rejected for the same reason as for ruling 12: its entry's fix is to
+  declare or import the missing function, and here a function fits by
+  name and type); E0676 (rejected: the form is a resource form and the
+  type declares it, so no ordinary form is asked of a resource type).
+- By: test-author, 2026-12-24

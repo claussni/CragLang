@@ -1,9 +1,11 @@
 // §23.3.4 rule 2: "A consume call or a move inside a loop, on a binding
-// declared outside it, is a compile error." [E0670]
-fn f() -> Int {
+// declared outside it, is a compile error." Rule 4 gives the reason for such
+// code: it "may run zero times, several times or after the owner", so the
+// owner still releases in its own scope, after the loop. [E0670]
+fn f() -> () | CloseError {
   ext r = fresh()
   for i in [1, 2] {
     let done = r.close()
   }
-  0
+  r.close()
 }

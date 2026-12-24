@@ -2,6 +2,7 @@
 // is a compile error."
 // §23.1 item 3: "nothing uses the resource afterwards". `c` is the cell of
 // `r` under a second name.
+// [E0664]
 fn f() -> Int | CloseError {
   ext r = fresh()
   let c = r

@@ -1,0 +1,15 @@
+// Ruling 13: "An ordinary form ... is not asked of a type that holds a
+// resource type"; `Show[V]` is asked of `V`, which takes Int here and holds
+// none. That the function also has a resource parameter changes nothing:
+// §23.3.3: "A parameter of resource type T is a borrow".
+fn label[V](v: V, x: Res) -> Str where Show[V] {
+  "{v}: {x.read()}"
+}
+
+fn f() -> Str | CloseError {
+  ext r = fresh()
+  let s = r.use { h -> label(1, h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  s
+}

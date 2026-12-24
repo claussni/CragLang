@@ -1,6 +1,9 @@
 // Ruling 1: "inside that function the parameter counts as a resource type and
 // every rule of Chapter 23 applies to it". §23.1 item 1: "A let, var or ref
 // binding of a resource type is a compile error".
+// One statement, one error (decision "How resource forms are built", item 5:
+// "a let, var or ref of a resource type reports E0660 and no E0662 for its
+// value"). [E0660]
 fn hold[T: Closable](mk: () -> T) -> Int {
   let x = mk()
   1

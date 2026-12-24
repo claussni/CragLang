@@ -1,0 +1,13 @@
+// Ruling 15 is about "An on handler ... that names a resource binding". This
+// handler names none, so the release inside what it covers is the plain
+// release of §23.3.4: "The owner releases a resource by calling a consume
+// function on its binding".
+type Ping(..Signal)
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  on Ping { s -> printLine("ping") }
+  let n = r.use { h -> h.read() }
+  emit Ping()
+  r.close()
+}

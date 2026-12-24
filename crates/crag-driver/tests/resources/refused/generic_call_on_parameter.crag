@@ -1,0 +1,12 @@
+// Ruling 1: "A type parameter of a function may be instantiated with a
+// resource type only when it is bounded by a resource form (as
+// Pool[T: Closable], §23.5.3)".
+// §23.3.3: "A parameter of resource type T is a borrow"; the `T` of `tally`
+// takes its type outside any `use`. [E0676]
+fn tally[T](x: T) -> Int {
+  1
+}
+
+fn peek(p: Res) -> Int {
+  tally(p)
+}

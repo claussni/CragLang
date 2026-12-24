@@ -1,6 +1,7 @@
 // Ruling 1: "inside that function the parameter counts as a resource type and
 // every rule of Chapter 23 applies to it". §23.5.3: "A value of acquirer type
 // can be called only where an acquirer call is allowed (§23.3.1)".
+// [E0662]
 fn build[T: Closable](mk: () -> T) -> Int {
   mk()
   1

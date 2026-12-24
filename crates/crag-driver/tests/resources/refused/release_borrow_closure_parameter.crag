@@ -1,8 +1,8 @@
 // §23.3.3 rule 4, of an Ext[T] parameter: "It borrows in the same way and
-// cannot release it." The parameter is a closure's here.
+// cannot release it." The parameter is a closure's here; the closure is not
+// called, so the consume call on its parameter is the one fault. [E0666]
 fn f() -> () | CloseError {
   ext r = fresh()
   let shut = { c: Ext[Res] -> c.close() }
-  let first = shut(r)
   r.close()
 }

@@ -1,23 +1,26 @@
 // Ruling 11: "A type parameter that is instantiated with a resource type may
 // be bounded by resource forms only, in its bound and in where clauses alike.
 // Any other bound on it makes the instantiation E0676."
-// `Keeper` is an ordinary form; its `keep` would store the borrow. [E0676]
-form Keeper[T] {
-  keep(x: T) -> List[T]
+// `Sized` has no consume function, so it is an ordinary form (§23.2 rule 1).
+// The function that fills it, `size`, is a borrowing function of `Res`, and
+// `g` only calls it: the program stores, returns and releases nothing, so
+// the ordinary form on `T` is the one fault, where `g` takes `Res`. [E0676]
+form Sized[T] {
+  size(x: T) -> Int
 }
 
-fn keep[U](x: U) -> List[U] {
-  [x]
+fn size(r: Res) -> Int {
+  r.n
 }
 
-fn g[T: Closable](x: T) -> List[T] where Keeper[T] {
-  x.keep()
+fn g[T: Closable](x: T) -> Int where Sized[T] {
+  x.size()
 }
 
 fn f() -> Int | CloseError {
   ext r = fresh()
-  let kept = r.use { h -> g(h) }
+  let n = r.use { h -> g(h) }
   let done = r.close()
   if done is CloseError { return done }
-  1
+  n
 }

@@ -1,0 +1,27 @@
+// Ruling 13: "An ordinary form (one that is no resource form) is not asked of
+// a type that holds a resource type: neither through a type parameter (ruling
+// 11) nor written out in a bound or where clause (where Keeper[Res],
+// Keeper[List[Res]]). It is E0676. So no function that fills a slot of an
+// ordinary form receives a resource."
+// `Turn` relates two types (§4.1) and has no consume function; one of its
+// arguments is the resource type. Its filler is a borrowing function of
+// `Res`, so the `where` clause is the one fault. [E0676]
+form Turn[A, B] {
+  turn(a: A) -> B
+}
+
+fn turn(r: Res) -> Int {
+  r.n
+}
+
+fn measure[V](v: V, x: Res) -> Int where Turn[Res, Int] {
+  x.read()
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = r.use { h -> measure(1, h) }
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

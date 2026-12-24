@@ -1,0 +1,13 @@
+// Ruling 15: "An on handler (§11.3, signal or trap) that names a resource
+// binding is a holder of it (ruling 3) that may run at any point of what the
+// handler covers. A release of that binding inside what the handler covers is
+// refused with E0664."
+// §8.3.1: a trap handler "covers the rest of its block, including everything
+// called from there"; the division after the release can trap, and the
+// handler then reads the dead binding (§23.3.4 rule 2). [E0664]
+fn f(by: Int) -> Int {
+  ext r = fresh()
+  on Trap { t -> r.use { h -> h.read() } }
+  let done = r.close()
+  100 / by
+}

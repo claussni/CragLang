@@ -1,0 +1,16 @@
+// Ruling 13: "An ordinary form (one that is no resource form) is not asked of
+// a type that holds a resource type: neither through a type parameter (ruling
+// 11) nor written out in a bound or where clause (where Keeper[Res],
+// Keeper[List[Res]]). It is E0676. So no function that fills a slot of an
+// ordinary form receives a resource."
+// `Shut` has no consume function; its slot `close` would be filled by the
+// consume function of `Res`, and `shut` would release a borrow through it
+// (§23.3.3 rule 2: "A borrow cannot be released"). `shut` is not called, so
+// the `where` clause is the one place a rule is broken. [E0676]
+form Shut[T] {
+  close(x: T) -> () | CloseError
+}
+
+fn shut[V](v: V, x: Res) -> Int where Shut[Res] {
+  1
+}

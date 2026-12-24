@@ -16,16 +16,21 @@
 
 //! Linear resources: resource forms, `ext`-owned resources and their
 //! release (Specification Chapter 23, the part `Store` needs; plan
-//! `resource-forms`). The codes E0660–E0679 are those of the decisions
+//! `resource-forms`). The codes E0660–E0680 are those of the decisions
 //! "Diagnostic codes of Chapter 23", "Diagnostic codes of Chapter 23:
-//! the rulings" and "Diagnostic codes of Chapter 23: rulings 10 to 12"
-//! in `docs/agents/decisions.md`.
+//! the rulings", "Diagnostic codes of Chapter 23: rulings 10 to 12" and
+//! "Diagnostic codes of Chapter 23: ruling 14" in
+//! `docs/agents/decisions.md`.
 //!
 //! `tests/resources/` is the must-refuse table: one small program per
 //! file, after the shared resource type `RES`, in two groups. The
 //! leading comment of a program cites the sentence of the specification
-//! or the ruling that decides it; the two tests at the end of this file
-//! walk the groups.
+//! or the ruling that decides it, and a refused program states in
+//! brackets the codes it is refused with, all of them; the two tests at
+//! the end of this file walk the groups. A program that breaks two rules
+//! where neither the specification nor a ruling says which is reported
+//! is not in the table: it is a test of this file that takes either
+//! code.
 
 mod common;
 
@@ -75,11 +80,16 @@ fn abandonRes(r: Res) -> () {
 
 /// The codes and messages of the diagnostics of a one-module project.
 fn diagnose(name: &str, source: &str) -> Vec<(String, String)> {
+    diagnose_modules(name, &[("app.crag", source)])
+}
+
+/// The codes and messages of the diagnostics of the project `demo` with
+/// the module files given: `lib.crag` is the module `demo.lib`.
+fn diagnose_modules(name: &str, modules: &[(&str, &str)]) -> Vec<(String, String)> {
     common::watchdog(900, "the resource checks hung");
-    let dir = common::project(
-        &format!("res-{name}"),
-        &[("package.crag", MANIFEST), ("app.crag", source)],
-    );
+    let mut files = vec![("package.crag", MANIFEST)];
+    files.extend_from_slice(modules);
+    let dir = common::project(&format!("res-{name}"), &files);
     let project = Project::load(&dir).unwrap();
     let found = check(&project)
         .iter()
@@ -103,6 +113,28 @@ fn refused(name: &str, source: &str, code: &str) -> String {
     match found.iter().find(|(c, _)| c == code) {
         Some((_, message)) => message.clone(),
         None => panic!("{name}: no {code} among {found:?}"),
+    }
+}
+
+/// Asserts that the program is refused with exactly the codes of `all`,
+/// each at least once.
+fn refused_with_exactly(name: &str, found: &[(String, String)], all: &[&str]) {
+    let mut reported = codes(found);
+    reported.sort_unstable();
+    reported.dedup();
+    let mut stated = all.to_vec();
+    stated.sort_unstable();
+    assert_eq!(reported, stated, "{name}: {found:?}");
+}
+
+/// Asserts that the program is refused, and by no code outside `either`:
+/// it breaks the rules of those codes with one expression, and neither
+/// the specification nor a ruling says which of them is reported.
+fn refused_by_one_of(name: &str, source: &str, either: &[&str]) {
+    let found = diagnose(name, source);
+    assert!(!found.is_empty(), "{name}: accepted");
+    for code in codes(&found) {
+        assert!(either.contains(&code), "{name}: {found:?}");
     }
 }
 
@@ -1199,6 +1231,317 @@ fn use_with_a_named_closure_runs_the_closure_on_the_value() {
     assert_eq!(stdout(&output), "1 2\nclosing\n", "{}", all_of(&output));
 }
 
+// ---- Rulings 13 to 15 ("Chapter 23, rulings 13 to 15 after the fourth
+// review", `docs/agents/decisions.md`); E0680 is that of "Diagnostic
+// codes of Chapter 23: ruling 14" there ----
+
+/// The module `demo.lib` of the fourth review's programs: the shared
+/// resource type, exported.
+const LIB: &str = r#"import std.io
+import std.resource
+
+pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
+
+pub fn fresh() -> Res {
+  Res(n: 1)
+}
+
+pub fn read(r: Res) -> Int {
+  r.n
+}
+
+pub fn close(r: Res) -> () | CloseError {
+  printLine("closing")
+  ()
+}
+
+fn abandonRes(r: Res) -> () {
+  printLine("abandoned")
+}
+"#;
+
+#[test]
+fn an_ordinary_form_asked_of_the_resource_type_itself_is_e0676() {
+    // §23.3.3 rule 1: "A borrow cannot be stored in a data structure or a
+    // ref, returned, or captured by a closure that escapes". Ruling 13:
+    // "An ordinary form (one that is no resource form) is not asked of a
+    // type that holds a resource type: neither through a type parameter
+    // (ruling 11) nor written out in a bound or `where` clause (`where
+    // Keeper[Res]`, `Keeper[List[Res]]`). It is E0676. So no function
+    // that fills a slot of an ordinary form receives a resource." Here
+    // `hold` names no type parameter in its `where` clause, so ruling 11
+    // does not reach it; the caller's generic `keep` fills the slot and
+    // stores the borrow, which `main` reads after the release.
+    let lib = format!(
+        "{LIB}\npub form Keeper[T] {{\n  keep(x: T) -> List[T]\n}}\n\n\
+         pub fn hold[V](v: V, x: Res) -> List[Res] where Keeper[Res] {{\n  x.keep()\n}}\n"
+    );
+    let app = "import std.io\nimport std.resource\nimport demo.lib\n\n\
+               fn keep[U](x: U) -> List[U] {\n  [x]\n}\n\n\
+               fn main() {\n  ext r = fresh()\n  let kept = r.use { h -> hold(1, h) }\n  \
+               let done = r.close()\n  for k in kept {\n    \
+               printLine(\"read after close: {read(k)}\")\n  }\n}\n";
+    let found = diagnose_modules("ordinary-keeper", &[("lib.crag", &lib), ("app.crag", app)]);
+    refused_with_exactly("ordinary-keeper", &found, &["E0676"]);
+}
+
+#[test]
+fn an_ordinary_form_whose_slot_the_consume_function_would_fill_is_e0676() {
+    // §23.3.3 rule 2: "A borrow cannot be released. Calling a consume
+    // function on one is a compile error." Ruling 13: "An ordinary form
+    // (one that is no resource form) is not asked of a type that holds a
+    // resource type: neither through a type parameter (ruling 11) nor
+    // written out in a bound or `where` clause … It is E0676." `Shut`
+    // has no consume function (§23.2 rule 1), and its slot `close` would
+    // be filled by the consume function of `Res`: `shut` would release
+    // the borrow and `main` release the resource a second time. Ruling
+    // 14 refuses that filling too ("A consume function of a type fills
+    // only a consume slot", E0680); the rulings do not say whether a
+    // bound that ruling 13 refuses is still fitted, so E0680 beside the
+    // E0676 is taken.
+    let shut = "import std.resource\nimport demo.lib.Res\n\n\
+                pub form Shut[T] {\n  close(x: T) -> () | CloseError\n}\n\n\
+                pub fn shut[V](v: V, x: Res) -> () | CloseError where Shut[Res] {\n  x.close()\n}\n";
+    let app = "import std.io\nimport std.resource\nimport demo.lib\nimport demo.shut\n\n\
+               fn main() {\n  ext r = fresh()\n  let first = r.use { h -> shut(1, h) }\n  \
+               let done = r.close()\n}\n";
+    let found = diagnose_modules(
+        "ordinary-shut",
+        &[("lib.crag", LIB), ("shut.crag", shut), ("app.crag", app)],
+    );
+    assert!(codes(&found).contains(&"E0676"), "{found:?}");
+    for code in codes(&found) {
+        assert!(["E0676", "E0680"].contains(&code), "{found:?}");
+    }
+}
+
+#[test]
+fn a_consume_function_fills_no_borrowing_slot() {
+    // §23.2 rule 7: "Every other function of a resource form borrows
+    // (§23.3.3)"; §23.3.3 rule 2: "A borrow cannot be released." Ruling
+    // 14: "A consume function of a type fills only a consume slot. Where
+    // a bound is fitted and a slot that is not marked `consume` would be
+    // filled by a consume function of the type (the function a resource
+    // form of the type declares `consume`), the fit is refused." `Peeky`
+    // is a resource form by `finish`; its `close` is not marked, and for
+    // `Res` only the consume function of `Closable` could fill it, so
+    // `g` would release its borrow and `f` release the resource again.
+    // The ruling does not say where the error is reported, at the type's
+    // `is` clause or where `g` takes `Res`; the code is asked, not the
+    // place.
+    let source = RES.replace(
+        "is { Closable, Immediate }",
+        "is { Closable, Peeky, Immediate }",
+    );
+    assert_ne!(source, RES);
+    let body = "form Peeky[T] {\n  consume finish(x: T) -> ()\n  close(x: T) -> () | CloseError\n}\n\n\
+                fn finish(r: Res) -> () {\n  ()\n}\n\n\
+                fn g[T: Peeky](x: T) -> () | CloseError {\n  x.close()\n}\n\n\
+                fn f() -> () | CloseError {\n  ext r = fresh()\n  \
+                let first = r.use { h -> g(h) }\n  r.close()\n}\n";
+    let found = diagnose("consume-fills-slot", &format!("{source}{body}"));
+    refused_with_exactly("consume-fills-slot", &found, &["E0680"]);
+}
+
+#[test]
+fn a_release_under_a_handler_that_names_the_binding_is_e0664() {
+    // §11.3: "A signal handler is a statement `on S { s -> … }` with a
+    // signal type `S`. It covers the rest of its block, including
+    // everything called from there and every task started there." §8.3.1:
+    // "`on T { t -> … }` with a trap type `T` is a statement. It covers
+    // the rest of its block, including everything called from there".
+    // §23.3.4 rule 2: "After a consume call the binding is dead, and any
+    // later use is a compile error." Ruling 15: "An `on` handler (§11.3,
+    // signal or trap) that names a resource binding is a holder of it
+    // (ruling 3) that may run at any point of what the handler covers. A
+    // release of that binding inside what the handler covers is refused
+    // with E0664." In the first program the `emit` after the release
+    // runs the handler; in the second the division does, when it traps.
+    let cases = [
+        (
+            "signal",
+            "type Ping(..Signal)\n\n\
+             fn f() -> () {\n  ext r = fresh()\n  \
+             on Ping { s -> printLine(\"read in the handler: {r.use { h -> h.read() }}\") }\n  \
+             let done = r.close()\n  emit Ping()\n}\n",
+        ),
+        (
+            "trap",
+            "fn f(by: Int) -> Int {\n  ext r = fresh()\n  \
+             on Trap { t -> r.use { h -> h.read() } }\n  \
+             let done = r.close()\n  100 / by\n}\n",
+        ),
+    ];
+    for (name, body) in cases {
+        let name = format!("handler-{name}");
+        let found = diagnose(&name, &format!("{RES}{body}"));
+        refused_with_exactly(&name, &found, &["E0664"]);
+    }
+}
+
+#[test]
+fn a_handler_that_names_the_binding_ends_before_the_release() {
+    // Ruling 15: "A release of that binding inside what the handler
+    // covers is refused"; §11.3: the handler "covers the rest of its
+    // block". Here the handler's block is the block of the `if`, and the
+    // release follows that block, so the handler cannot run after it.
+    // §23.3.4 rule 4: "Closures may still borrow".
+    let body = "type Ping(..Signal)\n\n\
+                fn f(flag: Bool) -> () | CloseError {\n  ext r = fresh()\n  if flag {\n    \
+                on Ping { s -> printLine(\"read in the handler: {r.use { h -> h.read() }}\") }\n    \
+                emit Ping()\n  }\n  r.close()\n}\n";
+    assert_eq!(diagnose("handler-inner-block", &format!("{RES}{body}")), []);
+}
+
+/// What `crag build --skip-tests` prints for a one-module project, or
+/// `None` when it has not ended after `secs` seconds and was stopped.
+/// For programs the compiler may not come back from: a check inside the
+/// test process would take every other test of this file with it.
+fn build_within(name: &str, source: &str, secs: u64) -> Option<String> {
+    common::watchdog(900, "the resource checks hung");
+    let dir = common::project(
+        &format!("res-build-{name}"),
+        &[("package.crag", MANIFEST), ("app.crag", source)],
+    );
+    let printed = dir.join("printed.txt");
+    let file = std::fs::File::create(&printed).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crag"))
+        .args(["build", "--skip-tests"])
+        .current_dir(&dir)
+        .env("CRAG_HOME", dir.join("home"))
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let ended = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if started.elapsed().as_secs() >= secs {
+            let _ = child.kill();
+            let _ = child.wait();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let text = std::fs::read_to_string(&printed).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    ended.then_some(text)
+}
+
+#[test]
+fn a_resource_type_in_a_parent_cycle_is_refused() {
+    // §3.8: "A named type may amend exactly one parent by spreading it as
+    // the first entry of its field list." A type that spreads itself,
+    // directly or through another type, has no such field list; the
+    // specification names no code for it, so the test asks only that the
+    // compiler ends and refuses the program with an error. §23.1 item 4:
+    // "Nothing in this chapter applies to a type until it declares a
+    // resource form or contains a resource": each cycle has a type that
+    // declares one, so it must not come out of the cycle as a plain type
+    // in a program that checks clean (the fourth review's finding).
+    let cases = [
+        (
+            "itself",
+            "import std.resource\n\n\
+             opaque type Loop(..Loop, n: Int) is { Closable, Immediate } on Dispose abandonLoop\n\n\
+             fn close(l: Loop) -> () | CloseError {\n  ()\n}\n\n\
+             fn abandonLoop(l: Loop) -> () {}\n",
+        ),
+        (
+            "through-another",
+            "import std.resource\n\n\
+             opaque type Ping(..Pong, n: Int) is { Closable, Immediate } on Dispose abandonPing\n\n\
+             opaque type Pong(..Ping, m: Int)\n\n\
+             fn close(p: Ping) -> () | CloseError {\n  ()\n}\n\n\
+             fn abandonPing(p: Ping) -> () {}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let Some(printed) = build_within(&format!("parent-cycle-{name}"), source, 60) else {
+            panic!("{name}: the compiler did not end within 60 seconds");
+        };
+        assert!(printed.contains("error[E"), "{name}: accepted: {printed}");
+        assert!(!printed.contains("error[E0001]"), "{name}: {printed}");
+    }
+}
+
+// ---- Programs that break two rules with one expression, where neither
+// the specification nor a ruling says which is reported ----
+
+#[test]
+fn a_borrow_handed_out_of_use_is_refused() {
+    // §23.3.3 rule 1: "A borrow cannot be … returned"; rule 3: "Only an
+    // acquirer can have a resource type in its result, so a borrow cannot
+    // be passed through to the caller" (E0661). Ruling 1, of the
+    // prelude's `use` with a closure: its `T` "takes the resource type of
+    // the binding (§23.3.2); its `U` does not", and of a bounded
+    // parameter: "inside that function the parameter counts as a resource
+    // type and every rule of Chapter 23 applies to it" (E0676). The
+    // closure `{ h -> h }` returns its borrow, and by that the result
+    // parameter takes the resource type. "Diagnostic codes of Chapter 23:
+    // the rulings": "Where a program breaks ruling 1 and hands a borrow
+    // out as well …, the tests accept E0676 or E0661."
+    let with = "fn with[T: Closable, V](c: Ext[T], body: (T) -> V) -> V {\n  \
+                c.use { h -> body(h) }\n}\n\n";
+    let owner = |call: &str| {
+        format!(
+            "fn f() -> () | CloseError {{\n  ext r = fresh()\n  ext r2 = {call}\n  \
+             let first = r2.close()\n  r.close()\n}}\n"
+        )
+    };
+    let cases = [
+        ("use", owner("r.use { h -> h }")),
+        ("use-named", owner("use(r, f: { h -> h })")),
+        ("with", format!("{with}{}", owner("r.with { h -> h }"))),
+        (
+            "bounded",
+            "fn through[T: Closable](c: Ext[T]) -> T {\n  c.use { h -> h }\n}\n".to_owned(),
+        ),
+    ];
+    for (name, body) in cases {
+        refused_by_one_of(
+            &format!("hand-out-{name}"),
+            &format!("{RES}{body}"),
+            &["E0676", "E0661"],
+        );
+    }
+}
+
+#[test]
+fn a_cell_of_a_resource_that_is_returned_is_refused() {
+    // §23.3.3 rule 4, of an `Ext[T]` parameter: "It borrows in the same
+    // way and cannot release it"; rule 1: "A borrow cannot be … returned"
+    // (E0661). §9.2 refuses the same program for any cell: "Refs are
+    // bindings only" (E0603).
+    let body = "fn give(p: Ext[Res]) -> Ext[Res] {\n  p\n}\n";
+    refused_by_one_of(
+        "cell-returned",
+        &format!("{RES}{body}"),
+        &["E0661", "E0603"],
+    );
+}
+
+#[test]
+fn an_unbounded_generic_function_called_on_the_binding_is_refused() {
+    // Ruling 2: "A function whose first parameter is `Ext[T]` may be
+    // called on the binding in method form"; the first parameter of
+    // `tally` is a bare `T`, so §23.8 item 1 holds: "The only calls made
+    // on the binding itself are consume calls" (E0675). Ruling 1: "A type
+    // parameter of a function may be instantiated with a resource type
+    // only when it is bounded by a resource form" (E0676): the `T` of
+    // `tally` would take the binding's `Ext[Res]`.
+    let body = "fn tally[T](x: T) -> Int {\n  1\n}\n\n\
+                fn f() -> Int | CloseError {\n  ext r = fresh()\n  let n = r.tally()\n  \
+                let done = r.close()\n  if done is CloseError { return done }\n  n\n}\n";
+    refused_by_one_of(
+        "generic-on-binding",
+        &format!("{RES}{body}"),
+        &["E0675", "E0676"],
+    );
+}
+
 // ---- §23.8 item 7: the REPL ----
 
 #[test]
@@ -1296,48 +1639,56 @@ fn is_code(text: &str) -> bool {
     text.len() == 5 && text.starts_with('E') && text[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The codes a rule names in brackets, as `[E0664]` or `[E0661, E0603]`.
-/// Other brackets of the comment, as in `Ext[T]`, are not codes.
-fn named_codes(rule: &str) -> Vec<&str> {
-    let mut named = Vec::new();
+/// The codes a rule states in brackets, as `[E0664]` or `[E0664, E0603]`,
+/// sorted, each once. Other brackets of the comment, as in `Ext[T]`, are
+/// not codes.
+fn stated_codes(rule: &str) -> Vec<&str> {
+    let mut stated = Vec::new();
     for group in rule.split('[').skip(1) {
         if let Some((inside, _)) = group.split_once(']') {
             let parts: Vec<&str> = inside.split(", ").collect();
             if parts.iter().all(|part| is_code(part)) {
-                named.extend(parts);
+                stated.extend(parts);
             }
         }
     }
-    named
+    stated.sort_unstable();
+    stated.dedup();
+    stated
 }
 
-/// A code of Chapter 23: E0660 to E0679.
+/// A code of Chapter 23: E0660 to E0680.
 fn of_chapter_23(code: &str) -> bool {
-    is_code(code) && ("E0660"..="E0679").contains(&code)
+    is_code(code) && ("E0660"..="E0680").contains(&code)
 }
+
+/// The codes of other chapters that a rule of the table may state: a
+/// call no function takes (E0303), an effect where it is forbidden
+/// (E0601), a binding that escapes (E0603), a type that must be Solid
+/// (E0607) and a module-level binding that is not Solid (E0608).
+const OTHER_CODES: [&str; 5] = ["E0303", "E0601", "E0603", "E0607", "E0608"];
 
 /// Why a table program does not cite its rule as the table asks, if so.
 fn miscited(rule: &str) -> Option<String> {
     if !rule.contains('§') && !rule.contains("Ruling") {
         return Some("the leading comment cites no section and no ruling".into());
     }
-    named_codes(rule)
+    stated_codes(rule)
         .into_iter()
-        .find(|code| !of_chapter_23(code) && !["E0303", "E0601", "E0603", "E0607"].contains(code))
-        .map(|code| format!("the leading comment names {code}, which the table does not take"))
+        .find(|code| !of_chapter_23(code) && !OTHER_CODES.contains(code))
+        .map(|code| format!("the leading comment states {code}, which the table does not take"))
 }
 
 #[test]
 fn every_refused_program_of_the_table_is_refused() {
     // Each program of `tests/resources/refused/` breaks the rule its
-    // leading comment quotes, so it has a diagnostic of that rule and
-    // none of a program that does not parse or resolve (E0001, E0101).
-    // Where the comment names codes in brackets, the rule has exactly
-    // those codes and one of them is reported; that is the only way a
-    // code outside Chapter 23 (E0303, E0601, E0603, E0607) counts.
-    // Otherwise any code of Chapter 23, E0660 to E0679, refuses the
-    // program: the table says that it is refused, the tests above say
-    // how. Every failing file is reported.
+    // leading comment quotes and no other, and the comment states in
+    // brackets the codes it is refused with: one code, or the codes of
+    // the rules its one fault breaks, with the sentence of each. The
+    // codes reported are exactly the codes stated: a program refused by
+    // another code, or by a code more, fails, since then it is refused
+    // for a reason it does not cite. How often a code is reported is not
+    // compared. Every failing file is reported with the codes found.
     let programs = table("refused");
     assert!(!programs.is_empty());
     let mut failures = Vec::new();
@@ -1347,22 +1698,19 @@ fn every_refused_program_of_the_table_is_refused() {
             failures.push(format!("{name}: {why}"));
             continue;
         }
+        let stated = stated_codes(&rule);
+        if stated.is_empty() {
+            failures.push(format!("{name}: the leading comment states no code"));
+            continue;
+        }
         let found = diagnose(&format!("table-refused-{name}"), &format!("{RES}{program}"));
-        let found = codes(&found);
-        let named = named_codes(&rule);
-        let decided = found.iter().any(|code| {
-            if named.is_empty() {
-                of_chapter_23(code)
-            } else {
-                named.contains(code)
-            }
-        });
-        if found.iter().any(|code| ["E0001", "E0101"].contains(code)) {
-            failures.push(format!("{name}: not a well-formed program: {found:?}"));
-        } else if found.is_empty() {
-            failures.push(format!("{name}: accepted"));
-        } else if !decided {
-            failures.push(format!("{name}: refused only by {found:?}"));
+        let mut found = codes(&found);
+        found.sort_unstable();
+        found.dedup();
+        if found.is_empty() {
+            failures.push(format!("{name}: accepted, stated {stated:?}"));
+        } else if found != stated {
+            failures.push(format!("{name}: refused with {found:?}, stated {stated:?}"));
         }
     }
     assert!(
@@ -1379,7 +1727,8 @@ fn every_accepted_program_of_the_table_checks_clean() {
     // Each program of `tests/resources/accepted/` is one the sentence in
     // its leading comment allows: it has no diagnostic at all. These are
     // the counterparts of the refused group, so that a rule is not met
-    // by refusing too much. Every failing file is reported.
+    // by refusing too much. Every failing file is reported with the
+    // codes found.
     let programs = table("accepted");
     assert!(!programs.is_empty());
     let mut failures = Vec::new();
@@ -1393,7 +1742,7 @@ fn every_accepted_program_of_the_table_checks_clean() {
             &format!("{RES}{program}"),
         );
         if !found.is_empty() {
-            failures.push(format!("{name}: {found:?}"));
+            failures.push(format!("{name}: {:?}", codes(&found)));
         }
     }
     assert!(

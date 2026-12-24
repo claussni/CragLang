@@ -1,8 +1,7 @@
 // §23.3.2: "A borrowing function ... is called on the value inside the
 // binding's lock, through use (§9.3). Calling it on the binding itself ... is
-// a compile error". `read(r)` is the same call as `r.read()`. E0303 is the
-// code of a call no function takes: `r` is an Ext[Res], not a Res.
-// [E0675, E0303]
+// a compile error". §6.3: `read(r)` is the same call as `r.read()`, so it
+// breaks the same rule. [E0675]
 fn f() -> Int | CloseError {
   ext r = fresh()
   let n = read(r)

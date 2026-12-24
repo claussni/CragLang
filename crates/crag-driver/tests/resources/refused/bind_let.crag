@@ -1,5 +1,8 @@
 // §23.1 item 1: "Only an ext binding (§9.6) names a resource. A let, var or
 // ref binding of a resource type is a compile error".
+// One statement, one error (decision "How resource forms are built", item 5:
+// "a let, var or ref of a resource type reports E0660 and no E0662 for its
+// value"). [E0660]
 fn f() -> Int {
   let r = fresh()
   0

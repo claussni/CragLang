@@ -1,0 +1,22 @@
+// Ruling 13: "An ordinary form (one that is no resource form) is not asked of
+// a type that holds a resource type: neither through a type parameter (ruling
+// 11) nor written out in a bound or where clause (where Keeper[Res],
+// Keeper[List[Res]]). It is E0676. So no function that fills a slot of an
+// ordinary form receives a resource."
+// `List[Res]` holds the resource type. No value of it is made: the list is
+// empty. [E0676]
+form Sized[T] {
+  size(x: T) -> Int
+}
+
+fn size(xs: List[Res]) -> Int {
+  0
+}
+
+fn measure[V](v: V, xs: List[Res]) -> Int where Sized[List[Res]] {
+  0
+}
+
+fn f() -> Int {
+  measure(1, [])
+}

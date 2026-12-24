@@ -1,0 +1,14 @@
+// Ruling 15: "A release of that binding inside what the handler covers is
+// refused"; §11.3: the handler "covers the rest of its block". The handler's
+// block is the block of the `if`; the release comes after that block has
+// ended, where the handler no longer runs.
+type Ping(..Signal)
+
+fn f(flag: Bool) -> () | CloseError {
+  ext r = fresh()
+  if flag {
+    on Ping { s -> printLine("read in the handler: {r.use { h -> h.read() }}") }
+    emit Ping()
+  }
+  r.close()
+}
