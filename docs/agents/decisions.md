@@ -1040,3 +1040,39 @@ Format:
 - Alternatives: for 17, allowing it when the handler leaves; for 18,
   a release by the group itself; for 19, refusing the `return`.
 - By: maintainer, 2026-12-24 (recorded by the session)
+
+## 2026-12-25: Chapter 23, rulings 20 to 26, and ruling 18 confirmed
+- Context: the open questions of the plan `resource-declaration`,
+  answered one by one. The live specification has the text (revision
+  1005: §3.11, §4.2, §9.6, §19.1, §23.1 to §23.3, §23.7, §23.8,
+  Appendices A and B.3).
+- Decision:
+  18. Confirmed as read by the session (Q3): in a function that is
+      given the group as a parameter, no binding, borrow or `Ext[T]`
+      parameter counts as bound outside.
+  20. The marker `Resource` (Q4). Every resource type carries it,
+      whichever form it names; it is inferred and never written on a
+      declaration. `where T is Resource` requires it, like any marker.
+      `Ext[T]` fits any type. `use` with a closure exists once for `T
+      is Resource` and once for `T is not Resource`; the other access
+      functions of an `ext` require `T is not Resource`. A generic
+      function that says neither can pass the binding on, not access
+      it. A resource form as a bound implies the marker. The session's
+      reading: an unmarked `T` takes a resource only if it appears in
+      the signature only as the `T` of `Ext[T]`.
+  21. `Hash` is off for resources, which changes ruling 7: the content
+      can't be hashed safely and repeatably. `Show` may be required of
+      a type parameter beside `T is Resource` (Q5).
+  22. An owned resource keeps its exact type; it is not bound or
+      returned as its parent. A borrow of it fits the parent (Q6).
+  23. A `type` alias may name a union with a resource member (Q7).
+  24. A resource that a trap handler binds itself is released in the
+      handler; ruling 19 covers only resources from outside (Q9).
+  25. A refused consume call or move counts as the release for further
+      checking, whichever rule refuses it, so one mistake gives one
+      error (Q11). This reverses the last sentence of §23.3.4 rule 4.
+  26. The message about joining paths names both arms (Q12).
+  Also aligned: §23.8 item 1 (Q1) and the glossary entry.
+- Alternatives: for 20, a permission `T may be Resource`, and `ext` for
+  resources only; for 25, always two errors, or as built.
+- By: maintainer, 2026-12-25 (recorded by the session)
