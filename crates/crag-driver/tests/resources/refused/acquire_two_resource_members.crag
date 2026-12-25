@@ -1,7 +1,7 @@
 // Ruling 5: "An ext initializer with more than one resource member is refused
 // (§23.3.1: "the resource member")." The annotation and the else part do not
 // change the initializer's members. [E0677]
-resource Other(n: Int) is { Closable, Immediate } on Dispose abandonOther
+opaque type Other(n: Int) is { Closable, Immediate } on Dispose abandonOther
 
 fn close(o: Other) -> () | CloseError {
   ()

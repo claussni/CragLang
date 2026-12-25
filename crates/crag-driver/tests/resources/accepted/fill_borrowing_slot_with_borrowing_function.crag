@@ -8,7 +8,7 @@ form Peeky[T] {
   peek(x: T) -> Int
 }
 
-resource Two(n: Int) is { Closable, Peeky, Immediate } on Dispose abandonTwo
+opaque type Two(n: Int) is { Closable, Peeky, Immediate } on Dispose abandonTwo
 
 fn two() -> Two {
   Two(n: 2)
