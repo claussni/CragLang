@@ -192,9 +192,10 @@ resource type and points to its declaration". New bullets:
 
 **Other chapters**
 - §3.11, table: "`Resource` | A resource type (Chapter 23): one that names
-  a resource form, whichever it is, or a union with such a member. Always
-  inferred and never written in the `is` clause of a declaration; required
-  of a type parameter with `where T is Resource`."
+  a resource form, whichever it is, or a union with such a member.
+  Inferred, or asserted with `is Resource`, which is an error only if the
+  type names no resource form; required of a type parameter with `where T
+  is Resource`."
 - §20.8.6: "**Resource hints.** A type that is a resource (Chapter 23)
   shows the inferred marker `Resource` as a hint after its name in the
   declaration. Wherever the name of a resource type appears, in signatures
@@ -508,8 +509,11 @@ others are open. This is right by §4.2 for every marker.
   no known consume function, since a subtype may name another form (§23.2
   rule 2).
 - `is Resource` and `is not Resource` on a declaration are accepted
-  silently today, as any unknown name is (checked). §3.11 forbids them;
-  the code is P2.
+  silently today, as any unknown name is (checked). By ruling 32 a true
+  claim is accepted and changes nothing; only a false one is an error
+  [E0687]: `is Resource` on a type that names no resource form, `is not
+  Resource` on one that does. Rows: both false claims, and accepted `is
+  { Resource, Closable }`, `is not Resource` on a value type.
 
 *What a type parameter stands for.* One query in `resource.rs`,
 `param_kind`, with three answers that every later step uses:
@@ -1015,7 +1019,7 @@ verify with your own `target/debug/crag`.
 | N3 `Ext[Sub]` for `Ext[Res]` | Does not fit | 29 | 2a |
 | N4 The marker required by a generic type | A type with a resource field names a form; the rest is P3 | 27 | 2 |
 | N5 A resource type as a bound | Beside `where T is Resource` | 30 | 2a |
-| N7 Code for a written `is Resource` | Fell away with E0681; the rest is P2 | – | 2a |
+| N7 Code for a written `is Resource` | None for a true claim; E0687 for a false one | 32 | 2a |
 | N8 Release in `atomic` or an update closure | E0665 alone | read from 25 | 6 |
 
 ### New
@@ -1036,14 +1040,8 @@ or" from the first bullet of §23.7. The alternative is a code of its own,
 E0687, for the second bullet; E0683 then keeps anonymous records and type
 arguments. Rows: the E0683 rows of step 2.
 
-**P2. A written `is Resource`.** §3.11: "Always inferred and never written
-in the `is` clause of a declaration". Its code went with E0681 (N7), but
-the sentence is still there, and today the compiler accepts `is Resource`
-and `is not Resource` silently, like any unknown name. The second reads
-like a promise that nothing keeps. *Recommend:* a new code, E0687 (E0688
-if P1 takes that one), for both, in step 2a. Rows: `type X(n: Int) is
-Resource`, the same with `is not Resource`, and `opaque type … is {
-Closable, Resource }`.
+**P2.** Answered by ruling 32: writing out what is inferred is never an
+error; a false claim is E0687 (step 2a).
 
 **P3. Type parameters of a type declaration.** Two parts.
 - §23.1 item 2: "As a type argument only `Ext[T]`, function types and

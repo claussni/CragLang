@@ -454,7 +454,7 @@ A marker is a type constraint with no definition beyond its name. Markers on a v
 | `ThreadUnsafe`, `ThreadSafe`, `ThreadBound` | Thread-safety of foreign libraries (§16.4). |
 | `Errno` | Opt-in `errno` capture for a foreign function (§16.3). |
 | `Storable` | Values can be kept in a store: Solid, not Secret, opaque parts with their own codec (§21.5). Inferred, or asserted with `is Storable`; `is not Storable` keeps a type out of every store. |
-| `Resource` | A resource type (Chapter 23): one that names a resource form, whichever it is, or a union with such a member. Always inferred and never written in the `is` clause of a declaration; required of a type parameter with `where T is Resource`. |
+| `Resource` | A resource type (Chapter 23): one that names a resource form, whichever it is, or a union with such a member. Inferred, or asserted with `is Resource`, which is an error only if the type names no resource form; required of a type parameter with `where T is Resource`. |
 
 A negated marker, `is not F`, forbids a form. The type never fits `F`, defining a function that would make it fit is a compile error in any module, and subtypes inherit the ban. Automatic forms such as `Eq` are switched off the same way. Only declared types can forbid forms; anonymous records cannot.
 

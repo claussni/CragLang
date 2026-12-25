@@ -1136,3 +1136,17 @@ Format:
   the group, or never); a fiber for each handler (rejected: the scope
   would have to wait for it).
 - By: implementer, 2026-12-25
+
+## 2026-12-25: Chapter 23, rulings 31 and 32
+- Context: questions of the plan `resource-declaration` after ruling 27.
+- Decision:
+  31. A type has only the resource forms it names itself. It does not
+      inherit its parent's (§23.2 rules 2 and 3): `close` of the parent
+      `Conn` does not end a `Tls(..Conn)` that names `Transaction`.
+      Replaces rulings 4 and 12 where they speak of parents.
+  32. "Writing out an inferred type is never an error" (the
+      maintainer's words). So `is Resource` may be written where it is
+      true, as `is Solid` may (§3.11, revision 1046). Only a false claim
+      is an error; the session reads the same for `is not Resource`.
+- Alternatives: inheriting forms; refusing a written `is Resource`.
+- By: maintainer, 2026-12-25 (recorded by the session)
