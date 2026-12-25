@@ -343,6 +343,59 @@ fn inputs_are_complete_when_the_parser_wants_nothing_more() {
 }
 
 #[test]
+fn a_resource_declaration_is_a_definition() {
+    // §23.2 rule 2: "`resource` is a contextual keyword, valid only where
+    // a declaration starts (§2.5)". Appendix D.2: `resourceDecl = "pub"?
+    // "resource" name …`, so without a name after it the word is an
+    // ordinary one, and the input an expression.
+    for declaration in [
+        "resource Conn(id: Int) is Closable",
+        "pub resource Conn(id: Int) is Closable",
+        "resource Token is Closable",
+        "resource Box[T](item: T) is Closable",
+    ] {
+        assert!(is_definition(declaration), "{declaration}");
+    }
+    for expression in ["resource", "resource + 1", "resource(1)", "resource.id"] {
+        assert!(!is_definition(expression), "{expression}");
+    }
+}
+
+#[test]
+fn a_resource_is_declared_and_used_at_the_prompt() {
+    // §23.2: "A resource type is declared with `resource` in place of
+    // `type`, and names its form in an `is` clause"; rule 3: "Its module
+    // defines every function of its forms", so `close` is in the same
+    // input. §2.5: elsewhere the word is an ordinary name.
+    let mut r = repl();
+    assert_eq!(eval(&mut r, "import std.resource"), "");
+    assert_eq!(
+        eval(
+            &mut r,
+            "resource Conn(id: Int) is Closable\n\n\
+             fn close(c: Conn) -> () | CloseError { () }"
+        ),
+        ""
+    );
+    assert_eq!(
+        eval(&mut r, "fn open(id: Int) -> Conn { Conn(id: id) }"),
+        ""
+    );
+    assert_eq!(
+        eval(
+            &mut r,
+            "fn idOf(n: Int) -> Int | CloseError {\n  ext c = open(n)\n  \
+             let id = c.use { h -> h.id }\n  let done = c.close()\n  \
+             if done is CloseError { return done }\n  id\n}"
+        ),
+        ""
+    );
+    assert_eq!(eval(&mut r, "idOf(7)"), "7\n");
+    assert_eq!(eval(&mut r, "let resource = 2"), "");
+    assert_eq!(eval(&mut r, "resource + 1"), "3\n");
+}
+
+#[test]
 fn crag_without_arguments_reads_inputs_from_its_input() {
     use std::io::Write;
     use std::process::{Command, Stdio};

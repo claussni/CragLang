@@ -1,0 +1,116 @@
+// Conformance: Specification §23.2, the `resource` declaration.
+
+import conformance.ch23.left.{Handle as LeftHandle, withLeft}
+import conformance.ch23.right.{Handle as RightHandle, withRight}
+import std.resource
+import std.test
+
+fn side(h: LeftHandle) -> Str { "left" }
+
+fn side(h: RightHandle) -> Str { "right" }
+
+fn sideOf(h: LeftHandle | RightHandle) -> Str {
+  case h {
+    l: LeftHandle -> "left"
+    r: RightHandle -> "right"
+  }
+}
+
+resource Outer(n: Int) is Closable
+
+fn read(o: Outer) -> Int { o.n }
+
+fn close(o: Outer) -> () | CloseError {
+  CloseError(message: "outer")
+}
+
+resource Inner(..Outer, m: Int) is Closable
+
+fn inner() -> Inner {
+  Inner(n: 4, m: 5)
+}
+
+fn close(i: Inner) -> () | CloseError {
+  CloseError(message: "inner {i.m}")
+}
+
+fn readInner() -> Int {
+  ext i = inner()
+  let n = i.use { h -> read(h) }
+  case i.close() {
+    _ -> n
+  }
+}
+
+fn closeInner() -> () | CloseError {
+  ext i = inner()
+  i.close()
+}
+
+resource Box[T](item: T) is Closable
+
+fn close[T](b: Box[T]) -> () | CloseError {
+  ()
+}
+
+fn boxed(s: Str) -> Box[Str] {
+  Box(item: s)
+}
+
+fn item(b: Box[Str]) -> Str { b.item }
+
+fn unboxed(s: Str) -> Str | CloseError {
+  ext b = boxed(s)
+  let found = b.use { h -> h.item() }
+  let done = b.close()
+  if done is CloseError { return done }
+  found
+}
+
+type Named(resource: Int)
+
+fn resource(resource: Named) -> Int {
+  resource.resource
+}
+
+fn sum() -> Int {
+  let resource = 1
+  resource + 1
+}
+
+// "A `resource` is opaque". §3.9: "`opaque` implies `distinct`: a type that
+// reveals nothing cannot merge by accident with a same-shaped declaration."
+// Both modules declare `Handle(n: Int)`, which as a `type` would be one type
+// (§3.3: "Type identity is name + fields").
+test "23.2 resources of the same name and fields in two modules stay two types" {
+  assertEqual(withLeft { h -> side(h) }, ["left", "left closed"])
+  assertEqual(withRight { h -> side(h) }, ["right", "right closed"])
+  assertEqual(withLeft { h -> sideOf(h) }, ["left", "left closed"])
+  assertEqual(withRight { h -> sideOf(h) }, ["right", "right closed"])
+}
+
+// "A borrow of it may be given where a parent is expected".
+test "23.2 a borrow of a resource fits its parent" {
+  assertEqual(readInner(), 4)
+}
+
+// "but an owned resource keeps its exact type: it is not bound or returned as
+// its parent, because the parent's consume functions would leave the rest
+// unreleased. Its module defines every function of its forms".
+test "23.2 a resource with a parent is released by its own consume function" {
+  assertEqual(closeInner(), CloseError(message: "inner 5"))
+}
+
+// "The form's type argument is inferred from the declaring type, as the one of
+// `Dispose[T]` is (§11.4)". Appendix D.2: `"resource" name typeParams?`.
+test "23.2 a resource has type parameters" {
+  assertEqual(unboxed("a"), "a")
+}
+
+// "Contextual keywords, such as consume in a form body, resource where a
+// declaration starts or from after embed, are reserved only in their
+// position".
+test "2.5 resource is an ordinary name away from the start of a declaration" {
+  assertEqual(resource(Named(resource: 3)), 3)
+  assertEqual(sum(), 2)
+}

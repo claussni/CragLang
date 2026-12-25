@@ -332,6 +332,104 @@ fn declarations() {
 }
 
 #[test]
+fn a_resource_declaration_has_its_own_node() {
+    // Appendix D.2: `resourceDecl = "pub"? "resource" name typeParams?
+    // ("(" fields? ")")? clauses`, and `typeDecl` with the same type
+    // parameters, fields and clauses. So each program has the tree of the
+    // `type` declaration of the same text, under its own node.
+    let decl = |text: &str| {
+        let (root, errors) = parse_text(text);
+        assert_eq!(errors, [], "{text}");
+        let mut declarations = root.children();
+        let first = declarations.next().unwrap();
+        assert!(declarations.next().is_none(), "{text}");
+        sexp(&first)
+    };
+    assert_eq!(
+        decl("pub resource Conn(id: Int)"),
+        "(ResourceDecl pub resource Conn (FieldList ( (Field id : (NamedType Int)) )))"
+    );
+    for (public, rest) in [
+        ("", "Token"),
+        ("", "Token()"),
+        ("", "Token is Closable"),
+        ("pub ", "Conn(id: Int, port: Int = 80) is Closable"),
+        ("", "Box[T](item: T) is Closable"),
+        ("", "Pool[T: Closable](size: Int) is Closable"),
+        ("pub ", "TlsConn(..Conn, session: Int) is Closable"),
+        (
+            "pub ",
+            "File(handle: Int) is { Closable, Immediate } on Dispose abandonFile",
+        ),
+        (
+            "",
+            "Db[T](handle: T)\n  where Show[T]\n  is { Closable\n    Immediate }\n  \
+             where { handle > 0 }\n  on Dispose { d -> free(d) }",
+        ),
+    ] {
+        let as_type = decl(&format!("{public}type {rest}"));
+        let expected = as_type
+            .replacen("(TypeDecl ", "(ResourceDecl ", 1)
+            .replacen(" type ", " resource ", 1);
+        assert_eq!(decl(&format!("{public}resource {rest}")), expected);
+    }
+}
+
+#[test]
+fn resource_is_a_name_where_no_declaration_starts() {
+    // §23.2 rule 2: "`resource` is a contextual keyword, valid only where
+    // a declaration starts (§2.5)." §2.5: "Contextual keywords … are
+    // reserved only in their position". Each program names something
+    // `resource`, also at the start of a line, and the last begins a
+    // declaration with the word as well.
+    for text in [
+        "type Failed(\n  resource: Str,\n  error: Int\n)",
+        "form Holding[T] {\n  resource(x: T) -> Str\n}",
+        "fn resource(\n  resource: Int\n) -> Int {\n  resource\n}",
+        "let resource = 1",
+        "fn f() {\n  let resource = 1\n  resource + 1\n  resource(resource: 2)\n  \
+         resource.resource\n}",
+        "fn f() {\n  var resource = 1\n  resource = 2\n}",
+    ] {
+        let (root, errors) = parse_text(text);
+        assert_eq!(errors, [], "{text}");
+        assert!(!sexp(&root).contains("(ResourceDecl "), "{text}");
+    }
+    let (root, errors) = parse_text(
+        "resource Conn(resource: Int) is Closable\n\nfn resource(c: Conn) -> Int { c.resource }",
+    );
+    assert_eq!(errors, []);
+    let kinds: Vec<String> = root.children().map(|n| format!("{:?}", n.kind())).collect();
+    assert_eq!(kinds, ["ResourceDecl", "FnDecl"]);
+}
+
+#[test]
+fn a_broken_resource_declaration_leaves_the_next_one_alone() {
+    // Appendix D.2: `resourceDecl = "pub"? "resource" name typeParams?
+    // ("(" fields? ")")? clauses` has no `= type` form, unlike `typeBody`,
+    // and needs a name.
+    for text in [
+        "resource Conn = Int",
+        "resource (n: Int) is Closable",
+        "pub resource",
+        "resource Conn(n: ) is Closable",
+    ] {
+        let (root, found) = parse_text(&format!("{text}\nfn g() {{}}"));
+        assert!(!found.is_empty(), "{text}: accepted");
+        let last = root.children().last().unwrap();
+        assert_eq!(
+            sexp(&last),
+            "(FnDecl fn g (ParamList ( )) (Block { }))",
+            "{text}"
+        );
+    }
+    // What is there of the declaration is still a resource.
+    let (root, _) = parse_text("resource Conn(n: ) is Closable\nfn g() {}");
+    let first = root.children().next().unwrap();
+    assert_eq!(format!("{:?}", first.kind()), "ResourceDecl");
+}
+
+#[test]
 fn patterns() {
     assert_eq!(
         expr("case s { Circle(r:) | Square(side: _) -> 1\n n: Int -> 2\n [a, ..] -> 3 }"),

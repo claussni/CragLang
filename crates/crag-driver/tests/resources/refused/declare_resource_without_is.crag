@@ -1,0 +1,4 @@
+// §23.2 rule 2: "A resource declaration names at least one resource form in
+// its is clause, and only a resource declaration may name one." §23.7:
+// "a resource that names none". [E0681]
+resource Bare(n: Int)

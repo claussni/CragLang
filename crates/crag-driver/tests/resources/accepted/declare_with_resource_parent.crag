@@ -1,0 +1,20 @@
+// §23.2 rule 3: "Its parents, if any, are resource types. A borrow of it may be
+// given where a parent is expected". `Sub` names its own form (rule 2) and has
+// its own `close`; the borrow goes to `read`, which takes a `Res`.
+resource Sub(..Res, m: Int) is Closable
+
+fn sub() -> Sub {
+  Sub(n: 1, m: 2)
+}
+
+fn close(s: Sub) -> () | CloseError {
+  ()
+}
+
+fn f() -> Int | CloseError {
+  ext s = sub()
+  let n = s.use { h -> read(h) }
+  let done = s.close()
+  if done is CloseError { return done }
+  n
+}

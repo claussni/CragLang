@@ -16,11 +16,13 @@
 
 //! Linear resources: resource forms, `ext`-owned resources and their
 //! release (Specification Chapter 23, the part `Store` needs; plan
-//! `resource-forms`). The codes E0660–E0680 are those of the decisions
+//! `resource-forms`), and the `resource` declaration (plan
+//! `resource-declaration`). The codes E0660–E0680 are those of the decisions
 //! "Diagnostic codes of Chapter 23", "Diagnostic codes of Chapter 23:
 //! the rulings", "Diagnostic codes of Chapter 23: rulings 10 to 12" and
 //! "Diagnostic codes of Chapter 23: ruling 14" in
-//! `docs/agents/decisions.md`.
+//! `docs/agents/decisions.md`; E0681 and E0682, and the retirement of
+//! E0669, are those of the plan `resource-declaration` ("Diagnostics").
 //!
 //! `tests/resources/` is the must-refuse table: one small program per
 //! file, after the shared resource type `RES`, in two groups. The
@@ -223,9 +225,9 @@ fn consume_is_a_keyword_only_before_a_form_function() {
 
 #[test]
 fn a_type_that_only_defines_close_is_no_resource() {
-    // §23.2 rule 2: "A resource form is nominal. A type fits it only by
-    // declaring it with `is`; defining the functions is not enough."
-    // §23.1 item 4: "Types that do not opt in are unchanged."
+    // §23.2 rule 2: "Defining the functions of a form is not enough, so a
+    // type that happens to have a function named `close` does not become
+    // a resource." §23.1 item 6: "Value types are unchanged."
     let source = "import std.resource\n\nopaque type Plain(n: Int)\n\n\
                   fn close(p: Plain) -> () | CloseError {\n  ()\n}\n\n\
                   fn f() -> Int {\n  let p = Plain(n: 1)\n  let done = p.close()\n  p.n\n}\n";
@@ -568,21 +570,73 @@ fn a_release_of_a_borrow_is_e0666() {
 // ---- §23.2: resource forms and types ----
 
 #[test]
-fn a_resource_type_that_is_not_nominal_is_e0669() {
-    // §23.2 rule 3: "A type that declares a resource form … must be
-    // `opaque` or `distinct`, since a resource type with structural
-    // identity could merge with a same-shaped declaration." §23.7: "a
-    // resource type that is neither `opaque` nor `distinct`".
+fn a_type_that_names_a_resource_form_is_e0681() {
+    // §23.2 rule 2: "A `resource` declaration names at least one resource
+    // form in its `is` clause, and only a `resource` declaration may name
+    // one." §23.7: "Each violation is a compile error that names the
+    // resource"; "A `type` that names a resource form".
     let source = "import std.resource\n\ntype Plain(n: Int) is Closable\n\n\
                   fn close(p: Plain) -> () | CloseError {\n  ()\n}\n";
-    refused("structural", source, "E0669");
+    let message = refused("type-with-form", source, "E0681");
+    assert!(message.contains("Plain"), "{message}");
+}
+
+#[test]
+fn resource_is_a_keyword_only_where_a_declaration_starts() {
+    // §23.2 rule 2: "`resource` is a contextual keyword, valid only where
+    // a declaration starts (§2.5)." §2.5: "Contextual keywords, such as
+    // consume in a form body, resource where a declaration starts …, are
+    // reserved only in their position". So it names a field, a function
+    // of a form, a function, a parameter, a named argument and bindings,
+    // also where one of these names begins a line.
+    let source = "type Failed(\n  resource: Str,\n  n: Int,\n)\n\n\
+                  form Holding[T] {\n  resource(x: T) -> Str\n}\n\n\
+                  fn resource(\n  resource: Failed,\n) -> Str {\n  resource.resource\n}\n\n\
+                  fn f() -> Str {\n  let failed = Failed(resource: \"a\", n: 1)\n  \
+                  resource(resource: failed)\n}\n\n\
+                  fn g() -> Int {\n  let resource = 1\n  resource + 1\n}\n\n\
+                  fn h() -> Int {\n  var resource = 1\n  resource = 2\n  resource\n}\n";
+    assert_eq!(diagnose("resource-name", source), []);
+}
+
+#[test]
+fn only_its_own_module_constructs_a_resource_or_reads_its_fields() {
+    // §23.2 rule 3: "A `resource` is opaque: only its own module can
+    // construct it or read its fields." Neither the specification nor the
+    // plan names a code, so any error but one of parsing or of an import
+    // is taken. The first program is the measure: without the
+    // construction and the field read, the module checks clean.
+    let refused_in = |name: &str, body: &str| {
+        let app = format!("import std.resource\nimport demo.lib\n\n{body}");
+        diagnose_modules(name, &[("lib.crag", LIB), ("app.crag", &app)])
+    };
+    let found = refused_in(
+        "outside-borrow",
+        "fn peek(r: Res) -> Int {\n  r.read()\n}\n",
+    );
+    assert_eq!(found, []);
+    let cases = [
+        ("construct", "fn mine() -> Res {\n  Res(n: 2)\n}\n"),
+        ("field", "fn peek(r: Res) -> Int {\n  r.n\n}\n"),
+    ];
+    let mut accepted = Vec::new();
+    for (name, body) in cases {
+        let found = refused_in(&format!("outside-{name}"), body);
+        for other in ["E0001", "E0101"] {
+            assert!(!codes(&found).contains(&other), "{name}: {found:?}");
+        }
+        if found.is_empty() {
+            accepted.push(name);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
 }
 
 #[test]
 fn a_resource_type_without_its_forms_functions_is_e0668() {
-    // §23.2 rule 3: "A type that declares a resource form must define
-    // every function of the form in its own module". §23.7: "a type that
-    // declares one without defining all its functions".
+    // §23.2 rule 3: "Its module defines every function of its forms".
+    // §23.7: "a `resource` … that does not define all functions of its
+    // forms".
     let source = "import std.resource\n\nresource Unclosed(n: Int) is Closable\n";
     refused("no-close", source, "E0668");
 }
@@ -868,11 +922,11 @@ fn a_closure_that_captures_the_binding_is_called_before_the_release() {
 #[test]
 fn a_type_whose_parent_is_a_resource_type_is_a_resource_type() {
     // §23.1 item 1: "A `let`, `var` or `ref` binding of a resource type
-    // is a compile error". Ruling 4: "A type whose parent is a resource
-    // type is a resource type, with its parent's resource forms." `Sub`
-    // declares no form itself; its parent `Res` declares `Closable`.
-    // As in `let r = fresh()` above, the test asks only for E0660.
-    let body = "resource Sub(..Res, m: Int)\n\n\
+    // is a compile error". §23.2 rule 3: "Its parents, if any, are
+    // resource types", and "Its module defines every function of its
+    // forms", so `Sub` names its own form and has its own `close`. As in `let r = fresh()` above, the test asks only for E0660.
+    let body = "resource Sub(..Res, m: Int) is Closable\n\n\
+                fn close(s: Sub) -> () | CloseError {\n  ()\n}\n\n\
                 fn sub() -> Sub {\n  Sub(n: 1, m: 2)\n}\n\n\
                 fn f() -> Int {\n  let s = sub()\n  0\n}\n";
     let message = refused_with_res("subtype-let", body, "E0660");
@@ -1453,7 +1507,8 @@ fn a_resource_type_in_a_parent_cycle_is_refused() {
             "through-another",
             "import std.resource\n\n\
              resource Ping(..Pong, n: Int) is { Closable, Immediate } on Dispose abandonPing\n\n\
-             resource Pong(..Ping, m: Int)\n\n\
+             resource Pong(..Ping, m: Int) is Closable\n\n\
+             fn close(p: Pong) -> () | CloseError {\n  ()\n}\n\n\
              fn close(p: Ping) -> () | CloseError {\n  ()\n}\n\n\
              fn abandonPing(p: Ping) -> () {}\n",
         ),
@@ -1657,9 +1712,9 @@ fn stated_codes(rule: &str) -> Vec<&str> {
     stated
 }
 
-/// A code of Chapter 23: E0660 to E0680.
+/// A code of Chapter 23: E0660 to E0682, but for E0669, which is retired.
 fn of_chapter_23(code: &str) -> bool {
-    is_code(code) && ("E0660"..="E0680").contains(&code)
+    is_code(code) && ("E0660"..="E0682").contains(&code) && code != "E0669"
 }
 
 /// The codes of other chapters that a rule of the table may state: a

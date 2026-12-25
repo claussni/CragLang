@@ -1,0 +1,26 @@
+// Appendix D.2: `resourceDecl = "pub"? "resource" name typeParams? ("(" fields?
+// ")")? clauses`. §23.2: "The form's type argument is inferred from the
+// declaring type, as the one of Dispose[T] is (§11.4)".
+resource Box[T](item: T) is { Closable, Immediate } on Dispose abandonBox
+
+fn close[T](b: Box[T]) -> () | CloseError {
+  ()
+}
+
+fn abandonBox[T](b: Box[T]) -> () {}
+
+fn boxed() -> Box[Int] {
+  Box(item: 1)
+}
+
+fn item(b: Box[Int]) -> Int {
+  b.item
+}
+
+fn f() -> Int | CloseError {
+  ext b = boxed()
+  let n = b.use { h -> h.item() }
+  let done = b.close()
+  if done is CloseError { return done }
+  n
+}

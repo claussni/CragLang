@@ -1,0 +1,11 @@
+// §23.2 rule 3: "Its module defines every function of its forms". `Two` has the
+// function of `Closable`, but not the one of `Tagged`. [E0668]
+form Tagged[T] {
+  consume drop(x: T) -> ()
+}
+
+resource Two(n: Int) is { Closable, Tagged }
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}

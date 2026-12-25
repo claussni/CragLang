@@ -131,6 +131,30 @@ fn type_clauses_go_on_their_own_lines_when_long() {
 }
 
 #[test]
+fn a_resource_declaration_is_laid_out_like_a_type() {
+    // §20.9: "a construct is broken only when it does not fit"; "the
+    // clauses of a type declaration (`is`, `where`, `on`) go on their own
+    // indented lines". §23.2 writes the first declaration on one line.
+    check(
+        "pub  resource File( handle:RuntimeFile )is {Closable,Immediate} on Dispose   abandonFile\n",
+        "pub resource File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile\n",
+    );
+    check(
+        "resource Box[T]( item:T )is Closable\nresource Token is Closable\n",
+        "resource Box[T](item: T) is Closable\nresource Token is Closable\n",
+    );
+    check(
+        "pub resource Session(..Connection, token: SessionToken) is { Closable, Immediate } on Dispose abandonSession\n",
+        "pub resource Session(..Connection, token: SessionToken)\n  is { Closable, Immediate }\n  on Dispose abandonSession\n",
+    );
+    // Away from the start of a declaration it is a name (§2.5).
+    check(
+        "fn resource( resource:Int )->Int{ resource+1 }\n",
+        "fn resource(resource: Int) -> Int { resource + 1 }\n",
+    );
+}
+
+#[test]
 fn imports_are_grouped_and_sorted() {
     check(
         "import geo.shape\nimport http.client\nimport std.time\nimport std.coll.{Map, List}\n\nfn f() { 1 }\n",

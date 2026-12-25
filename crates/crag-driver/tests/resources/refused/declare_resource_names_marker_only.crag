@@ -1,0 +1,4 @@
+// §23.2 rule 2: "A resource declaration names at least one resource form in
+// its is clause, and only a resource declaration may name one."
+// `Immediate` is a marker (Appendix B.3), no form. [E0681]
+resource Bare(n: Int) is Immediate

@@ -1,0 +1,4 @@
+// §23.2 rule 2: "A resource declaration names at least one resource form in
+// its is clause, and only a resource declaration may name one." A
+// resource parent does not name one for it. [E0681]
+resource Sub(..Res, m: Int)

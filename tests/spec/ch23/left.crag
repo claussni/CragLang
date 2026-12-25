@@ -1,0 +1,24 @@
+// Conformance: one of two modules that declare a resource of the same name
+// and the same fields (§23.2 rule 3); see `declaration.crag`.
+
+import std.resource
+
+pub resource Handle(n: Int) is Closable
+
+fn open(n: Int) -> Handle {
+  Handle(n: n)
+}
+
+pub fn close(h: Handle) -> () | CloseError {
+  CloseError(message: "left closed")
+}
+
+// What `body` makes of a borrow, and what the release says.
+pub fn withLeft(body: (Handle) -> Str) -> List[Str] {
+  ext h = open(1)
+  let said = h.use { b -> body(b) }
+  case h.close() {
+    e: CloseError -> [said, e.message]
+    _ -> [said]
+  }
+}

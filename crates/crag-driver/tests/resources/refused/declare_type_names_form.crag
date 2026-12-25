@@ -1,0 +1,7 @@
+// §23.2 rule 2: "A resource declaration names at least one resource form in
+// its is clause, and only a resource declaration may name one." [E0681]
+type Loose(n: Int) is Closable
+
+fn close(l: Loose) -> () | CloseError {
+  ()
+}

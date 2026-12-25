@@ -1,0 +1,14 @@
+// Appendix D.2: `resourceDecl = "pub"? "resource" name typeParams? ("(" fields?
+// ")")? clauses // always opaque; its isClause names a resource form, §23.2`.
+// The field list is optional and may be empty.
+resource Token is Closable
+
+fn close(t: Token) -> () | CloseError {
+  ()
+}
+
+pub resource Ticket() is Closable
+
+pub fn close(t: Ticket) -> () | CloseError {
+  ()
+}
