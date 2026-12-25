@@ -50,7 +50,7 @@ import std.resource
 
 type MakeError(..Error, n: Int)
 
-opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
+resource Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
 
 fn make(n: Int) -> Res | MakeError {
   if n < 0 { return MakeError(n: n) }
@@ -583,7 +583,7 @@ fn a_resource_type_without_its_forms_functions_is_e0668() {
     // §23.2 rule 3: "A type that declares a resource form must define
     // every function of the form in its own module". §23.7: "a type that
     // declares one without defining all its functions".
-    let source = "import std.resource\n\nopaque type Unclosed(n: Int) is Closable\n";
+    let source = "import std.resource\n\nresource Unclosed(n: Int) is Closable\n";
     refused("no-close", source, "E0668");
 }
 
@@ -626,7 +626,7 @@ fn a_resource_type_is_never_solid() {
     // `Storable` (Chapter 21)". E0607 is "A type that must be Solid and
     // is not". The type has no `on Dispose` handler, which alone would
     // keep it from being Solid (§3.11).
-    let source = "import std.resource\n\nopaque type Bare(n: Int) is { Closable, Solid }\n\n\
+    let source = "import std.resource\n\nresource Bare(n: Int) is { Closable, Solid }\n\n\
                   fn close(b: Bare) -> () | CloseError {\n  ()\n}\n";
     refused("solid", source, "E0607");
 }
@@ -872,7 +872,7 @@ fn a_type_whose_parent_is_a_resource_type_is_a_resource_type() {
     // type is a resource type, with its parent's resource forms." `Sub`
     // declares no form itself; its parent `Res` declares `Closable`.
     // As in `let r = fresh()` above, the test asks only for E0660.
-    let body = "opaque type Sub(..Res, m: Int)\n\n\
+    let body = "resource Sub(..Res, m: Int)\n\n\
                 fn sub() -> Sub {\n  Sub(n: 1, m: 2)\n}\n\n\
                 fn f() -> Int {\n  let s = sub()\n  0\n}\n";
     let message = refused_with_res("subtype-let", body, "E0660");
@@ -885,7 +885,7 @@ fn an_ext_initializer_with_two_resource_members_is_e0677() {
     // member"; "its implicit pattern is the resource member". Ruling 5:
     // "An `ext` initializer with more than one resource member is
     // refused (§23.3.1: \"the resource member\")."
-    let body = "opaque type Other(n: Int) is { Closable, Immediate } on Dispose abandonOther\n\n\
+    let body = "resource Other(n: Int) is { Closable, Immediate } on Dispose abandonOther\n\n\
                 fn close(o: Other) -> () | CloseError {\n  ()\n}\n\n\
                 fn abandonOther(o: Other) -> () {}\n\n\
                 fn either(n: Int) -> Res | Other {\n  \
@@ -905,7 +905,7 @@ fn a_consume_function_cannot_release_its_parameter_either() {
     for (name, call) in [("method", "t.abort()"), ("plain", "abort(t)")] {
         let source = format!(
             "form Transaction[T] {{\n  consume commit(t: T) -> ()\n  consume abort(t: T) -> ()\n}}\n\n\
-             opaque type Tx(n: Int) is {{ Transaction, Immediate }} on Dispose dropTx\n\n\
+             resource Tx(n: Int) is {{ Transaction, Immediate }} on Dispose dropTx\n\n\
              fn abort(t: Tx) -> () {{\n  ()\n}}\n\n\
              fn commit(t: Tx) -> () {{\n  {call}\n}}\n\n\
              fn dropTx(t: Tx) -> () {{}}\n"
@@ -962,10 +962,10 @@ fn a_resource_type_with_a_parent_that_is_no_resource_type_is_e0678() {
     ];
     for (name, before, fields) in cases {
         let declared = format!(
-            "{before}opaque type Res({fields}) is {{ Closable, Immediate }} on Dispose abandonRes"
+            "{before}resource Res({fields}) is {{ Closable, Immediate }} on Dispose abandonRes"
         );
         let source = RES.replace(
-            "opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes",
+            "resource Res(n: Int) is { Closable, Immediate } on Dispose abandonRes",
             &declared,
         );
         assert!(source.contains(&declared), "{name}");
@@ -1240,7 +1240,7 @@ fn use_with_a_named_closure_runs_the_closure_on_the_value() {
 const LIB: &str = r#"import std.io
 import std.resource
 
-pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
+pub resource Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
 
 pub fn fresh() -> Res {
   Res(n: 1)
@@ -1445,15 +1445,15 @@ fn a_resource_type_in_a_parent_cycle_is_refused() {
         (
             "itself",
             "import std.resource\n\n\
-             opaque type Loop(..Loop, n: Int) is { Closable, Immediate } on Dispose abandonLoop\n\n\
+             resource Loop(..Loop, n: Int) is { Closable, Immediate } on Dispose abandonLoop\n\n\
              fn close(l: Loop) -> () | CloseError {\n  ()\n}\n\n\
              fn abandonLoop(l: Loop) -> () {}\n",
         ),
         (
             "through-another",
             "import std.resource\n\n\
-             opaque type Ping(..Pong, n: Int) is { Closable, Immediate } on Dispose abandonPing\n\n\
-             opaque type Pong(..Ping, m: Int)\n\n\
+             resource Ping(..Pong, n: Int) is { Closable, Immediate } on Dispose abandonPing\n\n\
+             resource Pong(..Ping, m: Int)\n\n\
              fn close(p: Ping) -> () | CloseError {\n  ()\n}\n\n\
              fn abandonPing(p: Ping) -> () {}\n",
         ),
@@ -1555,7 +1555,7 @@ fn a_resource_binding_at_the_prompt_is_accepted_without_a_release() {
     // input uses `r` here.
     common::watchdog(900, "the resource checks hung");
     let module = "import std.resource\n\n\
-                  pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
+                  pub resource Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
                   pub fn fresh() -> Res {\n  Res(n: 1)\n}\n\n\
                   pub fn read(r: Res) -> Int {\n  r.n\n}\n\n\
                   pub fn close(r: Res) -> () | CloseError {\n  ()\n}\n\n\
@@ -1585,7 +1585,7 @@ fn a_function_defined_at_the_prompt_must_release_its_resource() {
     // The message … lists the consume functions that would end it."
     common::watchdog(900, "the resource checks hung");
     let module = "import std.resource\n\n\
-                  pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
+                  pub resource Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
                   pub fn fresh() -> Res {\n  Res(n: 1)\n}\n\n\
                   pub fn close(r: Res) -> () | CloseError {\n  ()\n}\n\n\
                   fn abandonRes(r: Res) -> () {}\n";

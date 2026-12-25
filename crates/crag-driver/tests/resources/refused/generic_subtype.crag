@@ -3,7 +3,7 @@
 // Pool[T: Closable], §23.5.3)".
 // Ruling 4: "A type whose parent is a resource type is a resource type, with
 // its parent's resource forms." The `T` of `tally` takes `Sub`. [E0676]
-opaque type Sub(..Res, m: Int)
+resource Sub(..Res, m: Int)
 
 fn tally[T](x: T) -> Int {
   1

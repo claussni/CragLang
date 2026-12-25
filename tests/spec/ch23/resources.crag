@@ -8,7 +8,7 @@ import std.test
 type MakeError(..Error, n: Int)
 type Odd
 
-opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
+resource Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
 
 // The acquirer: a negative number gives no resource.
 fn make(n: Int) -> Res | MakeError {

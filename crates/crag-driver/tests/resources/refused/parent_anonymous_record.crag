@@ -1,7 +1,7 @@
 // Ruling 10: "A resource type has only resource types as parents: declaring
 // one with a parent that is not a resource type is an error." §3.8: "anonymous
 // parent structure also works", so `(n: Int)` is the parent. [E0678]
-opaque type Kid(..(n: Int), m: Int) is { Closable, Immediate } on Dispose abandonKid
+resource Kid(..(n: Int), m: Int) is { Closable, Immediate } on Dispose abandonKid
 
 fn close(k: Kid) -> () | CloseError {
   ()

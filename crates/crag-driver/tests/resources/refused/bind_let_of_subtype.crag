@@ -4,7 +4,7 @@
 // One statement, one error (decision "How resource forms are built", item 5:
 // "a let, var or ref of a resource type reports E0660 and no E0662 for its
 // value"). [E0660]
-opaque type Sub(..Res, m: Int)
+resource Sub(..Res, m: Int)
 
 fn sub() -> Sub {
   Sub(n: 1, m: 2)

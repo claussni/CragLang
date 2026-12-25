@@ -11,7 +11,7 @@ form Peeky[T] {
   close(x: T) -> () | CloseError
 }
 
-opaque type Two(n: Int) is { Closable, Peeky, Immediate } on Dispose abandonTwo
+resource Two(n: Int) is { Closable, Peeky, Immediate } on Dispose abandonTwo
 
 fn two() -> Two {
   Two(n: 2)

@@ -5,7 +5,7 @@ form Tagged[T] {
   consume drop(x: T) -> ()
 }
 
-opaque type Two(n: Int) is { Closable, Tagged, Immediate } on Dispose abandonTwo
+resource Two(n: Int) is { Closable, Tagged, Immediate } on Dispose abandonTwo
 
 fn two() -> Two {
   Two(n: 2)

@@ -6,7 +6,7 @@ form Transaction[T] {
   consume abort(t: T) -> ()
 }
 
-opaque type Tx(n: Int) is { Transaction, Immediate } on Dispose dropTx
+resource Tx(n: Int) is { Transaction, Immediate } on Dispose dropTx
 
 fn begin() -> Tx {
   Tx(n: 1)
