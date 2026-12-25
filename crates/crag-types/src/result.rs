@@ -725,6 +725,16 @@ pub enum ErrorKind<'db> {
         found: Ty<'db>,
         expected: Ty<'db>,
     },
+    /// A type that holds a resource, as its parent or in a field, and
+    /// names no resource form (§23.1 item 2, §23.5.4).
+    ResourceInValueType {
+        ty: Ty<'db>,
+        /// The field, or none for the parent.
+        field: Option<Name<'db>>,
+        resource: Ty<'db>,
+        /// Whether the type is `opaque` or `distinct`, as it must be too.
+        nominal: bool,
+    },
     /// A resource type declared with a parent that is no resource type
     /// (ruling 10 of 2026-12-23).
     ResourceParent {
@@ -863,6 +873,7 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::ExtInitializerResources { .. } => crag_diag::EXT_INITIALIZER_RESOURCES,
             ErrorKind::ResourceWidened { .. } => crag_diag::RESOURCE_ESCAPE,
             ErrorKind::ResourceParent { .. } => crag_diag::RESOURCE_PARENT,
+            ErrorKind::ResourceInValueType { .. } => crag_diag::RESOURCE_IN_VALUE_TYPE,
             ErrorKind::Unsupported { .. } => crag_diag::UNSUPPORTED,
         }
     }
@@ -1473,6 +1484,27 @@ impl<'db> ErrorKind<'db> {
                      resource type: as a plain value it would outlive its call",
                     ty.display(db),
                     expected.display(db)
+                )
+            }
+            ErrorKind::ResourceInValueType {
+                ty,
+                field,
+                resource,
+                nominal,
+            } => {
+                let holds = match field {
+                    Some(field) => format!("the field `{}`, which holds", name(field)),
+                    None => "as its parent".into(),
+                };
+                let must = match nominal {
+                    true => "name",
+                    false => "be `opaque` or `distinct` and name",
+                };
+                format!(
+                    "{} has {holds} the resource type {}, so it is a resource type itself and \
+                     must {must} a resource form, as `is Closable`",
+                    ty.display(db),
+                    resource.display(db)
                 )
             }
             ErrorKind::ResourceParent { ty, parent } => format!(

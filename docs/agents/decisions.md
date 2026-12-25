@@ -1169,3 +1169,32 @@ Format:
     `ext` today; no sentence settles it.
 - Alternatives: for 33, deriving it by way of the parent's `close`.
 - By: maintainer, 2026-12-25 (33; recorded by the session)
+
+## 2026-12-25: Building step 2 of resource-declaration (structure)
+- Context: plan `resource-declaration`, step 2; §23.1 item 2, §23.2
+  rules 2 and 3, §23.5.3, §23.5.4; rulings 27, 31 and 33.
+- Decision:
+  1. E0683 ResourceInValueType is reported by `resource::resource_errors`
+     at the written type of the parent, or of the first field that holds a
+     resource. The type is then no resource type for the rest of the
+     compiler, so nothing follows for its values. A type that spreads such
+     a type gets no error of its own while the parent is wrong, neither
+     E0678 nor E0683.
+  2. A conditioned alias of a resource type (`type Small = Res where …`)
+     is a subtype of its target (§3.10.1), so it holds the resource as a
+     parent does: E0683. A plain alias is another name and holds nothing.
+  3. A type has only the forms it names (`resource_forms`). A call on a
+     binding counts as a release only when the consume function is one of
+     the binding's own type (`Infer::ends`), also where the parent's fits
+     by subtyping.
+  4. The function of a generic resource type is matched with
+     `generic::bind`. Whether it takes every instance is asked at the
+     declaration only (`generic::bounds_follow`): each requirement of the
+     function on the type's parameters must be one the type makes itself.
+     Fitting the bounds is not enough there, since a derived form such as
+     `Ordered` counts as fitted for a type parameter that says nothing.
+- Alternatives: 1: treating the type as a resource type without
+  functions (rejected: every binding of it would be E0663 as well). 4:
+  `generic::instantiate` with the type as the caller (rejected: it
+  accepts `close[T: Ordered]` for an unbounded `Box[T]`).
+- By: implementer, 2026-12-25

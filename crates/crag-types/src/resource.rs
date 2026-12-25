@@ -33,8 +33,9 @@
 //!
 //! A type parameter that a resource form bounds counts as a resource
 //! type inside its function, and no other type parameter of a function
-//! takes one; a type whose parent is a resource type is one (the rulings
-//! of 2026-12-23 in `docs/agents/decisions.md`).
+//! takes one (the rulings of 2026-12-23 in `docs/agents/decisions.md`).
+//! A type whose parent or field is a resource type names a form of its
+//! own, and has no other (§23.5.4; ruling 31 of 2026-12-25).
 //!
 //! What the walk does not follow is closed by what a resource type may
 //! take part in (rulings 10 to 12 there): it has only resource types as
@@ -56,14 +57,15 @@ use std::collections::{HashMap, HashSet};
 use crag_db::Db;
 use crag_hir::{
     BindingId, BindingKind, Body, Expr, ExprId, FieldArg, ItemId, ItemKind, ModuleId, Name, Owner,
-    Program, Resolution, Stmt, StrPart, hir_body, item_tree, module_scope, type_identity,
+    Program, Resolution, Stmt, StrPart, TypeRefId, hir_body, item_tree, module_scope, type_identity,
 };
 
-use crate::def::{signature, type_def, type_header, type_parent};
+use crate::def::{TypeDefKind, signature, type_def, type_header};
 use crate::effect::ext_access;
 use crate::escape::{EscapeLevel, Escapes};
 use crate::generic::{
-    Filling, FitError, FormBound, bounds, form_def, mentions_any, slots, type_param_names,
+    Filling, FitError, FormBound, bind, bounds, bounds_follow, form_def, mentions_any, slots,
+    type_param_names,
 };
 use crate::handler::{HandlerCode, declaring, dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
@@ -80,9 +82,13 @@ pub fn resource_form<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) 
         .is_some_and(|f| f.slots.iter().any(|s| s.consume))
 }
 
-/// The resource forms a type declares in its own `is` clause (§23.2 rule
-/// 2): defining the functions is not enough.
-fn declared_forms<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<ItemId<'db>> {
+/// The resource forms a type names in its own `is` clause, which make it
+/// a resource type (§23.2 rule 2): defining the functions is not enough,
+/// and the forms of a parent are the parent's, since its consume
+/// functions would leave the rest unreleased (§23.2 rule 3; ruling 31 of
+/// 2026-12-25).
+#[crag_db::tracked(returns(ref))]
+fn resource_forms<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<ItemId<'db>> {
     if *item.kind(db) != ItemKind::Type {
         return Vec::new();
     }
@@ -99,48 +105,6 @@ fn declared_forms<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> 
             _ => None,
         })
         .collect()
-}
-
-/// The resource forms that make a declared type a resource type: those
-/// of its own `is` clause (§23.2 rule 2), and those of its parents, since
-/// a type whose parent is a resource type is one (ruling 4 of
-/// 2026-12-23).
-///
-/// Subtyping asks, also while the parent of a type is lowered: a type
-/// whose parent refers back to it has no forms by that parent.
-#[crag_db::tracked(returns(ref), cycle_result = resource_forms_cycle)]
-pub(crate) fn resource_forms<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    item: ItemId<'db>,
-) -> Vec<ItemId<'db>> {
-    let mut forms = Vec::new();
-    let mut seen = vec![item];
-    let mut next = Some(item);
-    while let Some(item) = next {
-        for form in declared_forms(db, program, item) {
-            if !forms.contains(&form) {
-                forms.push(form);
-            }
-        }
-        next = match type_parent(db, program, item).map(|p| p.kind(db)) {
-            Some(TyKind::Named(parent, _)) if !seen.contains(parent) => {
-                seen.push(*parent);
-                Some(*parent)
-            }
-            _ => None,
-        };
-    }
-    forms
-}
-
-fn resource_forms_cycle<'db>(
-    _db: &'db dyn Db,
-    _id: crag_db::Id,
-    _program: Program,
-    _item: ItemId<'db>,
-) -> Vec<ItemId<'db>> {
-    Vec::new()
 }
 
 /// The resource forms that bound a type parameter, by its index, which
@@ -191,10 +155,10 @@ fn forms_of<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Vec<ItemId<'
     }
 }
 
-/// Whether a type fits a resource form: it declares the form with `is`,
-/// has a parent that does, or is a type parameter the form bounds.
-/// Defining the functions is not enough (§23.2 rule 2; ruling 12 of
-/// 2026-12-23).
+/// Whether a type fits a resource form: it names the form with `is`, or
+/// is a type parameter the form bounds. Defining the functions is not
+/// enough, nor is a parent that names it (§23.2 rule 2; ruling 31 of
+/// 2026-12-25).
 pub(crate) fn declares<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -205,20 +169,14 @@ pub(crate) fn declares<'db>(
 }
 
 /// Whether a type is a resource type: a declared type that names a
-/// resource form in its `is` clause or has a parent that does (§23.2),
-/// or a type parameter bounded by a resource form.
-#[crag_db::tracked(returns(copy), cycle_result = resource_type_cycle)]
+/// resource form in its `is` clause (§23.2), or a type parameter bounded
+/// by a resource form.
+///
+/// A type that holds a resource and names no form is none here: its
+/// declaration is refused (§23.5.4), and nothing follows from it.
+#[crag_db::tracked(returns(copy))]
 pub fn resource_type<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
     !forms_of(db, program, ty).is_empty()
-}
-
-fn resource_type_cycle<'db>(
-    _db: &'db dyn Db,
-    _id: crag_db::Id,
-    _program: Program,
-    _ty: Ty<'db>,
-) -> bool {
-    false
 }
 
 /// Whether a type argument holds a resource: it is a resource type, has
@@ -360,17 +318,64 @@ fn defines<'db>(
     slot: ItemId<'db>,
     ty: Ty<'db>,
 ) -> bool {
+    defined_with(db, program, function, form, slot, ty).is_some()
+}
+
+/// The type arguments with which `function` is what `defines` asks for:
+/// the function of a generic type is generic itself, as `close[T](b:
+/// Box[T])` for `Box[T]` (§23.5.3).
+fn defined_with<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    form: ItemId<'db>,
+    slot: ItemId<'db>,
+    ty: Ty<'db>,
+) -> Option<Vec<Ty<'db>>> {
     if *function.kind(db) != ItemKind::Function || function.name(db) != slot.name(db) {
-        return false;
+        return None;
     }
-    let params = &signature(db, program, function).params;
-    let wanted = &signature(db, program, slot).params;
-    params.first().is_some_and(|p| p.ty == ty)
-        && params.len() == wanted.len()
+    let sig = signature(db, program, function);
+    let wanted: Vec<Ty<'db>> = signature(db, program, slot)
+        .params
+        .iter()
+        .map(|w| subst(db, program, w.ty, form, &[ty]))
+        .collect();
+    if sig.params.len() != wanted.len() {
+        return None;
+    }
+    let mut args = vec![None; sig.type_params];
+    for (p, &w) in sig.params.iter().zip(&wanted) {
+        bind(db, program, function, p.ty, w, &mut args);
+    }
+    let args = args.into_iter().collect::<Option<Vec<_>>>()?;
+    let at_args = |t: Ty<'db>| subst(db, program, t, function, &args);
+    let first = sig.params.first()?;
+    let takes = at_args(first.ty) == ty
         && wanted
             .iter()
-            .zip(params)
-            .all(|(w, p)| is_subtype(db, program, subst(db, program, w.ty, form, &[ty]), p.ty))
+            .zip(&sig.params)
+            .all(|(&w, p)| is_subtype(db, program, w, at_args(p.ty)));
+    takes.then_some(args)
+}
+
+/// Whether `function` is what a resource form asks of a declared type for
+/// `slot`: it takes the type with whatever arguments the declaration
+/// allows, so not `Box[Int]` alone, nor `Box[T]` only for some `T`
+/// (§23.2 rule 3). `ty` is the type with its own type parameters.
+fn defines_for_every<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    form: ItemId<'db>,
+    slot: ItemId<'db>,
+    ty: Ty<'db>,
+) -> bool {
+    let TyKind::Named(item, _) = ty.kind(db) else {
+        return false;
+    };
+    defined_with(db, program, function, form, slot, ty)
+        .is_some_and(|args| bounds_follow(db, program, function, &args, *item))
 }
 
 /// Whether a filling is one a slot of a resource form takes for the
@@ -396,9 +401,9 @@ pub(crate) fn fills_own<'db>(
     }
 }
 
-/// Whether `function` is the function that a type which declares the
-/// resource form `form`, `ty` or a parent of it, defines in its own
-/// module for `slot`.
+/// Whether `function` is the function that the type `ty`, which names the
+/// resource form `form`, defines in its own module for `slot`. That of a
+/// parent is none (ruling 31 of 2026-12-25).
 fn own_function<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -407,23 +412,8 @@ fn own_function<'db>(
     slot: ItemId<'db>,
     ty: Ty<'db>,
 ) -> bool {
-    let mut seen = Vec::new();
-    let mut next = Some(ty);
-    while let Some(ty) = next {
-        let TyKind::Named(item, _) = ty.kind(db) else {
-            return false;
-        };
-        if seen.contains(item) {
-            return false;
-        }
-        seen.push(*item);
-        if item.module(db) == function.module(db) && defines(db, program, function, form, slot, ty)
-        {
-            return true;
-        }
-        next = parent(db, program, ty);
-    }
-    false
+    matches!(ty.kind(db), TyKind::Named(item, _) if item.module(db) == function.module(db))
+        && defines(db, program, function, form, slot, ty)
 }
 
 /// The resource type a function is a consume function of, and the form
@@ -551,8 +541,70 @@ fn disposes<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> Op
     matches!(&handler.code, HandlerCode::Function(i) if i.function == function).then_some(first)
 }
 
+/// The resource a declared type holds, as a parent or as a field.
+struct HeldResource<'db> {
+    /// The field, or none for the parent.
+    field: Option<Name<'db>>,
+    /// The resource type: that of the parent or the field, or a member of
+    /// it.
+    resource: Ty<'db>,
+    /// Where the parent or the field's type is written.
+    site: TypeRefId,
+}
+
+impl<'db> HeldResource<'db> {
+    /// The error of a type `item` that holds it and names no form.
+    fn error(&self, db: &'db dyn Db, program: Program, item: ItemId<'db>) -> ErrorKind<'db> {
+        let def = type_def(db, program, item);
+        ErrorKind::ResourceInValueType {
+            ty: declaring(db, program, type_identity(db, program, item)),
+            field: self.field,
+            resource: self.resource,
+            nominal: def.opaque || def.distinct,
+        }
+    }
+}
+
+/// The first resource a declared type holds, which makes it a resource
+/// type itself (§23.1 item 2, §23.5.4): its parent, that of a conditioned
+/// alias being what it conditions (§3.10.1), or the type of a field, or
+/// with one as a member. The target of a plain alias is not held: the
+/// alias is another name for it.
+fn held_resource<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+) -> Option<HeldResource<'db>> {
+    let decl = hir_body(db, program, Owner::Item(item)).type_decl.as_ref()?;
+    let member = |ty: Ty<'db>| resource_members(db, program, ty).first().copied();
+    let (parent, fields) = match &type_def(db, program, item).kind {
+        TypeDefKind::Record { parent, fields } => (
+            parent.map(|p| (p, decl.parent)),
+            fields.iter().collect::<Vec<_>>(),
+        ),
+        TypeDefKind::Refined(target) => (Some((*target, decl.alias)), Vec::new()),
+        _ => return None,
+    };
+    if let Some((ty, Some(site))) = parent
+        && let Some(resource) = member(ty)
+    {
+        return Some(HeldResource {
+            field: None,
+            resource,
+            site,
+        });
+    }
+    fields.into_iter().find_map(|field| {
+        Some(HeldResource {
+            field: Some(field.name),
+            resource: member(field.ty)?,
+            site: decl.fields.iter().find(|f| f.name == field.name)?.ty,
+        })
+    })
+}
+
 /// What the resource forms and resource types of a module declare wrongly
-/// (§23.2 rules 3, 4 and 6).
+/// (§23.2 rules 3, 4 and 6, §23.5.4).
 pub(crate) fn resource_errors<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -592,10 +644,15 @@ pub(crate) fn resource_errors<'db>(
                 }
             }
             ItemKind::Type => {
-                // What the type declares itself; the forms of a parent
-                // ask nothing of it here.
-                let forms = declared_forms(db, program, item);
+                // What the type names itself; the forms of a parent ask
+                // nothing of it here.
+                let forms = resource_forms(db, program, item);
                 let Some(&first) = forms.first() else {
+                    // A type that holds a resource and names no form is
+                    // reported for that alone (§23.5.4).
+                    if let Some(held) = held_resource(db, program, item) {
+                        error(item, Site::Type(held.site), held.error(db, program, item));
+                    }
                     continue;
                 };
                 let ty = declaring(db, program, type_identity(db, program, item));
@@ -609,10 +666,13 @@ pub(crate) fn resource_errors<'db>(
                     );
                 }
                 // A resource type has only resource types as parents
-                // (ruling 10 of 2026-12-23).
+                // (§23.2 rule 3). One that holds a resource and names no
+                // form is a mistake of its own, reported there.
                 if let Some(parent) = parent(db, program, ty)
                     && !parent.is_error(db)
                     && !resource_type(db, program, parent)
+                    && !matches!(parent.kind(db), TyKind::Named(p, _)
+                        if held_resource(db, program, *p).is_some())
                 {
                     error(item, Site::Name, ErrorKind::ResourceParent { ty, parent });
                 }
@@ -621,7 +681,7 @@ pub(crate) fn resource_errors<'db>(
                 // not stand for it (ruling 14 of 2026-12-24).
                 for f in form_functions(db, program, ty) {
                     let filler = tree.items.iter().map(|other| other.id).find(|&other| {
-                        !f.consume && defines(db, program, other, f.form, f.slot, ty)
+                        !f.consume && defines_for_every(db, program, other, f.form, f.slot, ty)
                     });
                     if let Some((_, consume)) = filler.and_then(|g| consuming(db, program, g))
                         && forms.contains(&f.form)
@@ -638,15 +698,14 @@ pub(crate) fn resource_errors<'db>(
                         error(item, Site::Name, kind);
                     }
                 }
-                for form in forms {
+                for &form in forms {
                     let missing: Vec<Name<'db>> = form_functions(db, program, ty)
                         .iter()
                         .filter(|f| {
                             f.form == form
-                                && !tree
-                                    .items
-                                    .iter()
-                                    .any(|other| defines(db, program, other.id, f.form, f.slot, ty))
+                                && !tree.items.iter().any(|other| {
+                                    defines_for_every(db, program, other.id, f.form, f.slot, ty)
+                                })
                         })
                         .map(|f| f.name)
                         .collect();

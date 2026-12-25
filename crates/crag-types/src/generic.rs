@@ -880,6 +880,48 @@ fn instantiate_at<'db>(
     })
 }
 
+/// Whether the bounds of `function` hold at `args`, whatever types the
+/// type parameters of `owner` stand for that `args` name: what they ask
+/// of a type parameter, `owner` asks of it already. A form is taken only
+/// as `owner` writes it, since whether another type fits one is known
+/// where the function is called.
+pub(crate) fn bounds_follow<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    args: &[Ty<'db>],
+    owner: ItemId<'db>,
+) -> bool {
+    let (asked, given) = (bounds(db, program, function), bounds(db, program, owner));
+    let at = CallSite {
+        module: *owner.module(db),
+        caller: Some(owner),
+    };
+    let fixed = |f: &FormBound<'db>| {
+        !f.args.iter().any(|&t| mentions_any(db, t)) && fits(db, program, f, at, 0).is_ok()
+    };
+    let names = type_param_names(db, program, function);
+    asked.types.iter().all(|&(i, bound)| {
+        let bound = subst(db, program, bound, function, args);
+        args.get(i as usize)
+            .is_some_and(|&arg| is_subtype(db, program, arg, bound))
+    }) && asked.markers.iter().all(|&marker| {
+        let i = marker.param as usize;
+        args.get(i)
+            .is_some_and(|&arg| check_marker(db, program, names[i], arg, marker).is_ok())
+    }) && asked.forms.iter().all(|f| {
+        let form = f.subst(db, program, function, args);
+        given.forms.contains(&form) || fixed(&form)
+    }) && asked.any_of.iter().all(|union| {
+        let union: Vec<FormBound<'db>> = union
+            .iter()
+            .map(|f| f.subst(db, program, function, args))
+            .collect();
+        given.any_of.contains(&union)
+            || union.iter().any(|f| given.forms.contains(f) || fixed(f))
+    })
+}
+
 /// Whether a form bound holds where the call is written, with what it
 /// requires.
 fn fits<'db>(

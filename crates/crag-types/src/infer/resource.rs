@@ -25,6 +25,14 @@ use crate::effect::ext_access;
 use crate::relate::widened_resource;
 use crate::resource::{consume_callee, consume_functions, resource_cell, use_with_closure};
 
+/// What a call of a candidate calls, as far as its consume function goes.
+fn callee_of<'db>(candidate: &Candidate<'db>) -> Callee<'db> {
+    match candidate.kind {
+        CandidateKind::Slot(k) => Callee::Slot(k),
+        _ => Callee::Function(candidate.function),
+    }
+}
+
 impl<'a, 'db> Infer<'a, 'db> {
     /// Whether a call is refused because its first argument is a resource
     /// binding, or an `Ext[T]` parameter that borrows one (§23.3.2). The
@@ -73,7 +81,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                         && first(c).is_some_and(|p| self.fits(cell, p))
                 });
                 let borrows = candidates.iter().any(|c| {
-                    !self.consuming(c) && first(c).is_some_and(|p| self.fits(resource, p))
+                    !self.consumes(c, resource) && first(c).is_some_and(|p| self.fits(resource, p))
                 });
                 !takes_binding
                     && (candidates
@@ -98,11 +106,28 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// type, or the slot of one of a resource form that bounds a type
     /// parameter of the function being checked.
     fn consuming(&self, candidate: &Candidate<'db>) -> bool {
-        let callee = match candidate.kind {
-            CandidateKind::Slot(k) => Callee::Slot(k),
-            _ => Callee::Function(candidate.function),
-        };
-        consume_callee(self.db, self.program, self.generic, &callee).is_some()
+        consume_callee(self.db, self.program, self.generic, &callee_of(candidate)).is_some()
+    }
+
+    /// Whether a candidate is a consume function of `resource` itself:
+    /// that of its parent would leave the rest unreleased (§23.2 rule 3).
+    fn consumes(&self, candidate: &Candidate<'db>, resource: Ty<'db>) -> bool {
+        self.ends(&callee_of(candidate), resource)
+    }
+
+    /// Whether a callee is a consume function of `resource` itself.
+    fn ends(&self, callee: &Callee<'db>, resource: Ty<'db>) -> bool {
+        let db = self.db;
+        let consumed = consume_callee(db, self.program, self.generic, callee);
+        consumed.is_some_and(|(_, of)| {
+            resource
+                .members(db)
+                .into_iter()
+                .any(|r| match (r.kind(db), of.kind(db)) {
+                    (TyKind::Named(r, _), TyKind::Named(of, _)) => r == of,
+                    _ => r == of,
+                })
+        })
     }
 
     /// Whether `r.name(args)` on a resource binding is to be resolved as
@@ -117,7 +142,8 @@ impl<'a, 'db> Infer<'a, 'db> {
         expected: Option<Ty<'db>>,
     ) -> bool {
         let candidates = self.candidates(call.functions);
-        if !candidates.iter().any(|c| self.consuming(c)) {
+        let own = |c: &Candidate<'db>| self.consumes(c, call.resource);
+        if !candidates.iter().any(own) {
             return false;
         }
         let (args, fields) = args.unwrap_or_default();
@@ -134,7 +160,6 @@ impl<'a, 'db> Infer<'a, 'db> {
             })
             .collect();
         let builds_record = fields.len() != named.len();
-        let all = |chosen: &[usize]| chosen.iter().all(|&i| self.consuming(&candidates[i]));
         match self.select(
             &candidates,
             &positional,
@@ -144,11 +169,11 @@ impl<'a, 'db> Infer<'a, 'db> {
             expected,
             None,
         ) {
-            Selection::One(i) => all(&[i]),
-            Selection::Several(several) => all(&several),
+            Selection::One(i) => own(&candidates[i]),
+            Selection::Several(several) => several.iter().all(|&i| own(&candidates[i])),
             // Only consume functions have the name: the call is one
             // written wrongly, and says so.
-            Selection::NoneViable => all(&(0..candidates.len()).collect::<Vec<_>>()),
+            Selection::NoneViable => candidates.iter().all(|c| self.consuming(c)),
         }
     }
 
@@ -268,7 +293,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         // the function it came to, with its arguments typed, is a consume
         // function, and a borrowing call on the binding otherwise.
         let callee = self.callees.iter().rev().find(|(e, _)| *e == id);
-        match callee.map(|(_, c)| consume_callee(db, self.program, self.generic, c).is_some()) {
+        match callee.map(|(_, c)| self.ends(c, resource)) {
             Some(true) => self.consumes.push(id),
             Some(false) => {
                 let kind = ErrorKind::ResourceBindingCall {
