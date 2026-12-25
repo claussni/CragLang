@@ -612,14 +612,21 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         result
     }
 
-    /// The current value of a ref cell, with a reference of its own.
+    /// The current value of a ref cell, with a reference of its own. It is
+    /// borrowed from the cell until it has one, so the cell, whose last use
+    /// this may be, lives until the read ends. A value that is not counted
+    /// is a copy.
     pub(super) fn ref_get(&mut self, cell: Operand<'db>, ty: Ty<'db>) -> Operand<'db> {
         let int = self.int();
+        let lender = match counted(self.db, self.program, ty) {
+            true => vec![cell.clone()],
+            false => Vec::new(),
+        };
         self.assign(int, Rvalue::Intrinsic(Intrinsic::RefRead, vec![cell]));
         self.leave_on_conflict();
         let value = self.assign(ty, Rvalue::Intrinsic(Intrinsic::RefValue, Vec::new()));
         let unit = Ty::unit(self.db);
-        self.assign(unit, Rvalue::Intrinsic(Intrinsic::RefDone, Vec::new()));
+        self.assign(unit, Rvalue::Intrinsic(Intrinsic::RefDone, lender));
         value
     }
 

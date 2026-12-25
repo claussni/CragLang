@@ -44,9 +44,9 @@ use crag_abi::{
     FUNCTION_BOX_HEADER, HEADER_SIZE, HEAP_OFFSET, HandlerKind, INLINE_TEXT_MAX, INLINED_POSITION,
     InlinedCode, LEN_OFFSET, LIST_SIZE, MAP_SIZE, MEMBER_BOX_SIZE, NO_POSITION, NativeSymbol,
     PAGE_FREE_OFFSET, PAGE_USED_OFFSET, REF_ADD, REF_CELL_SIZE, REF_MUL, REF_SUB, REF_UNSIGNED,
-    SCOPE_DONE, SIDE_END_OFFSET, SIDE_PTR_OFFSET, SIGNAL_NONE, START_EXEMPT, STATIC_COUNT,
-    TEXT_BOX_HEADER, TEXT_LEN_MAX, TX_CONFLICT_OFFSET, TYPE_INDEX_OFFSET, TrapKind as AbiTrap,
-    TrapOrigin, TypeDescriptor, c_kind, inline_text, size_class, threading,
+    SCOPE_DISPOSE, SCOPE_DONE, SIDE_END_OFFSET, SIDE_PTR_OFFSET, SIGNAL_NONE, START_EXEMPT,
+    STATIC_COUNT, TEXT_BOX_HEADER, TEXT_LEN_MAX, TX_CONFLICT_OFFSET, TYPE_INDEX_OFFSET,
+    TrapKind as AbiTrap, TrapOrigin, TypeDescriptor, c_kind, inline_text, size_class, threading,
 };
 use crag_codegen::{
     BinOp as LirBin, Block as LirBlock, BlockId as LirBlockId, CallTarget, Cond, FuncId, Inst,

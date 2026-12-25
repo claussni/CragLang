@@ -36,18 +36,25 @@
 //! started it, until a running one finishes. A task started cancelled
 //! never waits: it unwinds at its first check, which releases the function
 //! value it was given.
+//!
+//! What a task held is given up when it stops, on its worker, and no
+//! generated code of the task runs any more that could run the dispose
+//! handlers this leaves (§13.3). They wait in the scope, and the parent
+//! runs them before it takes the next task, so none outlives the scope.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use crag_abi::{SCOPE_DONE, START_EXEMPT, TASK_CANCELLED, TASK_RETURNED, TASK_TRAPPED, TrapKind};
+use crag_abi::{
+    SCOPE_DISPOSE, SCOPE_DONE, START_EXEMPT, TASK_CANCELLED, TASK_RETURNED, TASK_TRAPPED, TrapKind,
+};
 
 use crate::cancel::{self, Waiting, leave_region, raise, stop_if_due, wait_for, waited};
 use crate::die;
 use crate::fiber::{Fiber, FiberConfig, FiberState, TaskContext, Worker};
 use crate::sched::{FiberRef, Local, Shared, WaitReason, local_of, scheduler_of, suspend, wake};
-use crate::system::Words;
+use crate::system::{Words, worker_of};
 
 /// The tasks one combinator or group started.
 pub(crate) struct Scope {
@@ -65,7 +72,8 @@ pub(crate) struct Scope {
 
 // SAFETY: the fibers the scope holds are queued tasks that have never
 // run, and the lock hands them to one thread at a time; the starters are
-// suspended fibers, which `FiberRef` lets any thread wake.
+// suspended fibers, which `FiberRef` lets any thread wake; the boxes it
+// holds have atomic counts and go to the parent's worker alone.
 unsafe impl Send for Scope {}
 unsafe impl Sync for Scope {}
 
@@ -87,6 +95,9 @@ struct State {
     cancelled: bool,
     /// The kind and position of the first trap of a task.
     trap: Option<(TrapKind, Option<u32>)>,
+    /// Boxes that tasks gave up as they stopped and whose dispose handlers
+    /// have yet to run, each with the reference its handler takes.
+    disposals: Vec<*mut u8>,
 }
 
 struct Task {
@@ -212,8 +223,9 @@ impl Outcome {
 
 /// Takes a task that stopped from the worker that ran it: records how it
 /// ended, gives its place to a queued task, and wakes the parent if it
-/// waits. A trap cancels the other tasks.
-pub(crate) fn finished(mut fiber: Box<Fiber>, local: &mut Local) {
+/// waits. A trap cancels the other tasks. `disposals` are the boxes left on
+/// the worker whose dispose handlers have yet to run.
+pub(crate) fn finished(mut fiber: Box<Fiber>, disposals: Vec<*mut u8>, local: &mut Local) {
     let Member { scope, index } = fiber.task.take().expect("a task");
     let cancelled = fiber.ctx.cancel.load(Ordering::SeqCst) != 0;
     let (outcome, trap) = match (fiber.state, fiber.trap()) {
@@ -227,6 +239,7 @@ pub(crate) fn finished(mut fiber: Box<Fiber>, local: &mut Local) {
     drop(fiber);
 
     let mut state = scope.state.lock().unwrap();
+    state.disposals.extend(disposals);
     let task = &mut state.tasks[index];
     task.outcome = outcome;
     let counted = task.counted;
@@ -297,6 +310,7 @@ suspending_fn!(
                     queued: VecDeque::new(),
                     cancelled: false,
                     trap: None,
+                    disposals: Vec::new(),
                 }),
             };
             Arc::into_raw(Arc::new(scope)) as u64
@@ -405,7 +419,14 @@ suspending_fn!(
             if ctx.cancel.load(Ordering::SeqCst) != 0 {
                 cancelling = scope.cancel_locked(&mut state);
             }
-            let words = if let Some(i) = state.done.pop_front() {
+            let disposals = std::mem::take(&mut state.disposals);
+            let words = if !disposals.is_empty() {
+                let (heap, _) = worker_of(ctx);
+                for ptr in disposals {
+                    heap.queue_disposal(ptr);
+                }
+                Some(Words(SCOPE_DISPOSE, 0))
+            } else if let Some(i) = state.done.pop_front() {
                 Some(Words(i as u64, state.tasks[i].outcome.status()))
             } else if state.unfinished == 0 {
                 if let Some((kind, position)) = state.trap {
@@ -481,7 +502,7 @@ suspending_fn!(
             let scope = Arc::from_raw(scope);
             {
                 let state = scope.state.lock().unwrap();
-                if state.unfinished != 0 || !state.done.is_empty() {
+                if state.unfinished != 0 || !state.done.is_empty() || !state.disposals.is_empty() {
                     die("a scope ended before the parent took all its tasks");
                 }
             }

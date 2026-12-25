@@ -326,7 +326,8 @@ pub enum Intrinsic<'db> {
     /// The value the last `RefRead` of the code read, borrowed from the
     /// cell.
     RefValue,
-    /// Ends a read that writes nothing.
+    /// Ends a read that writes nothing; of the ref cell the value was
+    /// borrowed from, when that must live until here.
     RefDone,
     /// Ends a read with the ref cell, the version read and the new value:
     /// 0 when it was written, else the update must rerun. The value is

@@ -283,33 +283,9 @@ impl<'db> Body<'db> {
             Expr::List(items) => items.clone(),
             Expr::Map(entries) => entries.iter().flat_map(|&(k, v)| [k, v]).collect(),
             Expr::Grid(rows) => rows.iter().flatten().copied().collect(),
-            Expr::Block { stmts, tail } => stmts
-                .iter()
-                .flat_map(|s| match s {
-                    Stmt::Expr(e)
-                    | Stmt::Let { value: e, .. }
-                    | Stmt::Assign { value: e, .. }
-                    | Stmt::Emit { value: e, .. }
-                    | Stmt::On { handler: e, .. } => vec![*e],
-                    Stmt::Bind {
-                        value, otherwise, ..
-                    } => std::iter::once(*value)
-                        .chain(otherwise.map(|(_, e)| e))
-                        .collect(),
-                    Stmt::LetElse {
-                        value, otherwise, ..
-                    } => vec![*value, *otherwise],
-                    Stmt::For { iterable, body, .. } => vec![*iterable, *body],
-                    Stmt::Return(e) => e.iter().copied().collect(),
-                    Stmt::Fn { function, .. } => function
-                        .params
-                        .iter()
-                        .filter_map(|p| p.default)
-                        .chain(function.body)
-                        .collect(),
-                })
-                .chain(*tail)
-                .collect(),
+            Expr::Block { stmts, tail } => {
+                stmts.iter().flat_map(Stmt::children).chain(*tail).collect()
+            }
             Expr::Closure { body, .. } => vec![*body],
             Expr::If {
                 condition,
@@ -667,6 +643,35 @@ pub enum Stmt {
         binding: BindingId,
         function: LocalFn,
     },
+}
+
+impl Stmt {
+    /// The expressions directly inside the statement.
+    pub fn children(&self) -> Vec<ExprId> {
+        match self {
+            Stmt::Expr(e)
+            | Stmt::Let { value: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::Emit { value: e, .. }
+            | Stmt::On { handler: e, .. } => vec![*e],
+            Stmt::Bind {
+                value, otherwise, ..
+            } => std::iter::once(*value)
+                .chain(otherwise.map(|(_, e)| e))
+                .collect(),
+            Stmt::LetElse {
+                value, otherwise, ..
+            } => vec![*value, *otherwise],
+            Stmt::For { iterable, body, .. } => vec![*iterable, *body],
+            Stmt::Return(e) => e.iter().copied().collect(),
+            Stmt::Fn { function, .. } => function
+                .params
+                .iter()
+                .filter_map(|p| p.default)
+                .chain(function.body)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]

@@ -195,10 +195,12 @@ pub fn infer_in_group<'db>(
             };
             let walker = EscapeWalker::new(
                 db,
+                program,
                 body,
                 &cx.bindings,
                 &cx.callees,
                 &cx.consumes,
+                &cx.trap_handlers,
                 &summary_of,
                 &names_of,
             );

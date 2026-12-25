@@ -18,7 +18,7 @@
 //!
 //! Each binding and each closure gets a level: Local when it is used only
 //! in its frame, Scoped when a task captures it that ends before the scope
-//! does, and Escaping when it is returned, stored, emitted, captured by an
+//! does, or inherits it as a signal handler (§11.3), and Escaping when it is returned, stored, emitted, captured by an
 //! escaping closure, or passed to a function whose use of it is unknown. A
 //! call passes an argument at the level the callee's summary gives its
 //! parameter; a function's summary is the level of its parameters, solved
@@ -38,10 +38,14 @@ use crag_hir::{
     Stmt, c_function, hir_body,
 };
 
-use crate::def::{place_positional, signature};
+use crate::def::{TypeDefKind, place_positional, signature, type_def};
 use crate::generic::mentions;
+use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{Callee, ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
+
+/// The module of the scopes that run tasks and of their groups (§10.2.1).
+const TASKS: &str = "std.task";
 
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, crag_db::SalsaValue,
@@ -90,7 +94,7 @@ pub fn intrinsic_escapes<'db>(
     }
     let path = function.module(db).path(db);
     let prelude = path == PRELUDE;
-    let scope = path == "std.task";
+    let scope = path == TASKS;
     let result = sig.result;
     Some(
         sig.params
@@ -150,6 +154,8 @@ pub struct EscapeWalker<'a, 'db> {
     consumes: &'a [ExprId],
     summary_of: &'a dyn Fn(ItemId<'db>) -> Vec<EscapeLevel>,
     signature_of: &'a dyn Fn(ItemId<'db>) -> Vec<(Option<crag_hir::Name<'db>>, bool)>,
+    /// The level of the function value of each signal handler.
+    handlers: HashMap<ExprId, EscapeLevel>,
     levels: Vec<EscapeLevel>,
     /// Of closures and `lazy` expressions; a local function's is its
     /// binding's.
@@ -171,10 +177,12 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: &'db dyn Db,
+        program: Program,
         body: &'a Body<'db>,
         bindings: &'a [Option<Ty<'db>>],
         callees: &'a [(ExprId, Callee<'db>)],
         consumes: &'a [ExprId],
+        trap_handlers: &[(ExprId, Ty<'db>)],
         summary_of: &'a dyn Fn(ItemId<'db>) -> Vec<EscapeLevel>,
         signature_of: &'a dyn Fn(ItemId<'db>) -> Vec<(Option<crag_hir::Name<'db>>, bool)>,
     ) -> Self {
@@ -186,6 +194,7 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
             consumes,
             summary_of,
             signature_of,
+            handlers: handler_levels(db, program, body, bindings, trap_handlers),
             levels: vec![EscapeLevel::Local; body.bindings.len()],
             frames: HashMap::new(),
             declared: HashMap::new(),
@@ -523,7 +532,11 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
                     self.walk(*value, Escaping);
                 }
             }
-            Stmt::On { handler, .. } => self.walk(*handler, Local),
+            // A trap handler runs in the frame (§8.3.1).
+            Stmt::On { handler, .. } => {
+                let level = self.handlers.get(handler).copied().unwrap_or(Local);
+                self.walk(*handler, level);
+            }
             Stmt::Fn { function, .. } => {
                 for default in function.params.iter().filter_map(|p| p.default) {
                     self.walk(default, Local);
@@ -796,6 +809,105 @@ fn pat_bindings(body: &Body, pat: PatId, out: &mut HashSet<BindingId>) {
     }
 }
 
+/// The level of the function value of each signal handler in a body. A
+/// handler covers every task started in the rest of its block, also after
+/// the block has ended (§11.3), so it is Scoped: such a task keeps it. It
+/// is Local where every task the block starts ends before the block does.
+/// That holds for the tasks of a scope the block opens (§10.2.1); one of a
+/// scope around the block is started through that scope's group. So the
+/// block may start none when nothing it is given from outside, a binding
+/// it does not declare, can hold a group.
+fn handler_levels<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    body: &Body<'db>,
+    bindings: &[Option<Ty<'db>>],
+    trap_handlers: &[(ExprId, Ty<'db>)],
+) -> HashMap<ExprId, EscapeLevel> {
+    let mut levels = HashMap::new();
+    for expr in &body.exprs {
+        let Expr::Block { stmts, tail } = expr else {
+            continue;
+        };
+        for (i, stmt) in stmts.iter().enumerate() {
+            let Stmt::On { handler, .. } = stmt else {
+                continue;
+            };
+            if trap_handlers.iter().any(|(h, _)| h == handler) {
+                continue;
+            }
+            // The handler's own bindings do not matter: a task it starts
+            // does not see it.
+            let mut inside = declared_in(body, *handler);
+            declared_by(body, &stmts[i + 1..], &mut inside);
+            let rest = stmts[i + 1..].iter().flat_map(Stmt::children);
+            for e in rest.chain(*tail) {
+                inside.extend(declared_in(body, e));
+            }
+            let given = bindings.iter().enumerate().any(|(b, ty)| {
+                !inside.contains(&BindingId(b as u32))
+                    && ty.is_none_or(|t| may_hold_group(db, program, t, &mut HashSet::new()))
+            });
+            let level = match given {
+                true => EscapeLevel::Scoped,
+                false => EscapeLevel::Local,
+            };
+            levels.insert(*handler, level);
+        }
+    }
+    levels
+}
+
+/// How many types `may_hold_group` looks at before it says yes: generic
+/// types may nest without end.
+const GROUP_PARTS: usize = 256;
+
+/// Whether a value of a type may hold a task group, or a function that
+/// captures one.
+fn may_hold_group<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    seen: &mut HashSet<Ty<'db>>,
+) -> bool {
+    if !seen.insert(ty) {
+        return false;
+    }
+    if seen.len() > GROUP_PARTS {
+        return true;
+    }
+    let mut any = |parts: Vec<Ty<'db>>| {
+        parts
+            .into_iter()
+            .any(|t| may_hold_group(db, program, t, seen))
+    };
+    match ty.kind(db) {
+        TyKind::Error | TyKind::Param(..) | TyKind::Fn { .. } => true,
+        TyKind::Builtin(Builtin::Lazy, _) => true,
+        TyKind::Record { open: true, .. } => true,
+        TyKind::Record { fields, .. } => any(fields.iter().map(|&(_, t)| t).collect()),
+        TyKind::Union(parts) | TyKind::Builtin(_, parts) => any(parts.clone()),
+        TyKind::Named(item, args) => {
+            item.module(db).path(db) == TASKS
+                || any(args.clone())
+                || match &type_def(db, program, *item).kind {
+                    TypeDefKind::Alias(target) | TypeDefKind::Refined(target) => {
+                        any(vec![subst(db, program, *target, *item, args)])
+                    }
+                    TypeDefKind::Record { .. } => {
+                        any(fields_of(db, program, ty)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(_, t)| t)
+                            .collect())
+                            || any(record_subtypes(db, program, ty))
+                    }
+                    TypeDefKind::Builtin(_) | TypeDefKind::Tag | TypeDefKind::Form => false,
+                }
+        }
+    }
+}
+
 /// The bindings declared anywhere inside an expression: by its
 /// statements, closures, local functions and `case` arms.
 fn declared_in(body: &Body, expr: ExprId) -> HashSet<BindingId> {
@@ -803,29 +915,7 @@ fn declared_in(body: &Body, expr: ExprId) -> HashSet<BindingId> {
     let mut pending = vec![expr];
     while let Some(e) = pending.pop() {
         match body.expr(e) {
-            Expr::Block { stmts, .. } => {
-                for stmt in stmts {
-                    match stmt {
-                        Stmt::Let { pat, .. } | Stmt::For { pat, .. } => {
-                            pat_bindings(body, *pat, &mut out)
-                        }
-                        Stmt::LetElse { pat, rest, .. } => {
-                            pat_bindings(body, *pat, &mut out);
-                            if let Some(rest) = rest {
-                                pat_bindings(body, *rest, &mut out);
-                            }
-                        }
-                        Stmt::Bind { binding, .. } => {
-                            out.insert(*binding);
-                        }
-                        Stmt::Fn { binding, function } => {
-                            out.insert(*binding);
-                            out.extend(function.params.iter().map(|p| p.binding));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Expr::Block { stmts, .. } => declared_by(body, stmts, &mut out),
             Expr::Closure { params, .. } => {
                 for p in params {
                     pat_bindings(body, p.pat, &mut out);
@@ -841,4 +931,27 @@ fn declared_in(body: &Body, expr: ExprId) -> HashSet<BindingId> {
         pending.extend(body.children(e));
     }
     out
+}
+
+/// The bindings statements declare themselves.
+fn declared_by(body: &Body, stmts: &[Stmt], out: &mut HashSet<BindingId>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { pat, .. } | Stmt::For { pat, .. } => pat_bindings(body, *pat, out),
+            Stmt::LetElse { pat, rest, .. } => {
+                pat_bindings(body, *pat, out);
+                if let Some(rest) = rest {
+                    pat_bindings(body, *rest, out);
+                }
+            }
+            Stmt::Bind { binding, .. } => {
+                out.insert(*binding);
+            }
+            Stmt::Fn { binding, function } => {
+                out.insert(*binding);
+                out.extend(function.params.iter().map(|p| p.binding));
+            }
+            _ => {}
+        }
+    }
 }

@@ -699,7 +699,7 @@ fn worker_main(mut local: Local, types: Arc<Types>, code: Arc<CodeMap>) {
             FiberState::Finished | FiberState::Trapped if fiber.task.is_some() => {
                 // SAFETY: as above; no queue holds the fiber any more.
                 let fiber = unsafe { Box::from_raw(ptr as *mut Fiber) };
-                crate::scope::finished(fiber, &mut local);
+                crate::scope::finished(fiber, worker.heap().take_disposals(), &mut local);
                 shared.retire();
             }
             FiberState::Finished | FiberState::Trapped | FiberState::Paused => shared.stop(ptr),

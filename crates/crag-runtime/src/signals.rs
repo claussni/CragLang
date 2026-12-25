@@ -42,7 +42,9 @@
 //! up the handler of a signal with `rt_signal_find`, which hides the
 //! handler's block and everything above it while the handler runs, so that
 //! an `emit` in it passes the signal on outward. A task starts with the
-//! handlers its starter sees.
+//! handlers its starter sees, which cover it also after their blocks have
+//! ended (Specification §11.3), so it holds a reference to the environment
+//! of each until it stops.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -53,7 +55,7 @@ use crag_abi::{
 
 use crate::fiber::{Fiber, TaskContext};
 use crate::heap::Heap;
-use crate::rc::{Types, release_value};
+use crate::rc::{Types, drop_box, release_value, retain};
 use crate::system::worker_of;
 
 /// A fiber's signals.
@@ -72,6 +74,10 @@ pub(crate) struct Signals {
     taken: Option<(u64, [u64; 2])>,
     /// The handlers registered, innermost last.
     handlers: Vec<Handler>,
+    /// How many of `handlers`, the first ones, the task inherited: it owns
+    /// a reference to the environment of each. They lie below every mark
+    /// it takes, so no reset forgets them. The others are their frames'.
+    inherited: usize,
     /// Ranges of `handlers` hidden while a handler of the lowest one's
     /// block runs, innermost last.
     hidden: Vec<(usize, usize)>,
@@ -91,6 +97,7 @@ struct Held {
 #[derive(Clone, Copy)]
 pub(crate) struct Handler {
     code: u64,
+    /// The environment's box, or zero when it captures nothing.
     env: u64,
     /// The type indices of the signal types it takes, sorted: a `u32`
     /// array in the code's static data.
@@ -202,26 +209,39 @@ impl Signals {
             release(heap, types, list, words);
         }
         self.depth = 0;
-        self.handlers.clear();
+        for handler in self.handlers.drain(..).take(self.inherited) {
+            if handler.env != 0 {
+                // SAFETY: the task owns a reference to it since `inherited`.
+                unsafe { drop_box(heap, types, handler.env as *mut u8) };
+            }
+        }
+        self.inherited = 0;
         self.hidden.clear();
     }
 
     /// The handlers a task started now begins with: those the starter
-    /// sees.
+    /// sees, each with a reference to its environment, for `inherit`.
     pub(crate) fn inherited(&self) -> Vec<Handler> {
         let mut out = Vec::new();
         for (k, handler) in self.handlers.iter().enumerate() {
             if !self.is_hidden(k) {
                 // A block's base counts the handlers below it that stay.
                 let base = (0..handler.base).filter(|&j| !self.is_hidden(j)).count();
+                if handler.env != 0 {
+                    // SAFETY: a handler registered has its environment: its
+                    // block keeps it, or this task its reference.
+                    unsafe { retain(handler.env as *mut u8) };
+                }
                 out.push(Handler { base, ..*handler });
             }
         }
         out
     }
 
-    /// Starts a task's handlers.
+    /// Starts a task's handlers: what `inherited` gave, with its
+    /// references.
     pub(crate) fn inherit(&mut self, handlers: Vec<Handler>) {
+        self.inherited = handlers.len();
         self.handlers = handlers;
         self.hidden.clear();
     }
@@ -334,7 +354,8 @@ system_stack_fn!(
     /// # Safety
     ///
     /// The caller keeps the function value until it resets the fiber's handlers to
-    /// `base`, and the type indices are a sorted array in static data.
+    /// `base`, on the heap unless the tasks started until then end before that, and
+    /// the type indices are a sorted array in static data.
     fn rt_signal_on(
         ctx: *const TaskContext,
         code: u64,
