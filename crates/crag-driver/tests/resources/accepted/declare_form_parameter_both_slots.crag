@@ -1,0 +1,16 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Each function
+// asks of its T what `Guard` asks, so it takes every `Guard`.
+form Looks[T] {
+  consume close(t: T) -> () | CloseError
+  look(t: T) -> Int
+}
+
+opaque type Guard[T: Closable](size: Int) is Looks
+
+fn close[T: Closable](g: Guard[T]) -> () | CloseError {
+  ()
+}
+
+fn look[T: Closable](g: Guard[T]) -> Int {
+  g.size
+}

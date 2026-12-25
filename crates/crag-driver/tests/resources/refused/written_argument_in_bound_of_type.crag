@@ -1,0 +1,17 @@
+// §23.1 item 2: "As a type argument only Ext[T], function types and other
+// resource types take one. A type parameter stands for value types only, unless
+// it is required to be a resource". The T of `Holder` is not required to be a
+// resource; the bound is written at `Outer` and at its `close`. [E0676]
+opaque type Holder[T](size: Int) is Closable
+
+fn close[T](h: Holder[T]) -> () | CloseError {
+  ()
+}
+
+opaque type Outer[U: Holder[Res]](size: Int)
+  where U is Resource
+  is Closable
+
+fn close[U: Holder[Res]](o: Outer[U]) -> () | CloseError where U is Resource {
+  ()
+}

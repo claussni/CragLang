@@ -1,0 +1,16 @@
+// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's
+// own functions, or by the same slot of a generic caller." Ruling 12: "A
+// resource form is fitted only by a type that declares it with is ... or by a
+// type parameter bounded by it." `Shut` has no consume function, so it is an
+// ordinary form (§23.2 rule 1), and its `close` is none of `Closable`. [E0679]
+form Shut[T] {
+  close(t: T) -> () | CloseError
+}
+
+fn inner[T: Closable](c: Ext[T]) -> Int {
+  1
+}
+
+fn outer[T: Shut](c: Ext[T]) -> Int {
+  inner(c)
+}

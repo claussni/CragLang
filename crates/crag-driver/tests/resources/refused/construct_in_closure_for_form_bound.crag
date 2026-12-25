@@ -1,0 +1,22 @@
+// §23.1 item 2: "As a type argument only Ext[T], function types and other
+// resource types take one. A type parameter stands for value types only, unless
+// it is required to be a resource". The T of `Later` is not required to be a
+// resource, and `fresh` gives `Res` for it; `Later` itself names `Closable`, so
+// the bound of `closeAny` holds. [E0676]
+opaque type Later[T](make: () -> T) is Closable
+
+fn close[T](h: Later[T]) -> () | CloseError {
+  let make = h.make
+  let x = make()
+  let kept = [x, x]
+  ()
+}
+
+fn closeAny[C: Closable](mk: () -> C) -> () | CloseError {
+  ext c = mk()
+  c.close()
+}
+
+fn f() -> () | CloseError {
+  closeAny({ -> Later(make: fresh) })
+}

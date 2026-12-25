@@ -1,0 +1,20 @@
+// §23.1 item 2: "A type parameter that stands for value types only counts as
+// not Resource without saying so." The T of `refill` is named by the bound of M
+// outside any Ext[T], so it stands for value types only, and `swap` (§9.3) is
+// there for it.
+type Maker[T] = (make: () -> T)
+
+fn refill[T, M: Maker[T]](c: Ext[T], m: M) -> Int {
+  let make = m.make
+  c.swap(make())
+  1
+}
+
+fn one() -> Int {
+  1
+}
+
+fn f() -> Int {
+  ext n = 0
+  refill(n, (make: one))
+}

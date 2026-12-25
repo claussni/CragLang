@@ -1,0 +1,17 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §23.2 rule 2:
+// "A type fits it only by naming it with is". `Two` does not name `Closable`,
+// so this `look` does not take it. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look[U: Closable](x: U) -> Int {
+  1
+}

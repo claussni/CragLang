@@ -1,0 +1,19 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Each function
+// asks of its T what `Guard` asks, so it takes every `Guard`. §23.1 item 2: "A
+// type parameter stands for value types only, unless it is required to be a
+// resource, by where T is Resource or by a resource form as its bound, or it
+// appears in the signature only as the T of Ext[T], which fits any type."
+form Looks[T] {
+  consume close(t: T) -> () | CloseError
+  look(t: T) -> Int
+}
+
+opaque type Guard[T](size: Int) is Looks
+
+fn close[T](g: Guard[T]) -> () | CloseError {
+  ()
+}
+
+fn look[T](g: Guard[T]) -> Int {
+  g.size
+}

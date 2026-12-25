@@ -1,0 +1,17 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §4.2:
+// "Whether a type argument carries a marker is decided from its type alone".
+// `Two` carries Resource, so this `look` does not take it. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look[U](x: U) -> Int where U is not Resource {
+  1
+}

@@ -1670,6 +1670,139 @@ fn a_function_defined_at_the_prompt_must_release_its_resource() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---- Who fills a slot, and what a type parameter takes ----
+
+/// A resource form with one consume function and one borrowing function.
+const LOOKS: &str = "form Looks[T] {\n  consume finish(t: T) -> ()\n  look(t: T) -> Int\n}\n\n";
+
+#[test]
+fn a_function_for_resources_only_does_not_serve_a_type_over_values() {
+    // §23.2 rule 3: "Its module defines every function of its forms". The
+    // `T` of `Box` stands for value types only (§23.1 item 2: "A type
+    // parameter stands for value types only, unless it is required to be a
+    // resource"), and the function takes only a `Box` of a resource, so no
+    // `Box` has it: E0668. Its parameter `Box[T]` also gives a resource for
+    // the `T` of `Box`: E0676. Nothing says which of the two is reported.
+    let close = "\nfn close[T](b: Box[T]) -> () | CloseError {\n  ()\n}\n";
+    for (kind, bound, clause) in [
+        ("marker", "[T]", " where T is Resource"),
+        ("form", "[T: Closable]", ""),
+    ] {
+        let consume = format!(
+            "opaque type Box[T](size: Int) is Closable\n\n\
+             fn close{bound}(b: Box[T]) -> () | CloseError{clause} {{\n  ()\n}}\n"
+        );
+        let borrowing = format!(
+            "form Seen[T] {{\n  consume close(t: T) -> () | CloseError\n  look(t: T) -> Int\n}}\n\n\
+             opaque type Box[T](size: Int) is Seen\n{close}\n\
+             fn look{bound}(b: Box[T]) -> Int{clause} {{\n  b.size\n}}\n"
+        );
+        for (slot, body) in [("consume", consume), ("borrowing", borrowing)] {
+            refused_by_one_of(
+                &format!("value-type-{slot}-{kind}"),
+                &format!("{RES}{body}"),
+                &["E0668", "E0676"],
+            );
+        }
+    }
+}
+
+#[test]
+fn a_parameter_named_in_the_bound_of_another_takes_no_resource() {
+    // §23.1 item 2: "A type parameter stands for value types only, unless
+    // it is required to be a resource, …, or it appears in the signature
+    // only as the `T` of `Ext[T]`". The `T` of `leak` is also in the bound
+    // of `M`, so it does not take `Res`: E0676. The argument is a
+    // `Maker[Res]`, and `Maker` is a value type ("As a type argument only
+    // `Ext[T]`, function types and other resource types take one"): E0683
+    // by the plan's table, where the rule on inferred types is built. The
+    // table has the program without the second fault
+    // (`refused/bound_names_unmarked_parameter`).
+    let body = "type Maker[T](make: () -> T)\n\n\
+                fn leak[T, M: Maker[T]](c: Ext[T], m: M) -> () {\n  \
+                let make = m.make\n  let kept = [make()]\n}\n\n\
+                fn f() -> () | CloseError {\n  ext r = fresh()\n  \
+                leak(r, Maker(make: fresh))\n  r.close()\n}\n";
+    refused_by_one_of(
+        "bound-names-parameter",
+        &format!("{RES}{body}"),
+        &["E0676", "E0683"],
+    );
+}
+
+#[test]
+fn an_imported_function_is_not_one_of_the_types_module() {
+    // §23.2 rule 3: "Its module defines every function of its forms".
+    // `demo.lib` defines functions that could take a `Two`, but `Two` is
+    // declared in `demo.app`. E0668, whatever the function asks of its
+    // type parameter and whether it would fill the consume slot or the
+    // borrowing one.
+    let own = [
+        ("finish", "fn finish(t: Two) -> () {\n  ()\n}\n"),
+        ("look", "fn look(t: Two) -> Int {\n  1\n}\n"),
+    ];
+    for (kind, bound, clause) in [
+        ("value", "[U]", ""),
+        ("marker", "[U]", " where U is Resource"),
+        ("form", "[U: Looks]", ""),
+    ] {
+        let lib = format!(
+            "pub {LOOKS}pub fn finish{bound}(x: U) -> (){clause} {{\n  ()\n}}\n\n\
+             pub fn look{bound}(x: U) -> Int{clause} {{\n  1\n}}\n"
+        );
+        for (missing, _) in own {
+            let mut app = "import demo.lib\n\nopaque type Two(n: Int) is Looks\n\n".to_string();
+            for (_, function) in own.iter().filter(|(slot, _)| *slot != missing) {
+                app.push_str(function);
+            }
+            let name = format!("imported-{missing}-{kind}");
+            let found = diagnose_modules(&name, &[("lib.crag", &lib), ("app.crag", &app)]);
+            refused_with_exactly(&name, &found, &["E0668"]);
+        }
+    }
+}
+
+#[test]
+fn a_function_of_the_caller_does_not_stand_in_for_the_types_own() {
+    // §23.3.4 rule 7: "The slots of a resource form are filled only by the
+    // type's own functions, or by the same slot of a generic caller."
+    // `demo.app` has a `look` of its own for value types and hands on a
+    // `Two` of `demo.lib`, which has all its functions.
+    let lib = format!(
+        "pub {LOOKS}pub opaque type Two(n: Int) is Looks\n\n\
+         pub fn two() -> Two {{\n  Two(n: 2)\n}}\n\n\
+         pub fn finish(t: Two) -> () {{\n  ()\n}}\n\n\
+         pub fn look(t: Two) -> Int {{\n  t.n\n}}\n"
+    );
+    let app = "import demo.lib\n\nfn look[U](x: U) -> Int {\n  1\n}\n\n\
+               fn peek[T: Looks](x: T) -> Int {\n  x.look()\n}\n\n\
+               fn f() -> Int {\n  ext t = two()\n  let n = t.use { h -> peek(h) }\n  \
+               t.finish()\n  n + look(\"one\")\n}\n";
+    let found = diagnose_modules("caller-look", &[("lib.crag", &lib), ("app.crag", app)]);
+    assert_eq!(found, []);
+}
+
+#[test]
+fn the_types_own_function_fills_the_slot_beside_a_generic_one() {
+    // §23.3.4 rule 7: "The slots of a resource form are filled only by the
+    // type's own functions". §5.6.1: "A concrete type beats a type
+    // parameter." So `peek` runs the `look` of `Two`, which gives 2.
+    let body = format!(
+        "{LOOKS}opaque type Two(n: Int) is Looks\n\n\
+         fn finish(t: Two) -> () {{\n  printLine(\"own finish\")\n}}\n\n\
+         fn finish[U](x: U) -> () {{\n  printLine(\"any finish\")\n}}\n\n\
+         fn look(t: Two) -> Int {{\n  t.n\n}}\n\n\
+         fn look[U](x: U) -> Int {{\n  1\n}}\n\n\
+         fn peek[T: Looks](mk: () -> T) -> Int {{\n  ext x = mk()\n  \
+         let n = x.use {{ h -> h.look() }}\n  x.finish()\n  n\n}}\n\n\
+         fn two() -> Two {{\n  Two(n: 2)\n}}\n\n\
+         fn main() -> () {{\n  printLine(\"look {{peek(two)}}\")\n}}\n"
+    );
+    let output = run("own-beside-generic", &body);
+    assert!(output.status.success(), "{}", all_of(&output));
+    assert_eq!(stdout(&output), "own finish\nlook 2\n");
+}
+
 // ---- The must-refuse table (`tests/resources/`) ----
 
 /// The programs of one group of the table, by file name: each is written

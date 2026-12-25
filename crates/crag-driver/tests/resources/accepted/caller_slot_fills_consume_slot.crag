@@ -1,0 +1,15 @@
+// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's
+// own functions, or by the same slot of a generic caller." The T of `outer` is
+// bounded by the form that `inner` asks for.
+fn inner[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  x.close()
+}
+
+fn outer[T: Closable](mk: () -> T) -> () | CloseError {
+  inner(mk)
+}
+
+fn f() -> () | CloseError {
+  outer(fresh)
+}

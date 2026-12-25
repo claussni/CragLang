@@ -1,0 +1,10 @@
+// Ruling 12: "A resource form is fitted only by a type that declares it with is
+// ... or by a type parameter bounded by it." The T of `outer` is also the type
+// of `x`, so it stands for value types only, and no form bounds it. [E0679]
+fn inner[T: Closable](c: Ext[T]) -> Int {
+  1
+}
+
+fn outer[T](c: Ext[T], x: T) -> Int {
+  inner(c)
+}

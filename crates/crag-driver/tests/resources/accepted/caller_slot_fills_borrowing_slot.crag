@@ -1,0 +1,36 @@
+// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's
+// own functions, or by the same slot of a generic caller." The T of `outer` is
+// bounded by the form that `peek` asks for.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look(t: Two) -> Int {
+  t.n
+}
+
+fn outer[T: Looks](x: T) -> Int {
+  peek(x)
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn peek[T: Looks](x: T) -> Int {
+  x.look()
+}
+
+fn f() -> Int {
+  ext t = two()
+  let n = t.use { h -> outer(h) }
+  t.finish()
+  n
+}

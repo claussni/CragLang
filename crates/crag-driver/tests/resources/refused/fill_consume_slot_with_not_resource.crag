@@ -1,0 +1,8 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §4.2:
+// "Whether a type argument carries a marker is decided from its type alone".
+// `Two` carries Resource, so this `close` does not take it. [E0668]
+opaque type Two(n: Int) is Closable
+
+fn close[U](x: U) -> () | CloseError where U is not Resource {
+  ()
+}

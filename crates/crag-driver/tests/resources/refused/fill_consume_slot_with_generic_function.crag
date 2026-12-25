@@ -1,0 +1,11 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §23.1 item 2:
+// "A type parameter stands for value types only, unless it is required to be a
+// resource, by where T is Resource or by a resource form as its bound, or it
+// appears in the signature only as the T of Ext[T], which fits any type." The U
+// of `close` stands for value types only, so it takes no `Two`, and nothing
+// else defines the `close` of `Two`. [E0668]
+opaque type Two(n: Int) is Closable
+
+fn close[U](x: U) -> () | CloseError {
+  ()
+}

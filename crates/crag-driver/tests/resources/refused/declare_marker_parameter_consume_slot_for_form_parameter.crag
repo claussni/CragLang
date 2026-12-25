@@ -1,0 +1,10 @@
+// §23.2 rule 3: "Its module defines every function of its forms". `Guard` takes
+// every resource, and the function only those that name `Closable`: a `Guard`
+// of a type of another form is left without one. [E0668]
+opaque type Guard[T](size: Int)
+  where T is Resource
+  is Closable
+
+fn close[T: Closable](g: Guard[T]) -> () | CloseError {
+  ()
+}

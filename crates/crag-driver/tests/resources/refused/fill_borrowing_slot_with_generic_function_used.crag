@@ -1,0 +1,42 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §23.1 item 2:
+// "A type parameter stands for value types only, unless it is required to be a
+// resource, by where T is Resource or by a resource form as its bound, or it
+// appears in the signature only as the T of Ext[T], which fits any type." The U
+// of `keep` stands for value types only, so it takes no `Two`: it keeps the
+// borrow in a list, and the closure would read it after the release. The fault
+// is that of the declaration; ruling 25: "one mistake gives one error", so the
+// call of `run` gives no second one. [E0668]
+form Keeps[T] {
+  consume finish(t: T) -> ()
+  keep(t: T, f: (T) -> Int) -> List[() -> Int]
+  number(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Keeps
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn keep[U](x: U, f: (U) -> Int) -> List[() -> Int] {
+  [{ -> f(x) }]
+}
+
+fn number(t: Two) -> Int {
+  t.n
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn run[C: Keeps](mk: () -> C) -> () {
+  ext c = mk()
+  let gets = c.use { h -> h.keep({ y -> y.number() }) }
+  c.finish()
+  for g in gets { printLine("after the release: {g()}") }
+}
+
+fn f() -> () {
+  run(two)
+}

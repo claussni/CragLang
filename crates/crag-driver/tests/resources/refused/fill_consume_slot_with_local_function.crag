@@ -1,0 +1,11 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §5.6.4: "A fn
+// may be declared inside a block." The `close` of `f` is one of that block and
+// not of the module. [E0668]
+opaque type Two(n: Int) is Closable
+
+fn f() -> Int {
+  fn close(t: Two) -> () | CloseError {
+    ()
+  }
+  1
+}

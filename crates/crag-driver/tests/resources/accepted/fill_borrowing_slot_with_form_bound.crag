@@ -1,0 +1,39 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §23.1 item 2:
+// "A type parameter stands for value types only, unless it is required to be a
+// resource, by where T is Resource or by a resource form as its bound, or it
+// appears in the signature only as the T of Ext[T], which fits any type." `Two`
+// names `Closable`, so the `look` of a U bounded by it takes the `Two`; §23.2
+// rule 7: "Every other function of a resource form borrows".
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is { Closable, Looks }
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn look[U: Closable](x: U) -> Int {
+  1
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn peek[T: Looks](x: T) -> Int {
+  x.look()
+}
+
+fn f() -> Int {
+  ext t = two()
+  let n = t.use { h -> peek(h) }
+  t.finish()
+  n
+}

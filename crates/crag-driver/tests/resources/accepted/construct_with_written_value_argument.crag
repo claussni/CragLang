@@ -1,0 +1,13 @@
+// §23.1 item 2: "As a type argument only Ext[T], function types and other
+// resource types take one. A type parameter stands for value types only, unless
+// it is required to be a resource". `Holder` takes the value type Int.
+opaque type Holder[T](size: Int) is Closable
+
+fn close[T](h: Holder[T]) -> () | CloseError {
+  ()
+}
+
+fn f() -> () | CloseError {
+  ext h = Holder[Int](size: 1)
+  h.close()
+}

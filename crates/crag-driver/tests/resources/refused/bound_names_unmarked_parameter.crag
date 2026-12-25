@@ -1,0 +1,17 @@
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." The T of `leak` appears in the bound of M too, outside any Ext[T],
+// so it stands for value types only and does not take `Res`. [E0676]
+type Maker[T] = (make: () -> T)
+
+fn leak[T, M: Maker[T]](c: Ext[T], m: M) -> () {
+  let make = m.make
+  let kept = [make()]
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  leak(r, (make: fresh))
+  r.close()
+}

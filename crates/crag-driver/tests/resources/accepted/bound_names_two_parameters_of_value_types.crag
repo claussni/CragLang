@@ -1,0 +1,16 @@
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." K and V are named by the bound of E and take Str and Int, value
+// types.
+type Entry[K, V](key: K, value: V)
+
+fn pair[K, V, E: Entry[K, V]](k: Ext[K], v: Ext[V], e: E) -> Int {
+  1
+}
+
+fn f() -> Int {
+  ext k = "a"
+  ext v = 1
+  pair(k, v, Entry(key: "b", value: 2))
+}
