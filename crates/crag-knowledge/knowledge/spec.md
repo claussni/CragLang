@@ -4182,7 +4182,7 @@ Each violation is a compile error that names the resource, the position and, whe
 - A `let`, `var` or `ref` binding of a resource type. The message suggests `ext`.
 - A resource stored in a data structure or ref, returned from a function that is not an acquirer, or captured by a closure that escapes.
 - An acquirer call or resource constructor outside the initializer of an `ext` binding, the result of an acquirer (including a closure of acquirer type) or the first argument of `using`.
-- A resource type as a parent, field or type argument of a value type, given for a type parameter that is not required to be a resource (§23.1, item 2), or asked of an ordinary form other than `Show`.
+- A resource type as a field of an anonymous record or as a type argument of a value type, given for a type parameter that is not required to be a resource (§23.1, item 2), or asked of an ordinary form other than `Show`.
 - Any other expression of a resource type outside the positions of §23.1, item 3.
 - A resource not released on some path. The message names the exit, either a `return` or the end of the scope, and lists the consume functions that would end it.
 - A resource used after its release, or released twice. The message names the earlier consume call.

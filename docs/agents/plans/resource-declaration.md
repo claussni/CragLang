@@ -1,11 +1,12 @@
 # Plan: resource-declaration
 
-Status: **not blocked.** The rebuilt walk, the codes E0683 to E0686 and
-steps 1 to 9 were approved on 2026-12-24. Updated on 2026-12-25 for
-rulings 27 to 30, which drop the `resource` keyword. New since the
-approval, for the maintainer to confirm: the content of step 2, and step
-10. The questions P1 to P6 at the end hold up only the rows they name,
-never a whole step.
+Status: **approved, not blocked.** The rebuilt walk, the codes E0683 to
+E0686 and steps 1 to 9 were approved on 2026-12-24; the changes for
+rulings 27 to 32 (no `resource` keyword), E0687 for a false claim and step
+10 on 2026-12-25. Of step 10 only the hover line is built with this plan.
+P3 (first part) was approved as recommended; its second part, P4 and P6
+follow the recommendations and were not put to the maintainer
+separately.
 
 Written from reading. Nothing was built for this plan: what the programs
 of the fifth review do is the requester's report on a build of `2659e4d`,
@@ -1027,18 +1028,8 @@ verify with your own `target/debug/crag`.
 From the updated text. Each has a recommendation; none is decided here.
 Until an answer comes, the rows a question names are left out.
 
-**P1. The code for a type that holds a resource and names no form.**
-§23.1 item 2 opens with "A type is a resource type when it names a
-resource form […]; every other type is a value type", and later says "A
-type with a resource as a parent or field is itself a resource type and
-must name a form". So `opaque type Holder(r: Res)` is a value type by the
-first sentence and a resource type by the second, and §23.7 lists it
-twice, under "parent, field or type argument of a value type" and under "A
-type with a resource field or parent that names no resource form".
-*Recommend:* one code, E0683, as the plan has it, and drop "parent, field
-or" from the first bullet of §23.7. The alternative is a code of its own,
-E0687, for the second bullet; E0683 then keeps anonymous records and type
-arguments. Rows: the E0683 rows of step 2.
+**P1.** Settled as recommended: E0683 for all; §23.7's first bullet now
+names anonymous records and type arguments only.
 
 **P2.** Answered by ruling 32: writing out what is inferred is never an
 error; a false claim is E0687 (step 2a).
