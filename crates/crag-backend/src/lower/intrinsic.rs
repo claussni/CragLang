@@ -57,7 +57,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let out = self.scratch();
                 Ok(vec![self.runtime(RuntimeFn::RefRead, vec![cell, out])])
             }
-            (Intrinsic::RefDone, []) => {
+            (Intrinsic::RefDone, _) => {
                 self.push(Inst::CallRuntime {
                     func: RuntimeFn::RefDone,
                     args: Vec::new(),
