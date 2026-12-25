@@ -1284,3 +1284,20 @@ Format:
   `on Trap`, and at a task's end, the rule holds within that plan.
 - Alternatives: none.
 - By: session, 2026-12-26, for the maintainer to confirm
+
+## 2026-12-26: When and in what order dispose handlers run (rulings 35 and 36)
+- Context: §13.1, §13.3, §11.3; tests of round three of step 1 of the
+  plan `resource-declaration`. §13.1 held a value to the end of the
+  scope but let the optimizer remove counts; no order was given.
+- Decision:
+  - 35: a dispose handler runs at the end of the binding's scope, never
+    earlier because of the last use. The optimizer may release early only
+    values that neither have nor contain a dispose handler.
+  - 36: the bindings of a scope let go of their values in reverse order
+    of creation, at the normal end as after a trap or a cancellation. A
+    handler of the scope ends at its place in that order, so a value
+    created before the `on` of the same block is heard further out.
+- Alternatives: disposal at the last use; order of creation; leaving the
+  order open.
+- By: maintainer, 2026-12-26 (recorded by the session; §13.1, revision
+  1050)
