@@ -454,10 +454,11 @@ A marker is a type constraint with no definition beyond its name. Markers on a v
 | `ThreadUnsafe`, `ThreadSafe`, `ThreadBound` | Thread-safety of foreign libraries (§16.4). |
 | `Errno` | Opt-in `errno` capture for a foreign function (§16.3). |
 | `Storable` | Values can be kept in a store: Solid, not Secret, opaque parts with their own codec (§21.5). Inferred, or asserted with `is Storable`; `is not Storable` keeps a type out of every store. |
+| `Resource` | A resource type (Chapter 23): declared with `resource`, whichever resource form it names, or a union with such a member. Always inferred and never written in the `is` clause of a declaration; required of a type parameter with `where T is Resource`. |
 
 A negated marker, `is not F`, forbids a form. The type never fits `F`, defining a function that would make it fit is a compile error in any module, and subtypes inherit the ban. Automatic forms such as `Eq` are switched off the same way. Only declared types can forbid forms; anonymous records cannot.
 
-The markers that describe types — `Solid`, `Pure`, `Secret`, `Storable`, `Immediate` and `Deferred` — can also be required of a type parameter (§4.2). The others describe foreign libraries and functions.
+The markers that describe types — `Solid`, `Pure`, `Secret`, `Storable`, `Immediate`, `Deferred` and `Resource` — can also be required of a type parameter (§4.2). The others describe foreign libraries and functions.
 
 ```
 pub distinct type Password(raw: Bytes)
@@ -1545,7 +1546,7 @@ Three outcomes stay apart: a conflict reruns the block and delivers `emit retry`
 
 ### 9.6 `ext`: pessimistic external state
 
-Mutable foreign state (typically FFI handles) cannot be retried safely, so it is bound with `ext`, a locking ref of the compiler-owned type `Ext[T]`. `ext` offers the same access functions as `ref`; the closure runs exactly once while holding the lock. A resource type (Chapter 23) is bound with ext too, but offers only use (§23.3.2) and must be released on every path (§23.3.4). Accessing an `ext` is an `io` operation (§3.14).
+Mutable foreign state (typically FFI handles) cannot be retried safely, so it is bound with `ext`, a locking ref of the compiler-owned type `Ext[T]`. `ext` offers the same access functions as `ref`; the closure runs exactly once while holding the lock. A resource type (Chapter 23) is bound with ext too, but offers only use (§23.3.2) and must be released on every path (§23.3.4). `Ext[T]` itself fits any type. There is one `use` with a closure for `T is Resource` and one for `T is not Resource`; the other access functions of an `ext` require `T is not Resource`. A generic function that says neither can therefore take the binding and pass it on, but not access it. Accessing an `ext` is an `io` operation (§3.14).
 
 Accessing another `ext` inside an `ext` closure is a compile error, as reading a second ref is in an update closure (§9.5), so locks never nest and cannot deadlock. Accessing an `ext` inside an atomic block or update closure is a compile error too, since an attempt may rerun. A fiber waiting for the lock suspends without blocking its thread.
 
@@ -2795,7 +2796,7 @@ The module `std.core` is the prelude. The runtime defines it and imports it into
 | Type mappings | `discard`, `check`, `expect` and their prefixes | Prefixes (§8.5) |
 | Shared state | `Ref[T]`, `Ext[T]`, Dur\[T\], Slot\[T\], `update`, `use`, `swap`, `empty` | `ref` and `ext` bindings and their sugar (§9.3) |
 | Laziness | `Lazy[T]` | `lazy` (§6.10) |
-| Markers | `Solid`, `Pure`, `Secret`, `Immediate`, `Deferred` | `is` clauses |
+| Markers | `Solid`, `Pure`, `Secret`, `Immediate`, `Deferred`, `Resource` | `is` clauses |
 | Signals, traps and lifecycle handlers | `Signal`, Error, Trap and its family, TrapSignal, `LifecycleHandler`, `Dispose[T]`, `Embed`, `EmbedError` | `emit`, traps, `on`, `embed` |
 
 ### 19.4 Module layout
@@ -3895,7 +3896,7 @@ A resource is a value that must be released by an explicit operation whose outco
 ### 23.1 Principles
 
 1. A *resource* is a handle together with an obligation. The handle is ordinary data: a runtime reference, a foreign pointer, a number, or other resources. The obligation is that the resource is consumed exactly once: on every path, one call of one of its consume functions ends it. A form may offer several consume functions, and the program chooses which. A file, a wrapped pointer and a transaction protocol are all resources in this sense.
-2. `type` declares a value type and `resource` declares a resource type (§23.2); no type is both. A union with a resource member follows the rules of a resource type. No other value type has a resource type as a parent, field or type argument; only `Ext[T]` and function types may mention one. A type parameter stands for value types only, unless a resource form bounds it or it is the `T` of `Ext[T]` and its `use`. An ordinary form is never asked of a resource type, except that a borrow can be shown (`Show`), directly or by interpolation.
+2. `type` declares a value type and `resource` declares a resource type (§23.2); no type is both. A union with a resource member follows the rules of a resource type. A `type` alias may name such a union; it is only another name for it and follows the same rules. No other value type has a resource type as a parent, field or type argument; only `Ext[T]` and function types may mention one. Every resource type carries the marker `Resource` (§3.11). A type parameter stands for value types only, unless it is required to be a resource, by `where T is Resource` or by a resource form as its bound, or it appears in the signature only as the `T` of `Ext[T]`, which fits any type. An ordinary form is never asked of a resource type, except that a borrow can be shown (`Show`), directly or by interpolation, also in a generic function that requires `T is Resource` beside the bound `Show`.
 3. A resource is second-class. An expression of a resource type may appear only in the positions listed here, and everywhere else it is a compile error:
    - *In flight*, the result of an acquirer call or a resource constructor: as the initializer of an `ext` binding, as the result of an acquirer, or as the first argument of `using` (§23.3.1, §23.4).
    - *Owned*, by an `ext` binding (§9.6): the binding is named only as the receiver of `use` or of a consume call, as the argument for an `Ext[T]` parameter, or in the result of an acquirer, which moves it (§23.3).
@@ -3937,12 +3938,12 @@ Rules:
 
 1. `consume` is a contextual keyword, valid only before a function in a form body (§2.5). A form without a consume function is an ordinary form, and nothing in this chapter applies to it.
 2. A `resource` declaration names at least one resource form in its `is` clause, and only a `resource` declaration may name one. Defining the functions of a form is not enough, so a type that happens to have a function named `close` does not become a resource. This is the one place where a type declares a form (the rule in Chapter 4 that fitting is never declared on a type). `resource` is a contextual keyword, valid only where a declaration starts (§2.5).
-3. A `resource` is opaque: only its own module can construct it or read its fields. `opaque` and `distinct` are not written on it. Its parents, if any, are resource types. Its module defines every function of its forms, except the derived `close` of `Closable` (§23.5.4). It should also declare an `on Dispose` handler (§23.6); the runtime alone calls that function, and a direct call of it is a compile error.
+3. A `resource` is opaque: only its own module can construct it or read its fields. `opaque` and `distinct` are not written on it. Its parents, if any, are resource types. A borrow of it may be given where a parent is expected, but an owned resource keeps its exact type: it is not bound or returned as its parent, because the parent's consume functions would leave the rest unreleased. Its module defines every function of its forms, except the derived `close` of `Closable` (§23.5.4). It should also declare an `on Dispose` handler (§23.6); the runtime alone calls that function, and a direct call of it is a compile error.
 4. A resource form has exactly one type parameter, the resource type.
 5. A consume function ends the resource whatever it returns. A failed release is reported through the result and never retried: the resource is gone either way. The value is then marked released, and its `Dispose` handler does not run for it (§11.5). A trap inside a consume function releases the value the same way.
 6. The result of a consume function cannot contain a resource type.
 7. Every other function of a resource form borrows (§23.3.3). So does any other function with a parameter of the resource type.
-8. A resource type is never `Solid` (§3.11) or `Storable` (Chapter 21), so it cannot appear in a signal or a durable slot. The automatic forms that compare or copy values, such as `Eq`, are switched off for it (§3.11). `Show` stays, because showing a borrow only reads it.
+8. A resource type is never `Solid` (§3.11) or `Storable` (Chapter 21), so it cannot appear in a signal or a durable slot. The automatic forms that compare or copy values, such as `Eq`, are switched off for it (§3.11). `Show` stays, because showing a borrow only reads it. `Hash` is switched off too: the content of a resource can't be hashed safely and repeatably, so all it could give is a hash of the internal handle.
 
 > **Hint.** A form with several consume functions describes a protocol: a `Transaction` must end in `commit` or in `abort`, and the compiler checks that exactly one of them runs on every path.
 
@@ -4003,10 +4004,10 @@ fn copyAll(src: Ext[File], dst: Ext[File]) -> () | IoError { … }   // borrows 
 
 The owner releases a resource by calling a consume function on its binding, which is made on the binding itself rather than through use. The call takes the lock, runs the function and ends the binding. Whether a call is a consume call is decided by the function it resolves to (§5.6.1), never by its name.
 
-1. On every path out of the binding's scope, exactly one consume function of the form has run: normal completion, `return`, `break`, `continue`, `pass`, an `else` part, and an error value leaving the block. A move (§23.3.1) counts as a release. Traps and cancellation are not paths (§23.6). A `return` in a trap handler belongs to the trap: the resources that it leaves open go to their `Dispose` handlers.
+1. On every path out of the binding's scope, exactly one consume function of the form has run: normal completion, `return`, `break`, `continue`, `pass`, an `else` part, and an error value leaving the block. A move (§23.3.1) counts as a release. Traps and cancellation are not paths (§23.6). A `return` in a trap handler belongs to the trap: the resources that it leaves open go to their `Dispose` handlers. A resource that the handler itself binds is released in the handler like any other.
 2. After a consume call the binding is dead, and any later use is a compile error. A consume call or a move inside a loop, on a binding declared outside it, is a compile error.
-3. A resource is consumed within its scope, and a block nested in it (an `if` or `else`, a `case` arm, the right operand of `and` or `or`, an inner block) is part of that scope. Only the paths count: each path consumes the resource exactly once (rule 1). If one arm consumes it and another arm that continues does not, that is a compile error, reported once, that names the other arm.
-4. Release happens only in the owner's own scope and in the task that binds the resource, because tasks have independent lifetimes. A nested block may release it, a nested task or closure never. A consume call or a move inside a closure, a local function, a `lazy` value, a handler, a combinator branch, a task started through a group, an `atomic` block or an update closure is a compile error, because that code may run zero times, several times or after the owner. An `else` part (§7.1.1) is not such a closure: it runs at most once, in the owner's scope, and must leave. Closures may still borrow, and so may combinator branches, which end before the call does (§10.1). A task started through a group lives until the group ends, so it holds only a resource bound outside the closure of the group, or a borrow received outside it. The same holds for a handler that covers the start of a task (§11.3). In a function that is given the group as a parameter, no binding, borrow or Ext\[T\] parameter counts as bound outside. A guard of a `case` arm releases and moves nothing either: when it fails, the next arm runs with the resource already gone. A consume call refused by this rule does not count as the release.
+3. A resource is consumed within its scope, and a block nested in it (an `if` or `else`, a `case` arm, the right operand of `and` or `or`, an inner block) is part of that scope. Only the paths count: each path consumes the resource exactly once (rule 1). If one arm consumes it and another arm that continues does not, that is a compile error, reported once, that names both arms.
+4. Release happens only in the owner's own scope and in the task that binds the resource, because tasks have independent lifetimes. A nested block may release it, a nested task or closure never. A consume call or a move inside a closure, a local function, a `lazy` value, a handler, a combinator branch, a task started through a group, an `atomic` block or an update closure is a compile error, because that code may run zero times, several times or after the owner. An `else` part (§7.1.1) is not such a closure: it runs at most once, in the owner's scope, and must leave. Closures may still borrow, and so may combinator branches, which end before the call does (§10.1). A task started through a group lives until the group ends, so it holds only a resource bound outside the closure of the group, or a borrow received outside it. The same holds for a handler that covers the start of a task (§11.3). In a function that is given the group as a parameter, no binding, borrow or Ext\[T\] parameter counts as bound outside. A guard of a `case` arm releases and moves nothing either: when it fails, the next arm runs with the resource already gone. A refused consume call or move, whichever rule refuses it, still counts as the release for further checking, so one mistake gives one error.
 5. The prefixes of §2.8 and §8.4 apply to a consume call like to any call; `~ f.close()` discards the result but keeps its errors in the type.
 6. An `on` handler may run at any point of what it covers, the rest of its block (§8.3.1, §11.3). A binding that the handler holds (§23.3.3, rule 5) can therefore not be released or moved there. To use a resource in a handler, put the handler and the code it covers in an inner block and release the resource after that block. A trap handler goes further: in what it covers, no resource bound outside its block is released or moved, whether the handler holds it or not. After a trap the program goes on behind the block, and nobody could tell whether the resource was already consumed.
 7. A release is never hidden behind another name. A consume function is not used as a value, and it fills only a slot marked `consume`. The slots of a resource form are filled only by the type’s own functions, or by the same slot of a generic caller.
@@ -4181,7 +4182,7 @@ Each violation is a compile error that names the resource, the position and, whe
 - A `let`, `var` or `ref` binding of a resource type. The message suggests `ext`.
 - A resource stored in a data structure or ref, returned from a function that is not an acquirer, or captured by a closure that escapes.
 - An acquirer call or resource constructor outside the initializer of an `ext` binding, the result of an acquirer (including a closure of acquirer type) or the first argument of `using`.
-- A resource type as a parent, field or type argument of a value type, given for a type parameter that no resource form bounds, or asked of an ordinary form other than `Show`.
+- A resource type as a parent, field or type argument of a value type, given for a type parameter that is not required to be a resource (§23.1, item 2), or asked of an ordinary form other than `Show`.
 - Any other expression of a resource type outside the positions of §23.1, item 3.
 - A resource not released on some path. The message names the exit, either a `return` or the end of the scope, and lists the consume functions that would end it.
 - A resource used after its release, or released twice. The message names the earlier consume call.
@@ -4190,7 +4191,7 @@ Each violation is a compile error that names the resource, the position and, whe
 - A consume function used as a value, or one that would fill a slot not marked `consume`.
 - A release inside a closure, a local function, a `lazy` value, a handler, a guard of a `case` arm, a combinator branch, a group task, an `atomic` block or an update closure.
 - A release of a borrow.
-- Paths that join with the binding in different states. The message names the arm that releases it.
+- Paths that join with the binding in different states. The message names both: the arm that releases it and the one that does not.
 - A `type` that names a resource form; a `resource` that names none, that does not define all functions of its forms (except a derived close, §23.5.4), that has a parent which is no resource type, or that is written with `opaque` or `distinct`.
 - A consume call or a move inside a loop or a closure; using on a form with several consume functions; a resource form without exactly one type parameter; a consume function whose result contains a resource type; an ext initializer with other members and no else part; a using body whose result mentions a resource type; an acquirer that returns a borrow; a direct call of the function named by on Dispose.
 
@@ -4198,7 +4199,7 @@ Each violation is a compile error that names the resource, the position and, whe
 
 The first draft of this chapter left these points open. They are now decided:
 
-1. **No call sugar.** A borrowing call on a resource binding is written `f.use { h -> h.read(16) }`; `f.read(16)` on the binding is a compile error (§23.3.2). The only calls made on the binding itself are consume calls.
+1. **No call sugar.** A borrowing call on a resource binding is written `f.use { h -> h.read(16) }`; `f.read(16)` on the binding is a compile error (§23.3.2). The only calls made on the binding itself are consume calls and calls of functions that take an Ext\[T\].
 2. **Moves in acquirers.** Naming an owned binding in an acquirer's result moves it to the caller (§23.3.1). It is the only move, it lets acquirers compose, and it is banned in loops and closures.
 3. **Resource fields and derived `close`.** A holder's consume function reaches a resource field by its path, as an owned binding; a borrowing function gets a borrow for one call (§23.5.4). The compiler derives `close` for a holder that declares `Closable` and defines none.
 4. **`using`.** One resource per `using`; several resources nest. There is no `using(a, b)`.
@@ -4238,7 +4239,7 @@ The first draft of this chapter left these points open. They are now decided:
 | UFCS | Uniform function call syntax: `x.f(a)` means `f(x, a)` | §6.3 |
 | Unit record | A record type without fields, which like a tag has a single value written by its name, e.g. `type Timeout(..Error)` | §3.3 |
 | Value condition | A `where` clause on a type that every value must satisfy | §3.10.1 |
-| Resource / resource type | A type that declares a resource form; it is bound only by ext and must be released exactly once on every path | Ch. 23 |
+| Resource / resource type | A type declared with resource, which names a resource form; it is bound only by ext and must be released exactly once on every path | Ch. 23 |
 | consume function | A function of a resource form, marked consume, that ends the resource it takes | §23.2 |
 | Acquirer | A function whose result type has a resource member; callable only in the allowed positions | §23.3.1 |
 | Borrow | A parameter of resource type: the value for one call, which cannot be stored, returned or released | §23.3.3 |
@@ -4287,7 +4288,7 @@ In `package.crag`, `rules` opens the rules block, and inside it `layers`, `expos
 
 | Name | Kind |
 | --- | --- |
-| `Solid`, `Pure`, `Secret`, `Storable`, `Immediate`, `Deferred` | Markers |
+| `Solid`, `Pure`, `Secret`, `Storable`, `Immediate`, `Deferred`, `Resource` | Markers |
 | `ThreadUnsafe`, `ThreadSafe`, `ThreadBound`, `Errno` | FFI markers |
 | `Ref[T]`, `Ext[T]`, `Dur[T]`, Slot\[T\] | Compiler-owned ref types |
 | `Fields[R, T]` | Compiler-known form |
