@@ -602,6 +602,9 @@ pub enum Intrinsic<'db> {
     /// Forgets the handlers since the mark; the function values after it,
     /// those handlers, stay live until then.
     SignalReset,
+    /// Runs the dispose handlers of what a trap dropped on its way to the
+    /// handler that takes it (§8.3.1, §13.3).
+    Dispose,
 }
 
 impl Intrinsic<'_> {
@@ -651,6 +654,7 @@ impl Intrinsic<'_> {
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
             | Intrinsic::SignalReset
+            | Intrinsic::Dispose
             | Intrinsic::TestFailure
             | Intrinsic::Site(_) => true,
             Intrinsic::Sleep
@@ -862,7 +866,8 @@ impl Intrinsic<'_> {
             | Intrinsic::SignalDrain
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
-            | Intrinsic::SignalReset => false,
+            | Intrinsic::SignalReset
+            | Intrinsic::Dispose => false,
         }
     }
 }

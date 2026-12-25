@@ -223,7 +223,8 @@ pub struct Heap {
     meter: Option<HeapMeter>,
     /// Boxes whose dispose handlers must run before they are freed, each
     /// with a reference of its own, in the order their counts reached
-    /// zero (Implementation Plan §11.6.11).
+    /// zero (Implementation Plan §11.6.11). They belong to the fiber that
+    /// runs, which takes them along when it leaves its worker.
     disposals: VecDeque<*mut u8>,
 }
 
@@ -271,9 +272,16 @@ impl Heap {
         self.disposals.pop_front()
     }
 
-    /// Takes the queue, each box with the queue's reference to it.
-    pub(crate) fn take_disposals(&mut self) -> Vec<*mut u8> {
-        self.disposals.drain(..).collect()
+    /// Puts in the queue of the fiber about to run, `own`, with whatever was
+    /// queued while none ran.
+    pub(crate) fn enter_disposals(&mut self, own: &mut VecDeque<*mut u8>) {
+        own.extend(self.disposals.drain(..));
+        std::mem::swap(&mut self.disposals, own);
+    }
+
+    /// Takes the queue out, each box with the queue's reference to it.
+    pub(crate) fn take_disposals(&mut self) -> VecDeque<*mut u8> {
+        std::mem::take(&mut self.disposals)
     }
 
     /// How many boxes wait for their dispose handlers.

@@ -18,12 +18,12 @@
 //!
 //! Each binding and each closure gets a level: Local when it is used only
 //! in its frame, Scoped when a task captures it that ends before the scope
-//! does, or inherits it as a signal handler (§11.3), and Escaping when it is returned, stored, emitted, captured by an
-//! escaping closure, or passed to a function whose use of it is unknown. A
-//! call passes an argument at the level the callee's summary gives its
-//! parameter; a function's summary is the level of its parameters, solved
-//! with its group's errors and effects (§11.5.2). The levels of a body
-//! grow from Local until nothing changes.
+//! does, or inherits it as a signal handler (§11.3), and Escaping when it is
+//! returned, stored, emitted, captured by an escaping closure, or passed to
+//! a function whose use of it is unknown. A call passes an argument at the
+//! level the callee's summary gives its parameter; a function's summary is
+//! the level of its parameters, solved with its group's errors and effects
+//! (§11.5.2). The levels of a body grow from Local until nothing changes.
 //!
 //! The levels decide where closure conversion places a closure (§11.5.9)
 //! and check the bindings-only values: refs, `ext` cells and the closures
@@ -34,11 +34,11 @@ use std::collections::{HashMap, HashSet};
 
 use crag_db::Db;
 use crag_hir::{
-    BindingId, BindingKind, Body, Expr, ExprId, FieldArg, ItemId, PRELUDE, Pat, PatId, Program,
-    Stmt, c_function, hir_body,
+    BindingId, BindingKind, Body, Expr, ExprId, FieldArg, ItemId, ItemKind, PRELUDE, Pat, PatId,
+    Program, Stmt, c_function, hir_body, item_tree, module_index,
 };
 
-use crate::def::{TypeDefKind, place_positional, signature, type_def};
+use crate::def::{TypeDefKind, place_positional, signature, type_def, type_header, type_parent};
 use crate::generic::mentions;
 use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{Callee, ErrorKind, Site, TypeError};
@@ -863,7 +863,8 @@ fn handler_levels<'db>(
 const GROUP_PARTS: usize = 256;
 
 /// Whether a value of a type may hold a task group, or a function that
-/// captures one.
+/// captures one. A value may be of any subtype of its type, and what is not
+/// known of those counts as yes.
 fn may_hold_group<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -890,22 +891,52 @@ fn may_hold_group<'db>(
         TyKind::Named(item, args) => {
             item.module(db).path(db) == TASKS
                 || any(args.clone())
+                || unlisted_subtypes(db, program, *item, !args.is_empty())
+                || any(record_subtypes(db, program, ty))
                 || match &type_def(db, program, *item).kind {
                     TypeDefKind::Alias(target) | TypeDefKind::Refined(target) => {
                         any(vec![subst(db, program, *target, *item, args)])
                     }
-                    TypeDefKind::Record { .. } => {
-                        any(fields_of(db, program, ty)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(_, t)| t)
-                            .collect())
-                            || any(record_subtypes(db, program, ty))
-                    }
-                    TypeDefKind::Builtin(_) | TypeDefKind::Tag | TypeDefKind::Form => false,
+                    TypeDefKind::Record { .. } => match fields_of(db, program, ty) {
+                        Some(fields) => any(fields.into_iter().map(|(_, t)| t).collect()),
+                        None => true,
+                    },
+                    TypeDefKind::Form => true,
+                    TypeDefKind::Builtin(_) | TypeDefKind::Tag => false,
                 }
         }
     }
+}
+
+/// Whether a type has subtypes that `record_subtypes` leaves out: those
+/// with type parameters, and all of them when the type has arguments.
+#[crag_db::tracked(returns(copy))]
+fn unlisted_subtypes<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: ItemId<'db>,
+    has_args: bool,
+) -> bool {
+    let types = module_index(db, program).modules.values().flat_map(|&m| {
+        let items = item_tree(db, m).items.iter().map(|i| i.id);
+        items.filter(|id| *id.kind(db) == ItemKind::Type)
+    });
+    types
+        .filter(|&id| has_args || !type_header(db, program, id).params.is_empty())
+        .any(|id| {
+            let mut seen = HashSet::from([id]);
+            let mut next = type_parent(db, program, id);
+            while let Some(TyKind::Named(parent, _)) = next.map(|p| p.kind(db)) {
+                if *parent == ty {
+                    return true;
+                }
+                if !seen.insert(*parent) {
+                    return false;
+                }
+                next = type_parent(db, program, *parent);
+            }
+            false
+        })
 }
 
 /// The bindings declared anywhere inside an expression: by its

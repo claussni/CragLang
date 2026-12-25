@@ -54,6 +54,7 @@ pub mod codec;
 mod collections;
 pub mod debug;
 mod deque;
+mod dispose;
 pub mod dur;
 mod env;
 mod epoch;
@@ -132,7 +133,7 @@ pub fn runtime_fn_addr(func: RuntimeFn) -> usize {
         RuntimeFn::TextConcat => text::rt_text_concat as *const () as usize,
         RuntimeFn::TextEquals => text::rt_text_equals as *const () as usize,
         RuntimeFn::TextShow => text::rt_text_show as *const () as usize,
-        RuntimeFn::Disposal => rc::rt_disposal as *const () as usize,
+        RuntimeFn::Disposal => dispose::rt_disposal as *const () as usize,
         RuntimeFn::Yield => sched::rt_yield as *const () as usize,
         RuntimeFn::Sleep => io::rt_sleep as *const () as usize,
         RuntimeFn::IoRead => io::rt_io_read as *const () as usize,

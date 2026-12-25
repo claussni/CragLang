@@ -34,11 +34,13 @@ use crag_abi::{
 };
 
 use crate::cancel::Waiting;
+use crate::dispose::Disposing;
 use crate::heap::Heap;
 use crate::meter::{Meter, Metering};
 use crate::rc::Types;
 use crate::sched::{Local, PARK_NONE, WaitReason, settle};
 use crate::scope::Member;
+use crate::sentinel::finish_check;
 use crate::side_stack::SideStack;
 use crate::stack::StackMemory;
 use crate::stm::TxLog;
@@ -87,6 +89,9 @@ pub struct TaskContext {
     pub(crate) wake_words: [AtomicU64; 2],
     /// Not zero once the task is cancelled (Plan §11.7.4).
     pub(crate) cancel: AtomicUsize,
+    /// How many dispose handlers the task is in, for whose end a
+    /// cancellation waits.
+    pub(crate) disposes: AtomicUsize,
     /// How many regions where cancellation waits the fiber is in. Only the
     /// fiber itself changes it.
     pub(crate) no_cancel: AtomicUsize,
@@ -201,7 +206,7 @@ pub struct Fiber {
     pub(crate) side: SideStack,
     /// The function's arguments and results. They live on the heap, not on
     /// the fiber stack, so the entry stub's pointers to them survive growth.
-    _args: Box<[u64]>,
+    args: Box<[u64]>,
     results: Box<[u64; 2]>,
     /// Why it trapped, once it has.
     pub(crate) trap: Option<Trap>,
@@ -223,6 +228,14 @@ pub struct Fiber {
     pub(crate) ext: Option<crate::ext::Held>,
     /// The signals of the blocks it runs in (Plan §11.7.10).
     pub(crate) signals: crate::signals::Signals,
+    /// The boxes it dropped whose dispose handlers have yet to run, while it
+    /// is on no worker; the worker's heap has them while it runs.
+    disposals: VecDeque<*mut u8>,
+    /// The dispose handlers that run, innermost last.
+    pub(crate) disposing: Vec<Disposing>,
+    /// How its code ended, while it runs the dispose handlers of what it
+    /// still held.
+    pub(crate) ended: Option<(FiberState, Option<Trap>)>,
     /// Whether no one waits for it, as for a deferred dispose handler
     /// (Plan §11.7.12): the scheduler drops it when it stops.
     pub(crate) detached: bool,
@@ -246,7 +259,7 @@ impl Fiber {
     ) -> io::Result<Box<Fiber>> {
         let stack = StackMemory::new(config.initial_stack)?;
         let args: Box<[u64]> = args.into();
-        let mut results = Box::new([0u64; 2]);
+        let results = Box::new([0u64; 2]);
         let ctx = Arc::new(TaskContext {
             stack_limit: AtomicUsize::new(0),
             // No chunk yet: the first push finds no room and asks for one,
@@ -265,6 +278,7 @@ impl Fiber {
             park: AtomicUsize::new(0),
             wake_words: [AtomicU64::new(0), AtomicU64::new(0)],
             cancel: AtomicUsize::new(0),
+            disposes: AtomicUsize::new(0),
             no_cancel: AtomicUsize::new(0),
             raise: AtomicU64::new(0),
             raise_position: AtomicU64::new(0),
@@ -277,44 +291,15 @@ impl Fiber {
             io_hold: Mutex::new(Vec::new()),
         });
 
-        // The first switch into the fiber pops six registers and returns, so
-        // lay out what it will pop: the values `fiber_start` expects in
-        // callee-saved registers, then `fiber_start` as the return address.
-        // Sixteen bytes stay free above, so the stack is aligned as the C
-        // calling convention requires when `fiber_start` makes its call.
-        let frame: [usize; 7] = [
-            args.as_ptr() as usize,            // r15: third stub argument
-            func,                              // r14: second stub argument
-            Arc::as_ptr(&ctx) as usize,        // r13: the task context
-            stub,                              // r12: the function to call
-            results.as_mut_ptr() as usize,     // rbx: fourth stub argument
-            0,                                 // rbp: ends the frame-pointer chain
-            fiber_start as *const () as usize, // return address
-        ];
-        let sp = stack.top() - 16 - size_of_val(&frame);
-        // SAFETY: the stack is at least a page, freshly mapped and writable,
-        // and the frame lies just below its top.
-        unsafe { (sp as *mut [usize; 7]).write(frame) };
-        ctx.saved_sp.store(sp, Ordering::Relaxed);
-
-        // In stress mode start with a limit no frame passes, so the very
-        // first check already moves the stack.
-        let limit = if config.torture {
-            sp
-        } else {
-            stack.low() + STACK_MARGIN as usize
-        };
-        ctx.stack_limit.store(limit, Ordering::Relaxed);
-
-        Ok(Box::new(Fiber {
+        let mut fiber = Box::new(Fiber {
             ctx,
             stack,
-            limit,
+            limit: 0,
             state: FiberState::Runnable,
             config,
             growths: 0,
             side: SideStack::new(config.side_chunk),
-            _args: args,
+            args,
             results,
             trap: None,
             caught_stack: Vec::new(),
@@ -325,8 +310,65 @@ impl Fiber {
             tx: None,
             ext: None,
             signals: Default::default(),
+            disposals: VecDeque::new(),
+            disposing: Vec::new(),
+            ended: None,
             detached: false,
-        }))
+        });
+        fiber.lay_start(stub, func);
+        Ok(fiber)
+    }
+
+    /// Lays out the fiber's stack so that the next switch into it calls the
+    /// function at `func` through the stub at `stub`, with the arguments in
+    /// `args`. Nothing on the stack is in use.
+    fn lay_start(&mut self, stub: usize, func: usize) {
+        // The first switch into the fiber pops six registers and returns, so
+        // lay out what it will pop: the values `fiber_start` expects in
+        // callee-saved registers, then `fiber_start` as the return address.
+        // Sixteen bytes stay free above, so the stack is aligned as the C
+        // calling convention requires when `fiber_start` makes its call.
+        let frame: [usize; 7] = [
+            self.args.as_ptr() as usize,        // r15: third stub argument
+            func,                               // r14: second stub argument
+            Arc::as_ptr(&self.ctx) as usize,    // r13: the task context
+            stub,                               // r12: the function to call
+            self.results.as_mut_ptr() as usize, // rbx: fourth stub argument
+            0,                                  // rbp: ends the frame-pointer chain
+            fiber_start as *const () as usize,  // return address
+        ];
+        let sp = self.stack.top() - 16 - size_of_val(&frame);
+        // SAFETY: the stack is at least a page, mapped and writable, and the
+        // frame lies just below its top.
+        unsafe { (sp as *mut [usize; 7]).write(frame) };
+        self.ctx.saved_sp.store(sp, Ordering::Relaxed);
+
+        // In stress mode start with a limit no frame passes, so the very
+        // first check already moves the stack.
+        self.limit = if self.config.torture {
+            sp
+        } else {
+            self.stack.low() + STACK_MARGIN as usize
+        };
+        finish_check(&self.ctx, self.limit);
+    }
+
+    /// Readies the fiber, which has stopped, to call the function at `func`
+    /// with `arg`, on its stack from the top.
+    ///
+    /// # Safety
+    ///
+    /// As for `new`, with one parameter; and what the fiber left on its
+    /// stacks is dead.
+    pub(crate) unsafe fn restart(&mut self, stub: usize, func: usize, arg: u64) {
+        let ctx = &self.ctx;
+        ctx.status.store(0, Ordering::Relaxed);
+        ctx.raise.store(0, Ordering::Relaxed);
+        ctx.side_ptr.store(0, Ordering::Relaxed);
+        ctx.side_end.store(0, Ordering::Relaxed);
+        crate::cancel::waited(ctx);
+        self.args = Box::new([arg]);
+        self.lay_start(stub, func);
     }
 
     pub fn state(&self) -> FiberState {
@@ -494,6 +536,10 @@ impl Worker {
     /// `Finished`, `Trapped`, `Paused`, `Runnable` after a preemption or
     /// when it was woken while it suspended, or `Waiting` when it suspended
     /// and waits for a wake.
+    ///
+    /// A fiber whose code stopped first runs the dispose handlers of what it
+    /// still held, starting here, on the thread that dropped it, and counts
+    /// as stopped once they are through (Specification §10.2.1, §13.3).
     pub fn resume(&mut self, fiber: &mut Fiber) -> FiberState {
         assert!(
             matches!(fiber.state, FiberState::Runnable | FiberState::Paused),
@@ -505,11 +551,33 @@ impl Worker {
         // switch returns.
         let worker: *mut Worker = self;
         let fiber: *mut Fiber = fiber;
-        // SAFETY: both pointers come from live exclusive references. The
-        // switch saves this context on the system stack and continues the
-        // fiber at its saved stack pointer, which `Fiber::new` or the routine
-        // that suspended the fiber left pointing at a switch frame. It
-        // returns when the fiber switches back.
+        // SAFETY: both pointers come from live exclusive references, and a
+        // fiber that stopped is still this worker's.
+        unsafe {
+            loop {
+                let state = Worker::enter(worker, fiber);
+                if !matches!(state, FiberState::Finished | FiberState::Trapped) {
+                    return state;
+                }
+                if !crate::dispose::after_stop(worker, fiber) {
+                    return (*fiber).state;
+                }
+            }
+        }
+    }
+
+    /// Switches to the fiber, and gives its state once it switched back.
+    ///
+    /// # Safety
+    ///
+    /// Both are live and used by nothing else, and the fiber is ready to
+    /// run.
+    unsafe fn enter(worker: *mut Worker, fiber: *mut Fiber) -> FiberState {
+        // SAFETY: as the caller promises. The switch saves this context on
+        // the system stack and continues the fiber at its saved stack
+        // pointer, which `lay_start` or the routine that suspended the fiber
+        // left pointing at a switch frame. It returns when the fiber
+        // switches back.
         unsafe {
             let ctx = Arc::as_ptr(&(*fiber).ctx);
             (*ctx).fiber.store(fiber, Ordering::Relaxed);
@@ -518,6 +586,7 @@ impl Worker {
                 .heap
                 .store(&raw mut (*worker).heap, Ordering::Relaxed);
             (*fiber).state = FiberState::Running;
+            (*worker).heap.enter_disposals(&mut (*fiber).disposals);
             if let Some(metering) = &(*fiber).metering {
                 (*worker).heap.meter(metering.memory, &(*ctx).fuel);
             }
@@ -543,6 +612,9 @@ impl Worker {
                 crate::lazy::stopped(&*ctx, (*fiber).trap.as_ref().map(|t| t.kind));
                 crate::signals::stopped(&mut *fiber, &mut (*worker).heap, &(*worker).types);
                 crate::epoch::unpin(&*ctx, &mut (*worker).heap);
+            } else {
+                // It may go on on another worker.
+                (*fiber).disposals = (*worker).heap.take_disposals();
             }
             match status {
                 STATUS_FINISHED => (*fiber).state = FiberState::Finished,

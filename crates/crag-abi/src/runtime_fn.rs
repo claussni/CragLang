@@ -144,6 +144,12 @@ table! {
         /// release that may free boxes, and calls each `code(ctx, ptr)`, which
         /// takes the reference. The runtime clears the box's word of the code
         /// first, so the next time its count reaches zero it is freed.
+        ///
+        /// The queue is the task's. Until the same code calls again, or a trap
+        /// leaves it, the handler runs: the boxes behind its own are kept from
+        /// the code in it, and a cancellation waits (§10.4). Code that a trap
+        /// leaves does not call this for what it releases; the trap's handler
+        /// does, or the runtime runs the handlers when the task ends.
         Disposal = 14 => "rt_disposal",
 
         /// `rt_yield(ctx)`.
@@ -220,10 +226,6 @@ table! {
         /// cancels the others, and once all are given the scope ends and the
         /// parent traps with its kind. Only the parent calls it; a cancelled
         /// parent cancels the tasks and goes on giving them.
-        ///
-        /// [`SCOPE_DISPOSE`] when tasks that stopped left dispose handlers to
-        /// run: the call queued their boxes for `Disposal`, and the parent
-        /// drains the queue before it calls again.
         ScopeNext = 23 => "rt_scope_next",
 
         /// `rt_scope_result(ctx, scope, index) -> (w0, w1)`.
@@ -1140,10 +1142,6 @@ pub const START_EXEMPT: u64 = 1 << 2;
 
 /// The index `rt_scope_next` gives once every task has been given.
 pub const SCOPE_DONE: u64 = u64::MAX;
-
-/// The index `rt_scope_next` gives when the parent has dispose handlers to
-/// run before it asks again.
-pub const SCOPE_DISPOSE: u64 = u64::MAX - 1;
 
 /// A task that returned: its results wait in the scope.
 pub const TASK_RETURNED: u64 = 0;

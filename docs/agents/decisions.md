@@ -1150,3 +1150,36 @@ Format:
       is an error; the session reads the same for `is not Resource`.
 - Alternatives: inheriting forms; refusing a written `is Resource`.
 - By: maintainer, 2026-12-25 (recorded by the session)
+
+## 2026-12-25: Who runs dispose handlers (resource-declaration, step 1, round 2)
+- Context: §13.3, §10.2.1, §10.4, §8.3.1. Corrects point 2 of the entry
+  "Handlers a started task inherits". The queue of values to dispose of
+  belonged to a worker's heap, so what a fiber had queued stayed behind
+  when a dispose handler suspended and the fiber went on elsewhere.
+- Decision:
+  1. The queue belongs to the fiber. The heap holds it only while the
+     fiber runs; `Worker::resume` swaps it in and out.
+  2. A stopping task runs the dispose handlers of what it still held
+     itself, returned, cancelled or trapped: the worker restarts the same
+     fiber for each, before the scope learns that the task stopped. The
+     first starts on the thread that dropped the values. `SCOPE_DISPOSE`
+     is gone. The same holds for `main`.
+  3. Such a task keeps the signal handlers it inherited until then, and
+     gives them up from the innermost on, since a dispose handler may
+     emit (§11.3).
+  4. While a dispose handler runs, the values queued behind its own are
+     set aside, so a handler that is cut short does not take others with
+     it, and cancellation waits (§10.4), also for groups it opens.
+  5. Code that a trap leaves queues what it releases, and the handlers
+     run at the block of the trap handler, before that one (§8.3.1), or
+     at the task's end. By then the signal handlers of the blocks left are
+     gone: their environments may be released before the other values. So
+     what such a dispose handler emits goes to the handlers around them.
+  6. `may_hold_group` says yes for a type with subtypes that
+     `record_subtypes` does not list.
+- Alternatives: 2: a fiber for each handler (rejected: the scope would
+  have to wait for it); the scope's parent, as before (rejected: another
+  thread, and later than the drop). 5: ordering the releases on each trap
+  path after a reset of the handlers (rejected: the checks are inserted
+  where the marks are not known).
+- By: implementer, 2026-12-25

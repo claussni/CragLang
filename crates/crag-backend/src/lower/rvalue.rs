@@ -416,10 +416,10 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// the root's (§11.3). The handler gets a reference of its own, and one
     /// to its environment, which its code releases as any function value's
     /// does; the caller keeps the signal's, and the block or the task that
-    /// has the handler keeps the environment's. The handler runs where the signal is
-    /// emitted, so a trap in it goes on from there: to the block returned,
-    /// which the caller ends with `pass_trap` once it has released what it
-    /// holds.
+    /// has the handler keeps the environment's. The handler runs where the
+    /// signal is emitted, so a trap in it goes on from there: to the block
+    /// returned, which the caller ends with `pass_trap` once it has released
+    /// what it holds.
     pub(super) fn deliver(&mut self, w0: VReg, info: VReg) -> LirBlockId {
         let index = self.reg();
         let (from_box, from_type, found_index) =
