@@ -1150,3 +1150,22 @@ Format:
       is an error; the session reads the same for `is not Resource`.
 - Alternatives: inheriting forms; refusing a written `is Resource`.
 - By: maintainer, 2026-12-25 (recorded by the session)
+
+## 2026-12-25: Chapter 23, ruling 33, and readings for steps 2 and 2a
+- Context: questions of the test author of the plan
+  `resource-declaration`.
+- Decision:
+  33. The derived `close` of `Closable` (§23.5.4, revision 1048) is for
+      types that hold resources in fields. A type with a resource
+      parent writes its own; a missing one is E0668.
+  The session's readings, for the maintainer to correct:
+  - `is Resource` on a type that holds a resource and names no form is
+    E0683 alone, since one mistake gives one error.
+  - `where T is not Resource` given a resource is E0507, as the plan's
+    test list says; its text on `param_kind` follows.
+  - `c.empty()` on an `Ext[T]` with an unmarked `T` may be E0303 or
+    E0507; no test fixes it.
+  - Passing an `Ext[T]` to a function value stays E0603, as for every
+    `ext` today; no sentence settles it.
+- Alternatives: for 33, deriving it by way of the parent's `close`.
+- By: maintainer, 2026-12-25 (33; recorded by the session)
