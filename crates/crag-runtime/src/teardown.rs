@@ -37,6 +37,7 @@ use crate::fiber::{Fiber, FiberConfig, TaskContext, Worker};
 use crate::rc::{free_chain, release_box, start_chain, take_dispose_code};
 use crate::sched::{Local, Shared, scheduler_of};
 use crate::system::worker_of;
+use crate::unwind::Trap;
 
 /// The boxes a drop frees before it queues the rest, and a worker frees
 /// at a time.
@@ -87,6 +88,9 @@ pub(crate) unsafe fn batch(shared: &Shared, worker: *mut Worker, local: &mut Loc
             handlers.push(ptr)
         })
     };
+    // What the boxes held outside their own fields, as a lazy value does,
+    // was released through the worker's queue.
+    handlers.extend(heap.take_disposals());
     for ptr in handlers {
         // SAFETY: as the caller promises.
         let entries = unsafe { Worker::code(worker) }
@@ -115,17 +119,11 @@ pub(crate) unsafe fn batch(shared: &Shared, worker: *mut Worker, local: &mut Loc
     }
 }
 
-/// Reports the trap of a deferred dispose handler, which no one waits for.
-pub(crate) fn trapped(fiber: &Fiber) {
-    let Some(trap) = fiber.trap() else {
-        return;
-    };
+/// Reports the trap of a dispose handler, `what`, that no one waits for.
+pub(crate) fn trapped(trap: &Trap, what: &str) {
     let at = match trap.position {
         Some(p) => format!(" at byte {p}"),
         None => String::new(),
     };
-    eprintln!(
-        "crag: a deferred dispose handler trapped: {:?}{at}",
-        trap.kind
-    );
+    eprintln!("crag: {what} trapped: {:?}{at}", trap.kind);
 }

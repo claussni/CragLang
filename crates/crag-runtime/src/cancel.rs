@@ -100,10 +100,22 @@ pub(crate) fn cancel(ctx: &TaskContext) {
     call_off(ctx);
 }
 
+/// Whether the task of `ctx` is cancelled and in no dispose handler. For
+/// the end of one a cancellation waits (Specification §10.4), and it does
+/// not reach the scopes the handler opens either.
+pub(crate) fn cancelled(ctx: &TaskContext) -> bool {
+    ctx.cancel.load(Ordering::SeqCst) != 0 && !disposes(ctx)
+}
+
+/// Whether the task is in a dispose handler.
+fn disposes(ctx: &TaskContext) -> bool {
+    ctx.disposes.load(Ordering::SeqCst) != 0
+}
+
 /// Whether the task of `ctx` is cancelled outside every region where
 /// cancellation waits, so that it must stop now.
 pub(crate) fn due(ctx: &TaskContext) -> bool {
-    ctx.cancel.load(Ordering::SeqCst) != 0 && ctx.no_cancel.load(Ordering::Relaxed) == 0
+    cancelled(ctx) && ctx.no_cancel.load(Ordering::Relaxed) == 0
 }
 
 /// Makes the suspending runtime function running for `ctx`, or the one the
@@ -129,7 +141,7 @@ pub(crate) fn stop_if_due(ctx: &TaskContext) -> bool {
 /// cancellation that came before the record is acted on now.
 pub(crate) fn wait_for(ctx: &TaskContext, waiting: Waiting) {
     *ctx.waiting.lock().unwrap() = Some(waiting);
-    if ctx.cancel.load(Ordering::SeqCst) != 0 {
+    if cancelled(ctx) {
         call_off(ctx);
     }
 }
@@ -147,6 +159,8 @@ fn call_off(ctx: &TaskContext) {
     let waiting = {
         let mut waiting = ctx.waiting.lock().unwrap();
         match &*waiting {
+            // Counted before the wait, whose lock is held here.
+            _ if disposes(ctx) => None,
             // A parent passes its cancellation on to its scope's tasks,
             // whether it waits for them or for a place to start one.
             Some(Waiting::Tasks(scope) | Waiting::Start { scope, .. }) if scope.is_parent(ctx) => {

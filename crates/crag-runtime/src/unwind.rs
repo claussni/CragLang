@@ -46,7 +46,7 @@ use crag_abi::{
 };
 
 use crate::die;
-use crate::fiber::{STATUS_TRAPPED, TaskContext, Worker};
+use crate::fiber::{Fiber, STATUS_TRAPPED, TaskContext, Worker};
 use crate::rc::{drop_box, holds_box};
 use crate::system::Words;
 use crate::text::make_text;
@@ -345,6 +345,7 @@ unsafe extern "C" fn trap_entry(
             }
             (*ctx).caught_kind.store(kind, Ordering::Relaxed);
             (*ctx).caught_position.store(position, Ordering::Relaxed);
+            leave_handlers(worker, fiber, fp_at - offset as usize);
             land(fp_at - offset as usize, fp_at, handler)
         };
         unwind(worker, ret, fp, trap_kind.catchable(), land_at, &mut stack);
@@ -493,11 +494,13 @@ unsafe extern "C" fn throw_entry(
     // the throwing frame is released like the others.
     unsafe {
         let worker: *mut Worker = (*ctx).worker.load(Ordering::Relaxed);
+        let fiber = (*ctx).fiber.load(Ordering::Relaxed);
         let code = Worker::code(worker);
         let (heap, types) = Worker::heap_and_types(worker);
         loop {
             let at = ret.read();
             if let Some((handler, offset)) = code.handler(at, HandlerKind::Transaction) {
+                leave_handlers(worker, fiber, fp - offset as usize);
                 land(fp - offset as usize, fp, handler);
             }
             let sp = ret as usize + 8;
@@ -611,6 +614,20 @@ unsafe fn caught_origin(ctx: &TaskContext) -> Option<(String, u32, u32, String)>
         ctx.caught_ret.load(Ordering::Relaxed),
         ctx.caught_position.load(Ordering::Relaxed),
     )
+}
+
+/// Records that the dispose handlers called above the frame whose stack
+/// pointer is `sp` were left.
+///
+/// # Safety
+///
+/// The worker runs the fiber, and nothing else uses its heap meanwhile.
+unsafe fn leave_handlers(worker: *mut Worker, fiber: *mut Fiber, sp: usize) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let depth = (*fiber).stack.top() - sp;
+        crate::dispose::over(&mut *fiber, &mut *(*worker).heap(), depth, false);
+    }
 }
 
 /// Continues a frame at a handler: its stack and frame pointers, and where.

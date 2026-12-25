@@ -27,9 +27,10 @@
 //! allocate.
 //!
 //! A box of a type with a dispose handler is not freed when its count
-//! first reaches zero: it gets a count of one again and goes on the heap's
+//! first reaches zero: it gets a count of one again and goes on the fiber's
 //! queue of disposals, which generated code drains, running each handler
-//! (Implementation Plan §11.6.11). The runtime never runs Crag code.
+//! (Implementation Plan §11.6.11; see `dispose`). The runtime never runs
+//! Crag code.
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -411,20 +412,9 @@ system_stack_fn!(
 /// Two words of a runtime function's result, in its two result registers.
 #[repr(C)]
 pub struct Disposal {
-    ptr: *mut u8,
+    pub(crate) ptr: *mut u8,
     code: u64,
 }
-
-system_stack_fn!(
-    /// `rt_disposal(ctx) -> (ptr, code)`: see `crag_abi::RuntimeFn::Disposal`.
-    fn rt_disposal(ctx: *const TaskContext) -> Disposal {
-        // SAFETY: as the caller promises.
-        let (heap, types) = unsafe { worker_of(ctx) };
-        // SAFETY: a queued box is live, with the reference the queue holds,
-        // and its type has a dispose word.
-        unsafe { next_disposal(heap, types) }
-    }
-);
 
 /// The next box whose handler must run and its dispose code, which takes
 /// the queue's reference, with the box's word of the code cleared; or null

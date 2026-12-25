@@ -44,7 +44,7 @@
 //! an `emit` in it passes the signal on outward. A task starts with the
 //! handlers its starter sees, which cover it also after their blocks have
 //! ended (Specification §11.3), so it holds a reference to the environment
-//! of each until it stops.
+//! of each until it stops and its dispose handlers are through.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -199,7 +199,9 @@ impl Signals {
         self.depth = u32::from(rerun);
     }
 
-    /// Gives up everything, as a task that stops does.
+    /// Gives up everything but the handlers inherited, as a task that stops
+    /// does: the dispose handlers it has yet to run may emit, and what they
+    /// emit goes to those handlers.
     pub(crate) fn clear(&mut self, heap: &mut Heap, types: &Types) {
         self.settle(0, heap, types, |_| false, |_| None);
         for (list, words, _) in self.ready.drain(..) {
@@ -209,14 +211,23 @@ impl Signals {
             release(heap, types, list, words);
         }
         self.depth = 0;
-        for handler in self.handlers.drain(..).take(self.inherited) {
-            if handler.env != 0 {
-                // SAFETY: the task owns a reference to it since `inherited`.
-                unsafe { drop_box(heap, types, handler.env as *mut u8) };
-            }
-        }
-        self.inherited = 0;
+        self.handlers.truncate(self.inherited);
         self.hidden.clear();
+    }
+
+    /// Gives up the innermost handler inherited, once `clear` left only
+    /// those; whether there was one. What its environment held may have
+    /// dispose handlers to run, which see the handlers around it.
+    pub(crate) fn give_up_inherited(&mut self, heap: &mut Heap, types: &Types) -> bool {
+        self.inherited = self.inherited.saturating_sub(1);
+        let Some(handler) = self.handlers.pop() else {
+            return false;
+        };
+        if handler.env != 0 {
+            // SAFETY: the task owns a reference to it since `inherited`.
+            unsafe { drop_box(heap, types, handler.env as *mut u8) };
+        }
+        true
     }
 
     /// The handlers a task started now begins with: those the starter
@@ -261,7 +272,8 @@ pub(crate) unsafe fn signals_of<'a>(ctx: &TaskContext) -> &'a mut Signals {
     unsafe { &mut (*ctx.fiber.load(Ordering::Relaxed)).signals }
 }
 
-/// Gives up the signals of a task that stopped.
+/// Gives up the signals of a task that stopped, but not the handlers it
+/// inherited.
 pub(crate) fn stopped(fiber: &mut Fiber, heap: &mut Heap, types: &Types) {
     fiber.signals.clear(heap, types);
 }

@@ -404,7 +404,9 @@ impl<'a, 'db> Lower<'a, 'db> {
             args: vec![ptr],
             dsts: Vec::new(),
         });
-        self.dispose();
+        if !self.unwinds {
+            self.dispose();
+        }
         self.end(Term::Jump(done), Some(done));
     }
 

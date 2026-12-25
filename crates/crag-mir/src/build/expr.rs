@@ -179,6 +179,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         intrinsic(self, unit, Intrinsic::SideReset, vec![side_ptr, side_end]);
         intrinsic(self, unit, Intrinsic::SignalReset, vec![signal_mark]);
         intrinsic(self, unit, Intrinsic::TxUnwind, vec![depth]);
+        intrinsic(self, unit, Intrinsic::Dispose, Vec::new());
         let kind = intrinsic(self, int, Intrinsic::TrapCaught(0), Vec::new());
         let takes: Vec<(ExprId, Ty<'db>)> = handlers
             .iter()

@@ -37,6 +37,7 @@
 //! What code generation does not handle yet ends its block with a trap and
 //! is listed.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use crag_abi::{
@@ -44,9 +45,9 @@ use crag_abi::{
     FUNCTION_BOX_HEADER, HEADER_SIZE, HEAP_OFFSET, HandlerKind, INLINE_TEXT_MAX, INLINED_POSITION,
     InlinedCode, LEN_OFFSET, LIST_SIZE, MAP_SIZE, MEMBER_BOX_SIZE, NO_POSITION, NativeSymbol,
     PAGE_FREE_OFFSET, PAGE_USED_OFFSET, REF_ADD, REF_CELL_SIZE, REF_MUL, REF_SUB, REF_UNSIGNED,
-    SCOPE_DISPOSE, SCOPE_DONE, SIDE_END_OFFSET, SIDE_PTR_OFFSET, SIGNAL_NONE, START_EXEMPT,
-    STATIC_COUNT, TEXT_BOX_HEADER, TEXT_LEN_MAX, TX_CONFLICT_OFFSET, TYPE_INDEX_OFFSET,
-    TrapKind as AbiTrap, TrapOrigin, TypeDescriptor, c_kind, inline_text, size_class, threading,
+    SCOPE_DONE, SIDE_END_OFFSET, SIDE_PTR_OFFSET, SIGNAL_NONE, START_EXEMPT, STATIC_COUNT,
+    TEXT_BOX_HEADER, TEXT_LEN_MAX, TX_CONFLICT_OFFSET, TYPE_INDEX_OFFSET, TrapKind as AbiTrap,
+    TrapOrigin, TypeDescriptor, c_kind, inline_text, size_class, threading,
 };
 use crag_codegen::{
     BinOp as LirBin, Block as LirBlock, BlockId as LirBlockId, CallTarget, Cond, FuncId, Inst,
@@ -197,6 +198,7 @@ pub fn lower_to_lir<'db>(
         result: result.cloned(),
         sret: None,
         fresh: None,
+        unwinds: false,
         kept: Vec::new(),
         owned: Vec::new(),
         results: None,
@@ -241,6 +243,7 @@ pub fn lower_to_lir<'db>(
         Some((size, _)) => size.div_ceil(8) as usize,
         None => layout(db, program, mir.result).map_or(0, Layout::words),
     };
+    let landings = landings(mir);
     let unknown_param = l.layouts[..mir.params].iter().any(Option::is_none);
     for (b, block) in mir.blocks.iter().enumerate() {
         l.current = (b, Vec::new());
@@ -265,8 +268,17 @@ pub fn lower_to_lir<'db>(
             _ => Ok(()),
         };
         let lowered = entry
-            .and_then(|()| block.statements.iter().try_for_each(|s| l.statement(s)))
-            .and_then(|()| l.terminator(&block.terminator, returns));
+            .and_then(|()| {
+                let mut statements = block.statements.iter().enumerate();
+                statements.try_for_each(|(k, s)| {
+                    l.unwinds = unwinds(mir, &landings, b, k);
+                    l.statement(s)
+                })
+            })
+            .and_then(|()| {
+                l.unwinds = false;
+                l.terminator(&block.terminator, returns)
+            });
         if let Err(what) = lowered {
             l.unsupported(what);
         }
@@ -401,6 +413,40 @@ fn handlers(unwind: &Option<BlockId>, catch: &Option<BlockId>) -> Vec<(HandlerKi
         .collect()
 }
 
+/// The blocks where a trap goes on in this function: the landings of the
+/// calls and traps with a trap handler around, or where what dies on the
+/// way there is released.
+fn landings(mir: &MirBody<'_>) -> HashSet<BlockId> {
+    mir.blocks
+        .iter()
+        .filter_map(|block| match &block.terminator {
+            Terminator::Call { catch, .. }
+            | Terminator::CallValue { catch, .. }
+            | Terminator::Trap { catch, .. } => *catch,
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether statement `k` of block `b` is a release a trap makes: one of the
+/// first at a landing, or one of the last before the trap is raised.
+fn unwinds(mir: &MirBody<'_>, landings: &HashSet<BlockId>, b: usize, k: usize) -> bool {
+    let releases = |s: &[Statement<'_>]| s.iter().all(|s| matches!(s, Statement::Release(_)));
+    let block = &mir.blocks[b];
+    if landings.contains(&BlockId(b as u32)) && releases(&block.statements[..=k]) {
+        return true;
+    }
+    let traps = |t: &Terminator<'_>| matches!(t, Terminator::Trap { .. });
+    releases(&block.statements[k..])
+        && match &block.terminator {
+            Terminator::Jump(next) => {
+                let next = &mir.blocks[next.index()];
+                releases(&next.statements) && traps(&next.terminator)
+            }
+            terminator => traps(terminator),
+        }
+}
+
 /// Where the expressions of an inlined call's code lie: the positions and
 /// source of the callee's owner.
 struct Scope<'db> {
@@ -476,6 +522,11 @@ struct Lower<'a, 'db> {
     /// already: the retain that follows the read is its own, and without
     /// one the value dies at once.
     fresh: Option<Local>,
+    /// Whether the statement being lowered releases what the frame holds as
+    /// a trap leaves its code. The dispose handlers this leaves to run wait
+    /// for the trap's handler, or the task's end: the signal handlers still
+    /// registered may be released already.
+    unwinds: bool,
     /// The locals the block's reclaims keep, whose reads are not retained
     /// (Plan §11.10.1), and those of them a read gave values of their own.
     kept: Vec<Local>,
