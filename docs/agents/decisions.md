@@ -1201,4 +1201,64 @@ Format:
   thread, and later than the drop). 5: ordering the releases on each trap
   path after a reset of the handlers (rejected: the checks are inserted
   where the marks are not known).
+
+## 2026-12-25: Building step 2 of resource-declaration (structure)
+- Context: plan `resource-declaration`, step 2; §23.1 item 2, §23.2
+  rules 2 and 3, §23.5.3, §23.5.4; rulings 27, 31 and 33.
+- Decision:
+  1. E0683 ResourceInValueType is reported by `resource::resource_errors`
+     at the written type of the parent, or of the first field that holds a
+     resource. The type is then no resource type for the rest of the
+     compiler, so nothing follows for its values. A type that spreads such
+     a type gets no error of its own while the parent is wrong, neither
+     E0678 nor E0683.
+  2. A conditioned alias of a resource type (`type Small = Res where …`)
+     is a subtype of its target (§3.10.1), so it holds the resource as a
+     parent does: E0683. A plain alias is another name and holds nothing.
+  3. A type has only the forms it names (`resource_forms`). A call on a
+     binding counts as a release only when the consume function is one of
+     the binding's own type (`Infer::ends`), also where the parent's fits
+     by subtyping.
+  4. The function of a generic resource type is matched with
+     `generic::bind`. Whether it takes every instance is asked at the
+     declaration only (`generic::bounds_follow`): each requirement of the
+     function on the type's parameters must be one the type makes itself.
+     Fitting the bounds is not enough there, since a derived form such as
+     `Ordered` counts as fitted for a type parameter that says nothing.
+- Alternatives: 1: treating the type as a resource type without
+  functions (rejected: every binding of it would be E0663 as well). 4:
+  `generic::instantiate` with the type as the caller (rejected: it
+  accepts `close[T: Ordered]` for an unbounded `Box[T]`).
+- By: implementer, 2026-12-25
+
+## 2026-12-25: Building step 2a of resource-declaration (structure)
+- Context: plan `resource-declaration`, step 2a; §4.2, §4.7, §9.6,
+  §23.1, §23.2; rulings 27 to 30 and 32.
+- Decision:
+  1. A type parameter has one of three kinds (`resource::param_kind`):
+     it requires a resource, stands for either (only as the `T` of
+     `Ext[T]`, nothing said), or for values. The written signature
+     decides. A result left to inference is asked at the call instead
+     (`Infer::inferred_result`): if it names `T` outside `Ext[T]`, a
+     resource for `T` is E0676. Without that, a function could hand out
+     a closure `(T) -> List[T]` for a resource.
+  2. A `where` requirement that names `T` makes it a value parameter,
+     also under `Ext[T]`. The parameters of a type declaration are
+     never "either".
+  3. A resource form as a bound implies `T is Resource`. When it does not
+     hold, the form's error (E0679) is reported, not the marker's (E0507).
+  4. Where arguments fit several overloads and only a marker keeps the
+     call from all of them, the error is E0507 with the missing marker,
+     not E0303. This holds for every marker, not only `Resource`.
+  5. Written type arguments, as `Holder[Res]`, are checked where the type
+     is written: E0676 when the parameter is a value parameter.
+  6. A false `is Resource` or `is not Resource` is E0687. It is not
+     reported beside E0683, nor in a module that declares a `Resource` of
+     its own, where the name means that declaration. A plain alias is
+     judged by its target.
+  7. A function used as a value is chosen among overloads by the markers
+     too, as a call is.
+- Alternatives: 1: inferring the kind from the body (rejected: a change
+  in a body would change what callers may pass, and the kind would need
+  a fixpoint over recursive functions).
 - By: implementer, 2026-12-25

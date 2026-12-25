@@ -790,6 +790,9 @@ pub enum Marker {
     Storable,
     Immediate,
     Deferred,
+    /// A resource type, or a union with one (Chapter 23). Inferred from
+    /// the resource forms a type names, never what makes it one.
+    Resource,
 }
 
 impl Marker {
@@ -801,6 +804,7 @@ impl Marker {
             "Storable" => Some(Marker::Storable),
             "Immediate" => Some(Marker::Immediate),
             "Deferred" => Some(Marker::Deferred),
+            "Resource" => Some(Marker::Resource),
             _ => None,
         }
     }
@@ -813,6 +817,7 @@ impl Marker {
             Marker::Storable => "Storable",
             Marker::Immediate => "Immediate",
             Marker::Deferred => "Deferred",
+            Marker::Resource => "Resource",
         }
     }
 }

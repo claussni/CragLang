@@ -53,7 +53,8 @@ use crate::def::{
 use crate::effect::{EffectSet, Inferred, Walker};
 use crate::escape::{EscapeLevel, EscapeWalker, Escapes};
 use crate::generic::{
-    CallSite, Filling, Slot, bind, function_at, instantiate, mentions, slots, type_param_names,
+    CallSite, Filling, FitError, Slot, bind, check_markers, function_at, instantiate, mentions,
+    slots, type_param_names,
 };
 use crate::group::{
     GroupMember, error_type, function_effects, group_of, param_escapes, result_type,
@@ -217,6 +218,7 @@ pub fn infer_in_group<'db>(
                 body,
                 exprs: &cx.exprs,
                 bindings: &cx.bindings,
+                types: &cx.lower.types,
                 callees: &cx.callees,
                 consumes: &cx.consumes,
                 escapes: &walked.escapes,
