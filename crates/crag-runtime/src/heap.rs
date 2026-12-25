@@ -271,6 +271,11 @@ impl Heap {
         self.disposals.pop_front()
     }
 
+    /// Takes the queue, each box with the queue's reference to it.
+    pub(crate) fn take_disposals(&mut self) -> Vec<*mut u8> {
+        self.disposals.drain(..).collect()
+    }
+
     /// How many boxes wait for their dispose handlers.
     pub fn disposals(&self) -> usize {
         self.disposals.len()

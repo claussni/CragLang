@@ -1040,3 +1040,34 @@ Format:
 - Alternatives: for 17, allowing it when the handler leaves; for 18,
   a release by the group itself; for 19, refusing the `return`.
 - By: maintainer, 2026-12-24 (recorded by the session)
+
+## 2026-12-25: Handlers a started task inherits (resource-declaration, step 1)
+- Context: plan `resource-declaration`, step 1; §11.3, §10.2.1, §13.3. A
+  handler covers a task also after its block has ended. The plan has the
+  handler walked as `Scoped`, and the task owning its handlers.
+- Decision:
+  1. A handler stays `Local`, on the side stack, when no binding from
+     outside the rest of its block has a type that may hold a task group:
+     `Group` itself, a function, a `lazy` value, a type parameter, an open
+     record, or a type with such a part. Tasks of a scope opened inside
+     the block end before the block does (§10.2.1); a task that outlives
+     it is started through a group from outside. The test is on types
+     alone, so a function that has a closure parameter and a handler
+     takes the heap also when that closure starts nothing.
+  2. A task gives its handlers up when it stops, where no code of it can
+     run a dispose handler any more. What is then due waits in the scope,
+     and the parent runs it: `rt_scope_next` gives `SCOPE_DISPOSE`, and
+     the generated code drains the queue and asks again. That holds for
+     everything a stopping task leaves, so the values of a cancelled or
+     trapped task are disposed before its scope ends too.
+  3. Delivery gives the handler's code a reference to its environment. The
+     code releases it, as that of any function value does, which the plan
+     did not see: on the side stack it does not count.
+- Alternatives: 1: `Scoped` for every handler (rejected: an allocation
+  for each `on` in programs without groups); a "starts tasks" effect
+  solved with the others (rejected: more machinery, and `all` inside the
+  block would count, though its tasks end in time). 2: leaving the queue
+  to whatever the worker runs next (rejected: the handler then runs after
+  the group, or never); a fiber for each handler (rejected: the scope
+  would have to wait for it).
+- By: implementer, 2026-12-25

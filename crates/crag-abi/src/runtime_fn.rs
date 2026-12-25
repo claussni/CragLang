@@ -220,6 +220,10 @@ table! {
         /// cancels the others, and once all are given the scope ends and the
         /// parent traps with its kind. Only the parent calls it; a cancelled
         /// parent cancels the tasks and goes on giving them.
+        ///
+        /// [`SCOPE_DISPOSE`] when tasks that stopped left dispose handlers to
+        /// run: the call queued their boxes for `Disposal`, and the parent
+        /// drains the queue before it calls again.
         ScopeNext = 23 => "rt_scope_next",
 
         /// `rt_scope_result(ctx, scope, index) -> (w0, w1)`.
@@ -581,6 +585,10 @@ table! {
         /// types it takes, in static data. `packed` holds the array's length
         /// in its upper half, then how many parent types the handler's type
         /// has, shifted by 8, then the words of its parameter, zero or one.
+        ///
+        /// A task started before the block ends takes a reference of its own to
+        /// the environment and keeps it until it stops. So the environment is a
+        /// box on the heap, unless every such task ends before the block does.
         SignalOn = 73 => "rt_signal_on",
 
         /// `rt_signal_find(ctx, index, out) -> found`.
@@ -1132,6 +1140,10 @@ pub const START_EXEMPT: u64 = 1 << 2;
 
 /// The index `rt_scope_next` gives once every task has been given.
 pub const SCOPE_DONE: u64 = u64::MAX;
+
+/// The index `rt_scope_next` gives when the parent has dispose handlers to
+/// run before it asks again.
+pub const SCOPE_DISPOSE: u64 = u64::MAX - 1;
 
 /// A task that returned: its results wait in the scope.
 pub const TASK_RETURNED: u64 = 0;

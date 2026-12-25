@@ -413,8 +413,10 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     /// Delivers a signal, whose first word is `w0`, to its handler, or to
-    /// the root's (§11.3). The handler gets a reference of its own; the
-    /// caller keeps the signal's. The handler runs where the signal is
+    /// the root's (§11.3). The handler gets a reference of its own, and one
+    /// to its environment, which its code releases as any function value's
+    /// does; the caller keeps the signal's, and the block or the task that
+    /// has the handler keeps the environment's. The handler runs where the signal is
     /// emitted, so a trap in it goes on from there: to the block returned,
     /// which the caller ends with `pass_trap` once it has released what it
     /// holds.
@@ -461,6 +463,17 @@ impl<'a, 'db> Lower<'a, 'db> {
         let code = self.load(out, 0);
         let env = self.load(out, 8);
         let words = self.load(out, 16);
+        let (captures, ready) = (self.new_block(), self.new_block());
+        self.end(
+            Term::Branch {
+                cond: env,
+                then: captures,
+                otherwise: ready,
+            },
+            Some(captures),
+        );
+        self.retain(env);
+        self.end(Term::Jump(ready), Some(ready));
         let (with_value, without, left) = (self.new_block(), self.new_block(), self.new_block());
         self.end(
             Term::Branch {

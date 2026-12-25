@@ -983,8 +983,24 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             (Intrinsic::ScopeNext, [scope]) => {
                 let scope = word(&self.operand(scope, int)?)?;
-                let next = self.runtime2(RuntimeFn::ScopeNext, vec![scope]);
-                let (index, status) = (next[0], next[1]);
+                // What the tasks that stopped left to dispose of is disposed
+                // of here, before their scope can end.
+                let (next, dispose, given) = (self.new_block(), self.new_block(), self.new_block());
+                self.end(Term::Jump(next), Some(next));
+                let words = self.runtime2(RuntimeFn::ScopeNext, vec![scope]);
+                let (index, status) = (words[0], words[1]);
+                let disposals = self.constant(SCOPE_DISPOSE as i64);
+                let waits = self.cmp(Cond::Eq, index, disposals);
+                self.end(
+                    Term::Branch {
+                        cond: waits,
+                        then: dispose,
+                        otherwise: given,
+                    },
+                    Some(dispose),
+                );
+                self.dispose();
+                self.end(Term::Jump(next), Some(given));
                 let done = self.constant(SCOPE_DONE as i64);
                 let is_done = self.cmp(Cond::Eq, index, done);
                 let two = self.constant(2);

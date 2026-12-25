@@ -143,7 +143,8 @@ type Start<'a, 'db> = Box<dyn FnOnce(&mut MirBuilder<'a, 'db>) + 'a>;
 /// a loop, which would push one per iteration; on the heap otherwise. A
 /// closure a task runs goes on the heap too, whose environment holds its
 /// own references: the task runs on after the call that started it, while
-/// the frame's locals that a side-stack environment borrows may die.
+/// the frame's locals that a side-stack environment borrows may die. So does
+/// a signal handler that such a task may inherit (§11.3).
 /// Inlining a closure into a known callee, which needs no environment at
 /// all, comes with the optimizing tier.
 pub fn place(level: EscapeLevel, in_loop: bool) -> ClosurePlacement {
