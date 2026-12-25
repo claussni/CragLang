@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use crag_driver::{EXIT_TRAP, crag_run};
 
 /// Runs the project's `main`: its exit status and what it printed. The
-/// test process ends if the tests take longer than a minute.
+/// test process ends if the tests take longer than two minutes.
 fn run(name: &str, app: &str) -> (u8, String) {
-    common::watchdog(60, "the concurrency tests hung");
+    common::watchdog(120, "the concurrency tests hung");
     let root = common::project(
         &format!("conc-{name}"),
         &[
@@ -826,7 +826,22 @@ fn main() -> ExitCode {
 /// program then finds in the memory depends on its reuse, which the
 /// tortured run varies.
 fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
-    common::watchdog(60, "the concurrency tests hung");
+    in_children(name, app, |out, run| {
+        let mut lines: Vec<&str> = out.lines().collect();
+        let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        if sorted {
+            lines.sort_unstable();
+            expected.sort_unstable();
+        }
+        assert_eq!(lines, expected, "{run}");
+    });
+}
+
+/// Runs the project's `main` in a child process, first with
+/// `CRAG_TORTURE=1` and then without, asserts that both runs end with exit
+/// status 0, and gives `check` what each printed and which run it was.
+fn in_children(name: &str, app: &str, check: impl Fn(&str, &str)) {
+    common::watchdog(120, "the concurrency tests hung");
     for torture in [true, false] {
         let root = common::project(
             &format!("conc-child-{name}"),
@@ -873,14 +888,66 @@ fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
             "{name} (torture: {torture}): {}\n{out}{err}",
             output.status
         );
-        let mut lines: Vec<&str> = out.lines().collect();
-        let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
-        if sorted {
-            lines.sort_unstable();
-            expected.sort_unstable();
-        }
-        assert_eq!(lines, expected, "{name} (torture: {torture}): {err}");
+        check(&out, &format!("{name} (torture: {torture}): {err}"));
     }
+}
+
+/// Runs `app` as `in_children` does, in front of it the type `Token`, whose
+/// dispose handler suspends before it prints `<name>: freed`, and the
+/// function `noise`, which starts tasks that only sleep. They keep the
+/// workers awake, so that a task that suspends often goes on on another
+/// one.
+///
+/// Asserts that every one of `rounds` prints `<round>: freed a`, `b` and
+/// `c` once each, in any order, and only then `<round>: end`.
+fn frees_before_the_end(name: &str, app: &str, rounds: &[String]) {
+    let app = format!(
+        r#"type Ping(..Signal)
+
+pub opaque type Token(round: Str, name: Str) is Immediate on Dispose freed
+
+fn freed(t: Token) -> () {{
+  sleep(millis(5))
+  printLine("{{t.round}}: freed {{t.name}}")
+}}
+
+fn noise(g: Group[()]) -> () {{
+  for k in 1..8 {{
+    g.start {{ -> for i in 1..500 {{ sleep(nanos(700000)) }} }}
+  }}
+}}
+
+{app}"#
+    );
+    in_children(name, &app, |out, run| {
+        let mut wrong = Vec::new();
+        for round in rounds {
+            let prefix = format!("{round}: ");
+            let mut lines: Vec<&str> = out
+                .lines()
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .collect();
+            // Only the order of the handlers among themselves is free.
+            let end = lines.iter().position(|&line| line == "end");
+            lines[..end.unwrap_or(0)].sort_unstable();
+            if lines != ["freed a", "freed b", "freed c", "end"] {
+                wrong.push(format!("{round}: {lines:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} rounds are wrong, {run}\n{}",
+            wrong.len(),
+            rounds.len(),
+            wrong.join("\n")
+        );
+        assert_eq!(out.lines().count(), 4 * rounds.len(), "{run}\n{out}");
+    });
+}
+
+/// The names of the rounds 1 to `n` of `what`.
+fn rounds(what: &str, n: usize) -> Vec<String> {
+    (1..=n).map(|k| format!("{what} {k}")).collect()
 }
 
 #[test]
@@ -1417,6 +1484,254 @@ fn main() {
       emit Ping(n: 6)
     }
     emit Ping(n: 7)
+  }
+}
+"#,
+        &expected,
+        false,
+    );
+}
+
+#[test]
+fn values_of_an_inherited_handler_are_disposed_before_the_group_ends() {
+    // §10.2.1: "The scope completes when the body and every started task have
+    // finished. Nothing outlives it." §13.3: the handler of an `Immediate`
+    // type runs "At the drop, on the thread that dropped the last reference".
+    // The task holds the last reference to the signal handler (§11.3), and so
+    // to the three values. Their dispose handlers suspend, and still end
+    // before the group does.
+    frees_before_the_end(
+        "dispose-handler",
+        r#"fn work(round: Str) -> () {
+  all { g ->
+    if 1 < 2 {
+      let a = Token(round: round, name: "a")
+      let b = Token(round: round, name: "b")
+      let c = Token(round: round, name: "c")
+      on Ping { s -> printLine("{a.name} {b.name} {c.name}") }
+      g.start { -> sleep(millis(5)) }
+    }
+    ()
+  }
+  printLine("{round}: end")
+}
+
+fn main() {
+  all { g ->
+    noise(g)
+    for n in 1..20 { work("round {n}") }
+  }
+}
+"#,
+        &rounds("round", 20),
+    );
+}
+
+#[test]
+fn values_of_a_tasks_closure_are_disposed_before_the_group_ends() {
+    // §10.2.1: "The scope completes when the body and every started task have
+    // finished. Nothing outlives it." §13.3: the handler of an `Immediate`
+    // type runs "At the drop", and "A type containing an `Immediate` value is
+    // `Immediate`", so the list is too. Only the task's closure holds it once
+    // the block is left.
+    frees_before_the_end(
+        "dispose-closure",
+        r#"fn work(round: Str) -> () {
+  all { g ->
+    if 1 < 2 {
+      let held = [
+        Token(round: round, name: "a"),
+        Token(round: round, name: "b"),
+        Token(round: round, name: "c"),
+      ]
+      g.start { ->
+        sleep(millis(5))
+        if held.count() != 3 { printLine("lost a token") }
+      }
+    }
+    ()
+  }
+  printLine("{round}: end")
+}
+
+fn main() {
+  all { g ->
+    noise(g)
+    for n in 1..20 { work("round {n}") }
+  }
+}
+"#,
+        &rounds("round", 20),
+    );
+}
+
+#[test]
+fn values_of_a_cancelled_task_are_disposed_before_the_group_ends() {
+    // §10.2.1: in `firstResult`, "the first task to return a `T` wins, and
+    // the body and all other tasks are cancelled", and "Nothing outlives" the
+    // scope. §10.4: a cancellation "waits while the task is inside [...] a
+    // dispose handler, and takes effect when that finishes", so the handlers
+    // run to their end. §13.3: they run "At the drop".
+    frees_before_the_end(
+        "dispose-cancelled",
+        r#"fn work(round: Str) -> () {
+  let won = firstResult[Int] { g ->
+    if 1 < 2 {
+      let a = Token(round: round, name: "a")
+      let b = Token(round: round, name: "b")
+      let c = Token(round: round, name: "c")
+      g.start { ->
+        sleep(millis(60000))
+        printLine("not reached: {a.name} {b.name} {c.name}")
+        Empty
+      }
+    }
+    g.start { ->
+      sleep(millis(5))
+      1
+    }
+  }
+  printLine("{round}: end")
+}
+
+fn main() {
+  all { g ->
+    noise(g)
+    for n in 1..20 { work("round {n}") }
+  }
+}
+"#,
+        &rounds("round", 20),
+    );
+}
+
+#[test]
+fn groups_side_by_side_dispose_their_own_values() {
+    // §10.2.1: "The scope completes when the body and every started task have
+    // finished. Nothing outlives it." That holds for each of two groups that
+    // have nothing to do with each other: neither takes the values whose
+    // dispose handlers the other has yet to run, nor ends before its own are
+    // through (§13.3, "At the drop").
+    frees_before_the_end(
+        "dispose-two-groups",
+        r#"fn work(round: Str) -> () {
+  all { g ->
+    if 1 < 2 {
+      let a = Token(round: round, name: "a")
+      let b = Token(round: round, name: "b")
+      let c = Token(round: round, name: "c")
+      on Ping { s -> printLine("{a.name} {b.name} {c.name}") }
+      g.start { -> sleep(millis(2)) }
+    }
+    ()
+  }
+  printLine("{round}: end")
+}
+
+fn main() {
+  all { g ->
+    noise(g)
+    g.start { -> for n in 1..20 { work("left {n}") } }
+    g.start { -> for n in 1..20 { work("right {n}") } }
+  }
+}
+"#,
+        &[rounds("left", 20), rounds("right", 20)].concat(),
+    );
+}
+
+#[test]
+fn values_dropped_together_are_disposed_at_the_drop() {
+    // §13.3: the handler of an `Immediate` type runs "At the drop, on the
+    // thread that dropped the last reference", and "A type containing an
+    // `Immediate` value is `Immediate`", so dropping the list at the end of
+    // the block runs three handlers before the next statement: "Statements
+    // always run in order, and their effects happen in that order" (§10.1.1).
+    // `work` has no group of its own.
+    frees_before_the_end(
+        "dispose-block",
+        r#"fn work(round: Str) -> () {
+  if 1 < 2 {
+    let held = [
+      Token(round: round, name: "a"),
+      Token(round: round, name: "b"),
+      Token(round: round, name: "c"),
+    ]
+    if held.count() != 3 { printLine("lost a token") }
+  }
+  printLine("{round}: end")
+}
+
+fn main() {
+  all { g ->
+    noise(g)
+    for n in 1..20 { work("round {n}") }
+  }
+}
+"#,
+        &rounds("round", 20),
+    );
+}
+
+#[test]
+fn tasks_replace_and_read_a_ref_of_a_heap_value() {
+    // §9.1: a ref "gives access to the latest version of a value; resolving
+    // it always yields the latest value within the lifetime of the scope".
+    // §9.3: "Every access is an atomic operation". The functions end with
+    // the last read of their ref, after the tasks are gone, so the read
+    // holds the last reference to the ref's cell. Four times the numbers 1
+    // to 25 make 1300.
+    let expected: Vec<String> = (1..=20)
+        .flat_map(|n| {
+            [
+                format!("a value on the heap, round {n}; another value, round {n}"),
+                format!("100 numbers, sum 1300, round {n}"),
+            ]
+        })
+        .collect();
+    prints(
+        "ref-last-read",
+        r#"fn text(n: Int) -> Str {
+  ref text = "the first value on the heap, round {n}"
+  all { g ->
+    for k in 1..4 {
+      g.start { ->
+        for i in 1..25 {
+          text.update { t -> "a value on the heap, round {n}" }
+          let seen = text.use()
+          if seen != "a value on the heap, round {n}" {
+            printLine("wrong: {seen}")
+          }
+        }
+      }
+    }
+  }
+  text.use()
+}
+
+fn numbers() -> List[Int] {
+  ref numbers: List[Int] = []
+  all { g ->
+    for k in 1..4 {
+      g.start { ->
+        for i in 1..25 {
+          numbers.update { l -> l.append(i) }
+          let seen = numbers.use()
+          if seen.count() < i { printLine("lost: {seen.count()}") }
+        }
+      }
+    }
+  }
+  numbers.use()
+}
+
+fn main() {
+  for n in 1..20 {
+    let last = text(n)
+    let other = "another value, round {n}"
+    printLine("{last}; {other}")
+    let list = numbers()
+    printLine("{list.count()} numbers, sum {list.fold(0) { a, b -> a + b }}, round {n}")
   }
 }
 "#,
