@@ -407,7 +407,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         if let Some(targs) = &targs {
             self.with_type_args(id, &mut candidates, targs.len());
         }
-        let selection = self.select(
+        let mut selection = self.select(
             &candidates,
             &positional,
             &named,
@@ -441,7 +441,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         if candidates.len() > 1
             && matches!(selection, Selection::NoneViable)
             && !self.any_error(&positional)
-            && let Some(fit) = self.marker_obstacle(
+            && let Some((obstructed, fit)) = self.marker_obstacle(
                 &candidates,
                 &positional,
                 &named,
@@ -449,9 +449,15 @@ impl<'a, 'db> Infer<'a, 'db> {
                 targs.as_deref(),
             )
         {
-            self.error(Site::Expr(id), ErrorKind::Unfit(fit));
-            self.unresolved(&positional, fields);
-            return self.err_ty();
+            // The one candidate a resource alone keeps from being called is
+            // the one meant, and its instantiation says what is wrong.
+            if matches!(fit, FitError::ValueParameter { .. }) {
+                selection = Selection::One(obstructed);
+            } else {
+                self.error(Site::Expr(id), ErrorKind::Unfit(fit));
+                self.unresolved(&positional, fields);
+                return self.err_ty();
+            }
         }
         let chosen = match selection {
             Selection::One(i) => Some(i),
@@ -682,7 +688,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                     self.inferred_result(id, &instance);
                     self.callees.push((id, Callee::Instance(instance)));
                 }
-                Err(fit) => self.error(Site::Expr(id), ErrorKind::Unfit(fit)),
+                Err(fit) => self.unfit(id, function, fit),
             }
         }
         let result = match result {

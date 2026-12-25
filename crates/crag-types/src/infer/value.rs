@@ -497,7 +497,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                                 self.inferred_result(id, &instance);
                                 self.callees.push((id, Callee::Instance(instance)));
                             }
-                            Err(fit) => self.error(Site::Expr(id), ErrorKind::Unfit(fit)),
+                            Err(fit) => self.unfit(id, function, fit),
                         }
                         *ty
                     }

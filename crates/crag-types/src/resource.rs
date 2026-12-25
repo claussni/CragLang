@@ -223,25 +223,104 @@ pub(crate) fn param_kind<'db>(
     if bounds.markers.contains(&marker(Polarity::Carries)) {
         return ParamKind::Resource;
     }
-    let names = |ty: Ty<'db>| mentions(db, ty, owner, &|i| i == index);
-    let required = bounds.types.iter().any(|&(i, _)| i == index)
+    // A bound or a requirement is part of the signature, that of another
+    // type parameter included: one that names this parameter only as the
+    // `T` of `Ext[T]` leaves it open.
+    let outside = |ty: Ty<'db>| outside_ext(db, ty, owner, index);
+    let required = bounds
+        .types
+        .iter()
+        .any(|&(i, bound)| i == index || outside(bound))
         || bounds.markers.iter().any(|m| m.param == index)
         || bounds
             .forms
             .iter()
             .chain(bounds.any_of.iter().flatten())
-            .any(|f| f.args.iter().any(|&t| names(t)));
+            .any(|f| f.args.iter().any(|&t| outside(t)));
     if required || *owner.kind(db) != ItemKind::Function {
         return ParamKind::Value;
     }
     let sig = signature(db, program, owner);
     let mut written = sig.params.iter().map(|p| p.ty).chain(sig.result);
+    let names = |ty: Ty<'db>| mentions(db, ty, owner, &|i| i == index);
     let mut named = written.clone().filter(|&ty| names(ty)).peekable();
-    if named.peek().is_some() && !written.any(|ty| outside_ext(db, ty, owner, index)) {
+    if named.peek().is_some() && !written.any(outside) {
         ParamKind::Either
     } else {
         ParamKind::Value
     }
+}
+
+/// The type arguments that give a resource, or a type that may hold one,
+/// to a type parameter of `owner` that stands for value types only (§23.1
+/// item 2). `owner` is a function or a type; a type that is no resource
+/// type takes none for holding one, which is asked of the type itself.
+///
+/// Every route by which a type parameter gets a type comes here: through
+/// `generic::instantiate`, for a call, a function value, a construction
+/// and what fills a slot at any depth; through `generic::check_markers`,
+/// for the choice among overloads; through `generic::bounds_follow`, for
+/// a function of a form at the declaration of its type; and for a type
+/// written out, through `written_arguments`.
+pub(crate) fn refused_arguments<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: ItemId<'db>,
+    args: &[Option<Ty<'db>>],
+) -> Vec<FitError<'db>> {
+    if *owner.kind(db) == ItemKind::Type && resource_forms(db, program, owner).is_empty() {
+        return Vec::new();
+    }
+    refused_where(db, program, owner, args, ParamKind::Value)
+}
+
+/// The type argument refused because the result of `function` that is
+/// left to inference names its parameter other than as the `T` of
+/// `Ext[T]`, where the written signature lets it stand for any type: the
+/// errors of the function, or all of its result. Such a result is a part
+/// of the signature the writer left out (§23.1 item 2, §3.13.1), and
+/// could hand out a closure that takes the resource as a plain value.
+pub(crate) fn refused_by_result<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    args: &[Ty<'db>],
+    result: Ty<'db>,
+) -> Option<FitError<'db>> {
+    let args: Vec<Option<Ty<'db>>> = args
+        .iter()
+        .zip(0..)
+        .map(|(&arg, index)| outside_ext(db, result, function, index).then_some(arg))
+        .collect();
+    refused_where(db, program, function, &args, ParamKind::Either)
+        .into_iter()
+        .next()
+}
+
+/// The type arguments that may hold a resource, for the type parameters
+/// of `owner` of one kind.
+fn refused_where<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: ItemId<'db>,
+    args: &[Option<Ty<'db>>],
+    kind: ParamKind,
+) -> Vec<FitError<'db>> {
+    let names = type_param_names(db, program, owner);
+    let given = args.iter().zip(names).zip(0..);
+    given
+        .filter_map(|((&arg, param), index)| {
+            let arg = arg?;
+            let refused = may_hold_resource(db, program, arg)
+                && param_kind(db, program, owner, index) == kind;
+            refused.then(|| FitError::ValueParameter {
+                owner,
+                param,
+                arg,
+                other: named_bound(db, program, owner, index),
+            })
+        })
+        .collect()
 }
 
 /// Whether a type names a type parameter other than as the `T` of
@@ -493,6 +572,44 @@ fn defines_for_every<'db>(
         .is_some_and(|args| bounds_follow(db, program, function, &args, *item))
 }
 
+/// Whether the module of a declared type defines what a resource form
+/// asks of it for `slot` (§23.2 rule 3).
+fn defined<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+    form: ItemId<'db>,
+    slot: ItemId<'db>,
+) -> bool {
+    let ty = declaring(db, program, type_identity(db, program, item));
+    item_tree(db, *item.module(db))
+        .items
+        .iter()
+        .any(|other| defines_for_every(db, program, other.id, form, slot, ty))
+}
+
+/// Whether a form does not fit because the module of a resource type lacks
+/// the function: the declaration is refused for it (E0668), and a call
+/// that asks for the form is no second mistake (ruling 25 of 2026-12-25).
+pub(crate) fn reported_at_type<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    fit: &FitError<'db>,
+) -> bool {
+    let FitError::Missing { bound, slot, .. } = fit else {
+        return false;
+    };
+    let Some(&ty) = bound.args.first() else {
+        return false;
+    };
+    matches!(ty.kind(db), TyKind::Named(item, _)
+    if form_functions(db, program, ty).iter().any(|f| {
+        f.form == bound.form
+            && f.name == *slot
+            && !defined(db, program, *item, f.form, f.slot)
+    }))
+}
+
 /// Whether a filling is one a slot of a resource form takes for the
 /// type `ty`: the type's own function, or the same slot of the same form
 /// of the generic caller. A resource form is nominal, so nothing else
@@ -734,12 +851,7 @@ pub(crate) fn resource_errors<'db>(
     };
     for item in tree.items.iter().map(|i| i.id) {
         if matches!(*item.kind(db), ItemKind::Type | ItemKind::Form) {
-            let body = hir_body(db, program, Owner::Item(item));
-            let mut lower = TypeLowerer::new(db, program, body, Some(item));
-            for i in 0..body.types.len() {
-                lower.lower(TypeRefId(i as u32));
-            }
-            for e in written_arguments(db, program, body, &lower.types) {
+            for e in written_arguments(db, program, Owner::Item(item)) {
                 error(item, e.site, e.kind);
             }
         }
@@ -835,12 +947,7 @@ pub(crate) fn resource_errors<'db>(
                 for &form in forms {
                     let missing: Vec<Name<'db>> = form_functions(db, program, ty)
                         .iter()
-                        .filter(|f| {
-                            f.form == form
-                                && !tree.items.iter().any(|other| {
-                                    defines_for_every(db, program, other.id, f.form, f.slot, ty)
-                                })
-                        })
+                        .filter(|f| f.form == form && !defined(db, program, item, form, f.slot))
                         .map(|f| f.name)
                         .collect();
                     if !missing.is_empty() {
@@ -860,28 +967,34 @@ pub(crate) fn resource_errors<'db>(
 /// a generic resource type which stands for value types only, as
 /// `Holder[Res]` for `opaque type Holder[T](x: T) is Closable`: such a
 /// type asks for its resource, as `Pool[T: Closable]` does (§23.1 item 2,
-/// §23.5.3).
+/// §23.5.3). All of them are lowered here, wherever they stand: inference
+/// lowers those it needs, and not the bounds of a function.
 fn written_arguments<'db>(
     db: &'db dyn Db,
     program: Program,
-    body: &Body<'db>,
-    types: &[Option<Ty<'db>>],
+    owner: Owner<'db>,
 ) -> Vec<TypeError<'db>> {
+    let body = hir_body(db, program, owner);
+    let item = match owner {
+        Owner::Item(item) => Some(item),
+        Owner::Test(_) => None,
+    };
+    let mut lower = TypeLowerer::new(db, program, body, item);
     let mut errors: Vec<TypeError<'db>> = Vec::new();
     for (i, written) in body.types.iter().enumerate() {
         // A name without arguments is reported where it is declared, and
         // the parts of any other type are written types themselves.
-        let TypeRef::Named { args, .. } = written else {
+        if !matches!(written, TypeRef::Named { args, .. } if !args.is_empty()) {
             continue;
-        };
-        let Some(&Some(ty)) = types.get(i).filter(|_| !args.is_empty()) else {
-            continue;
-        };
+        }
+        let id = TypeRefId(i as u32);
+        let ty = lower.lower(id);
         let mut refused = Vec::new();
         value_arguments(db, program, ty, &mut refused);
-        for kind in refused {
+        for fit in refused {
+            let kind = ErrorKind::Unfit(fit);
             if !errors.iter().any(|e| e.kind == kind) {
-                let site = Site::Type(TypeRefId(i as u32));
+                let site = Site::Type(id);
                 errors.push(TypeError { site, kind });
             }
         }
@@ -889,11 +1002,13 @@ fn written_arguments<'db>(
     errors
 }
 
+/// The type arguments in a type, at any depth, that `refused_arguments`
+/// refuses.
 fn value_arguments<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
-    refused: &mut Vec<ErrorKind<'db>>,
+    refused: &mut Vec<FitError<'db>>,
 ) {
     let parts: Vec<Ty<'db>> = match ty.kind(db) {
         TyKind::Error | TyKind::Param(..) => Vec::new(),
@@ -902,22 +1017,9 @@ fn value_arguments<'db>(
         TyKind::Fn { params, result, .. } => params.iter().copied().chain([*result]).collect(),
         TyKind::Union(members) => members.clone(),
     };
-    if let TyKind::Named(item, args) = ty.kind(db)
-        && resource_type(db, program, ty)
-    {
-        let names = &type_header(db, program, *item).params;
-        for (i, (&arg, &param)) in args.iter().zip(names).enumerate() {
-            if param_kind(db, program, *item, i as u32) == ParamKind::Value
-                && may_hold_resource(db, program, arg)
-            {
-                refused.push(ErrorKind::ResourceTypeArgument {
-                    function: *item,
-                    param,
-                    arg,
-                    other: named_bound(db, program, *item, i as u32),
-                });
-            }
-        }
+    if let TyKind::Named(item, args) = ty.kind(db) {
+        let args: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
+        refused.extend(refused_arguments(db, program, *item, &args));
     }
     for part in parts {
         value_arguments(db, program, part, refused);
@@ -961,8 +1063,6 @@ pub(crate) struct Checker<'a, 'db> {
     pub body: &'a Body<'db>,
     pub exprs: &'a [Option<Ty<'db>>],
     pub bindings: &'a [Option<Ty<'db>>],
-    /// The written types, by `TypeRefId`.
-    pub types: &'a [Option<Ty<'db>>],
     pub callees: &'a [(ExprId, Callee<'db>)],
     /// The consume calls made on a resource binding.
     pub consumes: &'a [ExprId],
@@ -1118,12 +1218,11 @@ impl<'a, 'db> Checker<'a, 'db> {
             walk.expr(root, position);
         }
         walk.captures();
-        walk.type_arguments();
         let mut errors = walk.errors;
         // The written types of a declaration are checked with it.
         let cx = walk.cx;
         if !matches!(cx.owner, Owner::Item(item) if *item.kind(db) == ItemKind::Type) {
-            errors.extend(written_arguments(db, program, cx.body, cx.types));
+            errors.extend(written_arguments(db, program, cx.owner));
         }
         errors
     }
@@ -1625,60 +1724,6 @@ impl<'a, 'db> Walk<'a, 'db> {
             pending.extend(self.holders.get(&b).into_iter().flatten());
         }
         reached
-    }
-
-    /// The type arguments of the generic functions the body calls or
-    /// names: a type parameter takes a resource type only when it is
-    /// required to be one, or appears only as the `T` of `Ext[T]` (§23.1
-    /// item 2). A type parameter of the function itself that stands for
-    /// any type is refused like a resource, which it may be. What the
-    /// bounds ask is asked where they are fitted.
-    fn type_arguments(&mut self) {
-        let callees = self.cx.callees;
-        for (id, callee) in callees {
-            self.type_arguments_of(*id, callee);
-        }
-    }
-
-    fn type_arguments_of(&mut self, id: ExprId, callee: &Callee<'db>) {
-        let (db, program) = (self.cx.db, self.cx.program);
-        let instance = match callee {
-            Callee::Instance(instance) => instance,
-            Callee::Dispatch(dispatch) => {
-                for arm in &dispatch.arms {
-                    self.type_arguments_of(id, &arm.callee);
-                }
-                return;
-            }
-            _ => return,
-        };
-        let function = instance.function;
-        let names = type_param_names(db, program, function);
-        for (i, &arg) in instance.args.iter().enumerate() {
-            let index = i as u32;
-            if param_kind(db, program, function, index) != ParamKind::Value
-                || !may_hold_resource(db, program, arg)
-            {
-                continue;
-            }
-            let other = named_bound(db, program, function, index);
-            let Some(&param) = names.get(i) else {
-                continue;
-            };
-            let kind = ErrorKind::ResourceTypeArgument {
-                function,
-                param,
-                arg,
-                other,
-            };
-            if !self
-                .errors
-                .iter()
-                .any(|e| e.site == Site::Expr(id) && e.kind == kind)
-            {
-                self.error(Site::Expr(id), kind);
-            }
-        }
     }
 
     /// A consume call on the binding that owns a resource: it ends the
