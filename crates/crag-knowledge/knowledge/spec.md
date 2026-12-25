@@ -1855,7 +1855,7 @@ An unqualified `emit S` is delivered as soon as it is safe: immediately outside 
 
 ### 11.3 Signal handlers
 
-A signal travels up the scope tree, including across task boundaries, to the nearest enclosing handler for its type. A signal handler is a statement `on S { s -> … }` with a signal type `S`. It covers the rest of its block, including everything called from there and every task started there. Unlike a trap handler (§8.3.1) it returns `()` and the emitting code continues: signals carry domain or logging information, and a block may emit any number of them.
+A signal travels up the scope tree, including across task boundaries, to the nearest enclosing handler for its type. A signal handler is a statement `on S { s -> … }` with a signal type `S`. It covers the rest of its block, including everything called from there and every task started there. It stays active until every value created under it is gone, however the block is left: a dispose handler (§13.3) that runs because of a trap or a cancellation is heard by the same handlers as at the block's normal end. Unlike a trap handler (§8.3.1) it returns `()` and the emitting code continues: signals carry domain or logging information, and a block may emit any number of them.
 
 ```
 fn dashboard(id: Str) -> Dash | LoadError {

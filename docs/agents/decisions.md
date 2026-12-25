@@ -1262,3 +1262,25 @@ Format:
   in a body would change what callers may pass, and the kind would need
   a fixpoint over recursive functions).
 - By: implementer, 2026-12-25
+
+## 2026-12-26: Signals of a dispose handler that a trap runs (ruling 34)
+- Context: §11.3, §13.3, §8.3.1; second review of step 1 of the plan
+  `resource-declaration`. Replaces point 5 of the entry "Who runs
+  dispose handlers", as far as signals are concerned.
+- Decision: a signal handler stays active until every value created
+  under it is gone, however the block is left. A dispose handler that
+  runs because of a trap or a cancellation is heard by the same
+  handlers as at the block's normal end (§11.3, revision 1049).
+- Alternatives: switching off the handlers of the blocks left before
+  the values are cleaned up.
+- By: maintainer, 2026-12-26 (recorded by the session)
+
+## 2026-12-26: Known gap against §13.3 rule 5
+- Context: "A trap inside a dispose handler emits a trap signal (§8.3),
+  and teardown continues."
+- Decision: for a value dropped in normal code this isn't built: the
+  trap spreads into the code that dropped it. It was so before the plan
+  `resource-declaration` and gets a task of its own. At the block of an
+  `on Trap`, and at a task's end, the rule holds within that plan.
+- Alternatives: none.
+- By: session, 2026-12-26, for the maintainer to confirm
