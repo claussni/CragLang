@@ -21,15 +21,18 @@
 mod common;
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crag_driver::{EXIT_TRAP, crag_run};
 
-/// Runs the project's `main`: its exit status and what it printed. The
-/// test process ends if the tests take longer than two minutes.
+/// The test process ends if the tests take longer than this together.
+const WATCHDOG_SECS: u64 = 300;
+
+/// Runs the project's `main`: its exit status and what it printed.
 fn run(name: &str, app: &str) -> (u8, String) {
-    common::watchdog(120, "the concurrency tests hung");
+    common::watchdog(WATCHDOG_SECS, "the concurrency tests hung");
     let root = common::project(
         &format!("conc-{name}"),
         &[
@@ -841,7 +844,7 @@ fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
 /// `CRAG_TORTURE=1` and then without, asserts that both runs end with exit
 /// status 0, and gives `check` what each printed and which run it was.
 fn in_children(name: &str, app: &str, check: impl Fn(&str, &str)) {
-    common::watchdog(120, "the concurrency tests hung");
+    common::watchdog(WATCHDOG_SECS, "the concurrency tests hung");
     for torture in [true, false] {
         let root = common::project(
             &format!("conc-child-{name}"),
@@ -1737,5 +1740,567 @@ fn main() {
 "#,
         &expected,
         false,
+    );
+}
+
+// ---- Dispose handlers that a trap runs (plan resource-declaration, step 1, second review) ----
+
+/// Runs `app` as `prints` does. Only the order of neighbouring lines that
+/// start with `value ` does not count: the specification does not say in
+/// which order values that go together are disposed of.
+fn prints_values(name: &str, app: &str, expected: &[String]) {
+    let sorted = |lines: Vec<&str>| -> Vec<String> {
+        let mut lines: Vec<String> = lines.into_iter().map(String::from).collect();
+        for run in lines.chunk_by_mut(|a, b| a.starts_with("value ") && b.starts_with("value ")) {
+            run.sort_unstable();
+        }
+        lines
+    };
+    let expected = sorted(expected.iter().map(String::as_str).collect());
+    in_children(name, app, |out, run| {
+        assert_eq!(sorted(out.lines().collect()), expected, "{run}");
+    });
+}
+
+/// Runs `app` as `prints_values` does, in front of it the type `Loud`, whose
+/// dispose handler emits the signal `Ping` with the value's name.
+fn hears(name: &str, app: &str, expected: &[String]) {
+    let app = format!(
+        r#"type Ping(..Signal, name: Str)
+
+pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {{ emit Ping(name: l.name) }}
+
+{app}"#
+    );
+    prints_values(name, &app, expected);
+}
+
+#[test]
+fn a_trap_disposes_under_the_handlers_of_its_block() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // Each round leaves the block at its normal end and by a trap. The handler
+    // captures a value on the heap.
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|n| {
+            let heard = format!("value {n} heard by the function, round {n}");
+            [heard.clone(), "end 20".into(), heard, "trap -1".into()]
+        })
+        .collect();
+    hears(
+        "trap-signal-own",
+        r#"fn work(n: Int, by: Int) -> Int {
+  let text = "the function, round {n}"
+  on Trap { t -> -1 }
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let a = Loud(name: "value {n}")
+  let r = 100 / by
+  if a.name == "" { return 0 }
+  r
+}
+
+fn main() {
+  on Ping { s -> printLine("{s.name} heard by main") }
+  for n in 1..3 {
+    printLine("end {work(n, 5)}")
+    printLine("trap {work(n, 0)}")
+  }
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_trap_disposes_under_the_handlers_of_a_called_function() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // The trap leaves a called function, which has a handler and a value of its
+    // own, and stops at the caller's `on Trap`.
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|n| {
+            ["end 20", "trap -1"].into_iter().flat_map(move |end| {
+                [
+                    format!("value b{n} heard by the callee, round {n}"),
+                    format!("value a{n} heard by the caller, round {n}"),
+                    end.into(),
+                ]
+            })
+        })
+        .collect();
+    hears(
+        "trap-signal-called",
+        r#"fn share(n: Int, by: Int) -> Int {
+  let text = "the callee, round {n}"
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let b = Loud(name: "value b{n}")
+  let r = 100 / by
+  if b.name == "" { return 0 }
+  r
+}
+
+fn work(n: Int, by: Int) -> Int {
+  let text = "the caller, round {n}"
+  on Trap { t -> -1 }
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let a = Loud(name: "value a{n}")
+  let r = share(n, by)
+  if a.name == "" { return 0 }
+  r
+}
+
+fn main() {
+  on Ping { s -> printLine("{s.name} heard by main") }
+  for n in 1..3 {
+    printLine("end {work(n, 5)}")
+    printLine("trap {work(n, 0)}")
+  }
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_trap_disposes_under_the_handlers_of_each_nested_block() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // A handler "covers the rest of its block", so each value is heard by the
+    // handler of its own block. The value of the outermost block was there
+    // before the inner blocks with their handlers, and outlives them: it is
+    // heard by the handler in `main`.
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|n| {
+            ["end 1", "trap -1"].into_iter().flat_map(move |end| {
+                [
+                    format!("value c{n} heard by the second block, round {n}"),
+                    format!("value b{n} heard by the first block, round {n}"),
+                    format!("value a{n} heard by main"),
+                    end.into(),
+                ]
+            })
+        })
+        .collect();
+    hears(
+        "trap-signal-nested",
+        r#"fn work(n: Int, by: Int) -> Int {
+  let text = "round {n}"
+  on Trap { t -> -1 }
+  let a = Loud(name: "value a{n}")
+  if n > 0 {
+    on Ping { s -> printLine("{s.name} heard by the first block, {text}") }
+    let b = Loud(name: "value b{n}")
+    if n > 0 {
+      on Ping { s -> printLine("{s.name} heard by the second block, {text}") }
+      let c = Loud(name: "value c{n}")
+      let r = 100 / by
+      if c.name == "" { printLine("{r}") }
+    }
+    if b.name == "" { return 0 }
+  }
+  if a.name == "" { return 0 }
+  1
+}
+
+fn main() {
+  on Ping { s -> printLine("{s.name} heard by main") }
+  for n in 1..3 {
+    printLine("end {work(n, 5)}")
+    printLine("trap {work(n, 0)}")
+  }
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_cancellation_disposes_under_the_handlers_of_the_task() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // §10.4: cancellation "unwinds the task as a trap does, running dispose
+    // handlers". The first task of each round ends by itself in the first
+    // group, and is cancelled by the other task's value in the second (§10.2.1).
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|n| {
+            let heard = format!("value {n} heard by the task, round {n}");
+            [
+                heard.clone(),
+                format!("end {n}"),
+                heard,
+                format!("cancelled {n}"),
+            ]
+        })
+        .collect();
+    hears(
+        "cancel-signal",
+        r#"fn wait(n: Int, time: Int) -> Int {
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      let text = "the task, round {n}"
+      on Ping { s -> printLine("{s.name} heard by {text}") }
+      let a = Loud(name: "value {n}")
+      sleep(millis(time))
+      if a.name == "" { printLine("lost the value") }
+      Empty
+    }
+    g.start { ->
+      sleep(millis(50))
+      n
+    }
+  }
+  if won is Int { won } else { 0 }
+}
+
+fn main() {
+  on Ping { s -> printLine("{s.name} heard by main") }
+  for n in 1..3 {
+    printLine("end {wait(n, 1)}")
+    printLine("cancelled {wait(n, 60000)}")
+  }
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_trap_disposes_under_the_handlers_of_the_task() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // §10.4: a trap in a task "continues to the handlers around" the group, so
+    // it ends the task, whose own block has the signal handler.
+    let expected = [
+        "value 1 heard by the task, round 1",
+        "end 1",
+        "value 2 heard by the task, round 2",
+        "end 1",
+        "value 3 heard by the task, round 3",
+        "end 1",
+        "value 4 heard by the task, round 4",
+        "trap -1",
+    ]
+    .map(String::from);
+    hears(
+        "trap-signal-task",
+        r#"fn work(n: Int, by: Int) -> Int {
+  on Trap { t -> -1 }
+  all { g ->
+    g.start { ->
+      let text = "the task, round {n}"
+      on Ping { s -> printLine("{s.name} heard by {text}") }
+      let a = Loud(name: "value {n}")
+      let r = 100 / by
+      if a.name == "" { printLine("{r}") }
+    }
+  }
+  1
+}
+
+fn main() {
+  on Ping { s -> printLine("{s.name} heard by main") }
+  for n in 1..3 { printLine("end {work(n, 5)}") }
+  printLine("trap {work(4, 0)}")
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_trap_in_a_signal_handler_disposes_under_its_handlers() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // Here the trap leaves a function that a signal handler called, with a
+    // handler and a value of its own, and stops at the `on Trap` around the
+    // `emit`.
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|n| {
+            [
+                format!("value {n} heard by inner, a value on the heap, number {n}"),
+                "trap -1".into(),
+            ]
+        })
+        .collect();
+    hears(
+        "trap-signal-handler",
+        r#"type Note(..Signal, by: Int)
+
+fn inner(n: Int, by: Int) -> () {
+  let text = "a value on the heap, number {n}"
+  on Ping { s -> printLine("{s.name} heard by inner, {text}") }
+  let a = Loud(name: "value {n}")
+  let r = 100 / by
+  if a.name == "" { printLine("{r}") }
+}
+
+fn work(n: Int) -> Int {
+  on Trap { t -> -1 }
+  on Note { s -> inner(n, s.by) }
+  emit Note(by: 0)
+  1
+}
+
+fn main() {
+  on Ping { s -> printLine("{s.name} heard by main") }
+  for n in 1..3 { printLine("trap {work(n)}") }
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_trap_in_a_dispose_handler_does_not_replace_the_trap() {
+    // §13.3 rule 5: "A trap inside a dispose handler emits a trap signal (§8.3),
+    // and teardown continues." §8.3.1: "Dispose handlers run for the values
+    // created in it [...]; then the handler runs", and it takes the trap that it
+    // covers: the division, not the index out of bounds in a dispose handler.
+    // One of three values traps in its dispose handler, the first or the last
+    // created, or all do; the values belong to the handler's block, or to a
+    // list of a called function.
+    let expected: Vec<String> = ["own", "called"]
+        .into_iter()
+        .flat_map(|place| {
+            let round = [
+                format!("value {place} a"),
+                format!("value {place} b"),
+                format!("value {place} c"),
+                "caught".into(),
+                format!("{place} -1"),
+            ];
+            [round.clone(), round.clone(), round].concat()
+        })
+        .collect();
+    prints_values(
+        "trap-in-dispose",
+        r#"pub opaque type Item(name: Str, bad: Bool) is Immediate on Dispose dispose
+fn dispose(i: Item) -> () {
+  printLine("value {i.name}")
+  if i.bad {
+    let none: List[Int] = []
+    printLine("not reached: {none[i.name.codePointCount()]}")
+  }
+}
+
+fn own(a: Bool, b: Bool, c: Bool, by: Int) -> Int {
+  on DivisionByZero { t ->
+    printLine("caught")
+    -1
+  }
+  let x = Item(name: "own a", bad: a)
+  let y = Item(name: "own b", bad: b)
+  let z = Item(name: "own c", bad: c)
+  let r = 100 / by
+  if x.name == "" or y.name == "" or z.name == "" { return 0 }
+  r
+}
+
+fn hold(a: Bool, b: Bool, c: Bool, by: Int) -> Int {
+  let l = [
+    Item(name: "called a", bad: a),
+    Item(name: "called b", bad: b),
+    Item(name: "called c", bad: c),
+  ]
+  let r = 100 / by
+  if l.count() == 0 { return 0 }
+  r
+}
+
+fn callee(a: Bool, b: Bool, c: Bool, by: Int) -> Int {
+  on DivisionByZero { t ->
+    printLine("caught")
+    -1
+  }
+  hold(a, b, c, by) + 0
+}
+
+fn around(f: () -> Int) -> Int {
+  on Trap { t -> -2 }
+  f() + 0
+}
+
+fn main() {
+  printLine("own {around { -> own(True, False, False, 0) }}")
+  printLine("own {around { -> own(False, False, True, 0) }}")
+  printLine("own {around { -> own(True, True, True, 0) }}")
+  printLine("called {around { -> callee(True, False, False, 0) }}")
+  printLine("called {around { -> callee(False, False, True, 0) }}")
+  printLine("called {around { -> callee(True, True, True, 0) }}")
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn values_of_a_long_list_are_disposed_at_the_drop() {
+    // §13.3: the handler of an `Immediate` type runs "At the drop, on the thread
+    // that dropped the last reference"; rule 2: "`List[T] for an Immediate T` is
+    // `Immediate`"; rule 3: "An `Immediate` structure is never queued for
+    // deferred teardown." So all handlers are through when `hold` returns, also
+    // for a list above the size from which a teardown is deferred (§13.5).
+    // Every 500th value prints.
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|k| {
+            let values = (1..=10).map(|i| format!("value {}", 500 * i));
+            values.chain([format!("end {k}")])
+        })
+        .collect();
+    prints_values(
+        "dispose-long-list",
+        r#"pub opaque type Tick(n: Int) is Immediate on Dispose tick
+fn tick(t: Tick) -> () {
+  if t.n % 500 == 0 { printLine("value {t.n}") }
+}
+
+fn hold(n: Int) -> () {
+  var l: List[Tick] = []
+  for i in 1..n { l = l.append(Tick(n: i)) }
+  if l.count() != n { printLine("lost a value") }
+}
+
+fn main() {
+  for k in 1..3 {
+    hold(5000)
+    printLine("end {k}")
+  }
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn disposing_of_many_values_costs_the_same_for_each() {
+    // §13.3: the handlers of `Immediate` values run at the drop, so the
+    // program waits for them. The specification states no cost; the second
+    // review of the plan asks that it is linear in the number of values. The
+    // same 10,000 values go in 20 lists and in one, so the machine's speed
+    // does not count: the one list may take five times as long, and takes
+    // about as long if the cost is linear, but over ten times if each
+    // handler costs a pass over the values behind it. A pause of the machine may
+    // spoil a measurement, not three. The function in each value keeps the
+    // list out of deferred teardown.
+    common::watchdog(WATCHDOG_SECS, "the concurrency tests hung");
+    let root = common::project(
+        "conc-dispose-cost",
+        &[
+            (
+                "package.crag",
+                "package demo 0.1\nruntime 0.0\nmain demo.app\n",
+            ),
+            (
+                "app.crag",
+                r#"import std.io
+
+pub opaque type Tick(n: Int, f: () -> Int) is Immediate on Dispose tick
+fn tick(t: Tick) -> () {
+  if t.n == 0 { printLine("zero") }
+}
+
+fn hold(n: Int) -> () {
+  var l: List[Tick] = []
+  for i in 1..n { l = l.append(Tick(n: i, f: { -> i })) }
+  if l.count() != n { printLine("lost a value") }
+}
+
+fn main() {
+  hold(1000)
+  printLine("start")
+  for k in 1..20 { hold(500) }
+  printLine("many")
+  hold(10000)
+  printLine("one")
+}
+"#,
+            ),
+        ],
+    );
+    let mut wrong = Vec::new();
+    for torture in [true, false] {
+        let mut ratios = Vec::new();
+        while ratios.len() < 3 && ratios.iter().all(|&r| r >= 5.0) {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_crag"));
+            command.arg("run").current_dir(&root);
+            if torture {
+                command.env("CRAG_TORTURE", "1");
+            } else {
+                command.env_remove("CRAG_TORTURE");
+            }
+            let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+            let lines: Vec<(String, Instant)> = BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .map(|line| (line.unwrap(), Instant::now()))
+                .collect();
+            assert!(child.wait().unwrap().success(), "torture: {torture}");
+            let texts: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
+            assert_eq!(texts, ["start", "many", "one"], "torture: {torture}");
+            let took = |i: usize| (lines[i].1 - lines[i - 1].1).as_secs_f64();
+            ratios.push(took(2) / took(1));
+        }
+        if ratios.iter().all(|&r| r >= 5.0) {
+            wrong.push(format!("torture: {torture}: {ratios:.1?}"));
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        wrong.is_empty(),
+        "one list takes this many times as long as twenty with as many values: {wrong:?}"
+    );
+}
+
+#[test]
+fn a_task_is_cancelled_after_a_trap_ended_its_group() {
+    // §10.4: "A cancelled task never runs on. Cancellation takes effect at every
+    // suspension point and at checks the compiler inserts in every call and
+    // loop, so a task that only computes stops too." The first task had a group
+    // that ended by a trap, which `caught` took, and then only computes. The
+    // second task's value cancels it (§10.2.1).
+    let expected = ["over".to_string()];
+    prints_values(
+        "cancel-after-trap",
+        r#"fn caught(z: Int) -> Int {
+  on Trap { t -> -1 }
+  all { g -> g.start { -> printLine("{1 / z}") } }
+  0
+}
+
+fn spin(n: Int) -> Int {
+  var x = 0
+  for i in 1..n { x = (x * 31 + i) % 1000003 }
+  x
+}
+
+fn main() {
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      let c = caught(0)
+      printLine("spun {spin(3000000000)} on {c}")
+      Empty
+    }
+    g.start { ->
+      sleep(millis(50))
+      1
+    }
+  }
+  printLine("over")
+}
+"#,
+        &expected,
     );
 }
