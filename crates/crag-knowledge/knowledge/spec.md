@@ -1,6 +1,6 @@
 # The Crag Language Specification — Working Draft
 
-Exported from the working draft on 2026-11-25.
+Exported from the working draft on 2026-12-25.
 
 This is working draft 0.1 of Crag, a fast, type-safe, REPL-friendly language: immutable by default, structurally typed, statically dispatched, with strictly structured concurrency. It records every design decision taken so far; syntax marked *provisional* is a placeholder until settled.
 
@@ -116,7 +116,7 @@ Identifiers start with a letter or `_` followed by letters, digits or `_`. By co
 
 ### 2.5 Keywords
 
-The reserved words are listed in Appendix B. Boolean operators are keywords: `and`, `or`, `not`. A keyword may still name a record field or a named argument, because there it always stands before `:` or after `.` (for example `and:` in §18.11); it can never name a binding. Contextual keywords, such as consume in a form body or from after embed, are reserved only in their position (Appendix B.1).
+The reserved words are listed in Appendix B. Boolean operators are keywords: `and`, `or`, `not`. A keyword may still name a record field or a named argument, because there it always stands before `:` or after `.` (for example `and:` in §18.11); it can never name a binding. Contextual keywords, such as consume in a form body, resource where a declaration starts or from after embed, are reserved only in their position (Appendix B.1).
 
 ### 2.6 Literals
 
@@ -391,7 +391,7 @@ pub distinct type Name[T](..Parent, fields)
 ```
 
 - `pub` exports the type from its module.
-- `opaque` hides the whole type (its fields and constructor) outside its module. There is no per-field hiding. `opaque` implies `distinct`: a type that reveals nothing cannot merge by accident with a same-shaped declaration. Writing `opaque distinct` is a compile error. Anonymous records cannot be opaque.
+- `opaque` hides the whole type (its fields and constructor) outside its module. There is no per-field hiding. `opaque` implies `distinct`: a type that reveals nothing cannot merge by accident with a same-shaped declaration. Writing `opaque distinct` is a compile error. Anonymous records cannot be opaque. A `resource` declaration (§23.2) is always opaque, so neither `opaque` nor `distinct` is written on it.
 - `distinct` makes the type nominal: a same-shaped declaration elsewhere does not merge with it. Use it for official domain types and field-less category parents.
 - `final` marks a function that no overload may outrank (§5.6.1). It follows `pub`: `pub final fn`.
 
@@ -409,7 +409,7 @@ pub distinct type Percent(value: Int)
   is Solid
   where value >= 0 and value <= 100
 
-pub opaque type Db(handle: CPtr[DbHandle])
+pub resource Db(handle: CPtr[DbHandle])
   is { Closable, Immediate } on Dispose abandonDb
 ```
 
@@ -529,7 +529,7 @@ The language has three effects:
 
 Traps, allocation, non-termination and starting tasks are not effects; a combinator over pure closures is pure. There are no user-defined effects.
 
-A function's effects are the union of its body's effects, including those of everything it calls. They are inferred and never written in a signature; `:help` shows them, and `api.crag` records them for every `pub` function, so gaining an effect is a breaking change (§20.5). The only written form is the restriction `is Pure`: no effects at all. A function is marked after its result type, which must then be written; a function type is marked inside parentheses, since everything after `->` is its result (§3.7):
+A function's effects are the union of its body's effects, including those of everything it calls. They are inferred and never written in a signature; `:help` shows them, as do hover and the editor's effect hints (§20.8.6) and the agent server (§20.10), and `api.crag` records them for every `pub` function, so gaining an effect is a breaking change (§20.5). The only written form is the restriction `is Pure`: no effects at all. A function is marked after its result type, which must then be written; a function type is marked inside parentheses, since everything after `->` is its result (§3.7):
 
 ```
 fn twice(f: ((Int) -> Int is Pure), x: Int) -> Int is Pure {
@@ -750,7 +750,7 @@ let x = 2  // error: x is already declared in this scope
 
 ### 5.5 Module level
 
-Only `let` bindings and embed declarations with `Solid` values are allowed at module level. They are evaluated at compile time or once on first use. There are no top-level `var`, `ref``, ext or dur` bindings. They are private to their module: `pub` exports only types, forms and functions (§14.1). Bindings entered at the REPL prompt are session bindings and may hold any value.
+Only `let` bindings and embed declarations with `Solid` values are allowed at module level. They are evaluated at compile time or once on first use. There are no top-level `var`, `ref, ext or dur` bindings. They are private to their module: `pub` exports only types, forms and functions (§14.1). Bindings entered at the REPL prompt are session bindings and may hold any value.
 
 ### 5.6 Functions
 
@@ -1888,7 +1888,7 @@ Rules:
 
 `on H f` attaches a lifecycle handler to a type: the runtime or standard library calls `f` at a point in the value's life. Lifecycle handlers are never used for I/O conditions such as a closed connection (§15.2).
 
-1. The declaring type must be nominal: `distinct`, or `opaque`, which implies it. Structural types merge, and a merged type must not end up with two handlers.
+1. The declaring type must be nominal: `distinct`, or `opaque`, which implies it, or a `resource` (§23.2), which is always opaque. Structural types merge, and a merged type must not end up with two handlers.
 2. Each lifecycle kind `H` is a standard-library type spreading the distinct parent `LifecycleHandler`. Its `HandlerForm[…]` constraint prescribes the form its handler must have, including the return type.
 
    The type arguments of a form may end with an `is` clause, which requires the markers of whatever the form constrains: in `HandlerForm[(T) -> Bytes, is Pure]` the handler must be `is Pure`.
@@ -1913,7 +1913,7 @@ pub distinct type Embed[T](..LifecycleHandler)
 When a value is removed, the runtime runs its `Dispose[T]` handler, unless a consume function released it (§23.2). A type declares its cleanup with an `on Dispose` clause that names a function or a closure.
 
 ```
-pub opaque type Db(handle: CPtr[DbHandle])
+pub resource Db(handle: CPtr[DbHandle])
   is { Closable, Immediate } on Dispose abandonDb
 
 fn abandonDb(db: Db) -> () { ~ sqlite3_close(db.handle) }   // the backstop; close is in §16.5
@@ -2045,7 +2045,7 @@ Two markers decide when the handler runs:
 | `Deferred` | Later, during deferred teardown (§13.5), possibly on a background thread; the handler must be thread-safe |
 
 ```
-pub opaque type File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile
+pub resource File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile
 ```
 
 1. A type with a dispose handler and neither marker is `Deferred`. Standard library resource types *should* be `Immediate`.
@@ -2273,11 +2273,11 @@ pub form Waitable[T] {
   consume kill(p: T) -> () | IoError          // ends it at once
 }
 
-pub opaque type File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile
-pub opaque type Connection(handle: RuntimeConnection) is { Closable, Immediate } on Dispose abandonConnection
-pub opaque type Listener(handle: RuntimeListener) is { Closable, Immediate } on Dispose abandonListener
-pub opaque type Datagram(handle: RuntimeDatagram) is { Closable, Immediate } on Dispose abandonDatagram
-pub opaque type Process(handle: RuntimeProcess) is { Waitable, Immediate } on Dispose abandonProcess
+pub resource File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile
+pub resource Connection(handle: RuntimeConnection) is { Closable, Immediate } on Dispose abandonConnection
+pub resource Listener(handle: RuntimeListener) is { Closable, Immediate } on Dispose abandonListener
+pub resource Datagram(handle: RuntimeDatagram) is { Closable, Immediate } on Dispose abandonDatagram
+pub resource Process(handle: RuntimeProcess) is { Waitable, Immediate } on Dispose abandonProcess
 
 pub distinct type IoError(..Error)
 pub type OpenError(..Error, path: Path, cause: IoError)
@@ -2396,7 +2396,7 @@ Handles to mutable foreign state are held in `ext` bindings (§9.6). The Crag ty
 ```
 type DbHandle   // a tag type (§3.2) standing for the C struct, used only behind CPtr
 pub type DbError(..Error, code: CInt)
-pub opaque type Db(handle: CPtr[DbHandle]) is { Closable, Immediate } on Dispose abandonDb
+pub resource Db(handle: CPtr[DbHandle]) is { Closable, Immediate } on Dispose abandonDb
 
 fn openDb(path: Str) -> Db | DbError {
   let name: CStr = CStr(path) else { return DbError(code: -1) }
@@ -2770,7 +2770,7 @@ The types of the first two kinds are owned by the compiler and runtime, but thei
 
 An intrinsic is declared as a `fn` without a body; only `std` may declare one. Every other function has a body, except the signatures in forms (§4.1) and `cLib` imports (§16.1).
 
-The runtime handles inside opaque standard types, `RuntimeGroup`, `RuntimeStream``, RuntimeHub, RuntimeStore, RuntimePool, RuntimeRegistry, RuntimeFile, RuntimeConnection, RuntimeListener, RuntimeDatagram and RuntimeProcess`, are intrinsic types in the same sense: compiler-owned and visible only inside `std`.
+The runtime handles inside opaque standard types, `RuntimeGroup`, `RuntimeStream, RuntimeHub, RuntimeStore, RuntimePool, RuntimeRegistry, RuntimeFile, RuntimeConnection, RuntimeListener, RuntimeDatagram and RuntimeProcess`, are intrinsic types in the same sense: compiler-owned and visible only inside `std`.
 
 This keeps the operator rule uniform (§6.2): `a + b` always resolves `add`, whether the operands are `Int` or a user's `Vector`.
 
@@ -3303,7 +3303,7 @@ The tool compares the new `api.crag` with the previous version in the same major
 
 ### 20.6 Commands
 
-Every command is implemented once and reached from two surfaces: the shell (`crag build`) and the REPL (`:build`). The frequent commands are short: `build`, `run`, `test` and `fmt`. Every other command comes after the name of its area, `package``, registry or lmt`: `crag package add geo` in the shell, `:package add geo` in the REPL.
+Every command is implemented once and reached from two surfaces: the shell (`crag build`) and the REPL (`:build`). The frequent commands are short: `build`, `run`, `test` and `fmt`. Every other command comes after the name of its area, `package, registry or lmt`: `crag package add geo` in the shell, `:package add geo` in the REPL.
 
 | Command | Effect |
 | --- | --- |
@@ -3492,13 +3492,15 @@ Standard LSP requests and what they provide for Crag:
 | Call hierarchy | Incoming and outgoing calls |
 | Document and workspace symbols | Declarations of the project and its dependencies |
 | Diagnostics | Errors and warnings from the buffer view; every `???` hole as an information diagnostic with its expected type |
-| Inlay hints | Results evaluated in the scratch image; optionally inferred types of bindings |
+| Inlay hints | Results evaluated in the scratch image; inferred effects of functions; optionally inferred types of bindings |
 | Code actions | Quick fixes such as adding an import or missing `case` arms; the refactorings of §20.8.5 |
 | Rename | §20.8.4, with the preview as a confirmed change |
 | Formatting | Whole document or range, as `fmt` |
 | Semantic tokens | Types, functions, fields, bindings, refs, `ext` bindings and prefixes, each distinct |
 | Folding and selection ranges | By syntax; expanding the selection works with evaluation (Ctrl+E) |
 | Code lens | Run or debug above each `test` declaration |
+
+**Effect hints.** The server answers the standard inlay hint request with each function's inferred effects (§3.14). The editor shows them dimmed after the result type, for example `io ref`. Effects appear in the order `io`, `ref`, `signal`, followed by `calls f` for a closure parameter the function calls (§20.5). A function without effects that calls no closure parameter shows `pure`. An `is Pure` function and a function whose body does not type-check get no hint. A hint is display only: it is never part of the buffer or the AST, and it is not copied or formatted. Where the result type is inferred, the hint follows the parameter list. A setting (§20.8.3) selects no hints, declarations (the default, local functions included), or declarations and calls. A call hint follows the call's closing parenthesis.
 
 Crag-specific requests use the prefix `crag/`:
 
@@ -3594,6 +3596,7 @@ The primer is short and every entry links its spec section. It covers `pass` ins
 | `check` | Type-checks a snippet, buffer or module; returns diagnostics with code, span, spec section and fix-its | No |
 | `eval` | Evaluates in the scratch image (§20.1) under a step limit and a memory limit (Ch. 18), in a module's evaluation context when one is given (§17.4) | No |
 | `typeOf` | Inferred type, error union and effects of an expression | No |
+| `signature` | A declaration's full signature as `api.crag` records it (§20.5): inferred result type, errors, effects and escaping parameters, with the reason for each effect. A name with overloads returns all of them. | No |
 | `members` | Functions callable on a type through UFCS, as REPL completion lists them (Ch. 17) | No |
 | `searchStd` | Finds std and dependency functions by name or signature | No |
 | `explain` | The diagnostic resource for a given code | No |
@@ -3603,6 +3606,8 @@ The primer is short and every entry links its spec section. It covers `pass` ins
 | `reload` | Reloads changed code into the app image (§20.2) | Yes |
 
 `eval` refuses code with the inferred `io` effect (§3.14) unless the user grants it for the session, by answering the server's confirmation or by starting it with `--allow-io`. `ref` and `signal` effects stay inside the scratch image. A trap, `StepLimit` or `MemoryLimit` comes back as a structured result, not a server error.
+
+`signature` reports the reason for each effect: every call or access in the function's body that introduces it, with its span and the chain from there to the origin, which is an `io` function, a ref or dur access, or an `emit`. It is the chain an effect violation reports (§22.6). An effect taken from a closure parameter is reported as `calls f`.
 
 **Evaluation context.** `eval` takes an optional `module` argument, the agent's counterpart of `:in` (§17.4). With it, the input sees exactly what that module sees and is checked against the module's architectural rules, so an agent finds a rule violation while trying code, before writing it into the module. Without it, `eval` runs in the exempt default session. The `crag-write-module` prompt tells agents to always pass the module they are working on, and to read `crag://project/rules/<module>` first; `crag://project/rules` lists all of the package's rules.
 
@@ -3644,10 +3649,10 @@ The access functions of §9.3 (`update`, `use`, `swap`, `empty`) and their short
 
 ### 21.3 Stores
 
-A `Store` is an opaque type of std.store, backed by the runtime (§19.2), holding one storage file. Its configuration is fixed when it is opened; a process opens a given file at most once.
+A `Store` is a resource type of std.store, backed by the runtime (§19.2), holding one storage file. Its configuration is fixed when it is opened; a process opens a given file at most once.
 
 ```
-pub opaque type Store(handle: RuntimeStore) is { Closable, Immediate } on Dispose abandonStore
+pub resource Store(handle: RuntimeStore) is { Closable, Immediate } on Dispose abandonStore
 
 fn open(path: Str, mapSize: Int, durability: Durability = Full) -> Store | StoreError
 fn memory() -> Store
@@ -3889,11 +3894,18 @@ A resource is a value that must be released by an explicit operation whose outco
 
 ### 23.1 Principles
 
-1. A resource is a binding, never a value. Only an `ext` binding (§9.6) names a resource. A `let`, `var` or `ref` binding of a resource type is a compile error, and a resource is never stored in a data structure, a ref or a durable slot. The one exception is a field of a resource type that holds it (§23.5.4).
-2. Ownership is lexical. The scope of the `ext` binding owns the resource and must release it. Everything else borrows, and a borrow cannot be stored, returned or released, so the only transfer is the move of an owned binding into an acquirer's result (§23.3.1), and there is nothing else to track beyond one binding.
-3. Release is explicit and visible. A type opts in by declaring a resource form (§23.2) whose `consume` functions end the resource. The compiler checks that one of them has run on every path out of the owner's scope, and that nothing uses the resource afterwards.
-4. Types that do not opt in are unchanged. Nothing in this chapter applies to a type until it declares a resource form or contains a resource.
-5. `Dispose` stays as the backstop for exits the compiler cannot see: traps and cancellation (§23.6). It does not replace release, because an error at release time reaches the program only through a consume function.
+1. A *resource* is a handle together with an obligation. The handle is ordinary data: a runtime reference, a foreign pointer, a number, or other resources. The obligation is that the resource is consumed exactly once: on every path, one call of one of its consume functions ends it. A form may offer several consume functions, and the program chooses which. A file, a wrapped pointer and a transaction protocol are all resources in this sense.
+2. `type` declares a value type and `resource` declares a resource type (§23.2); no type is both. A union with a resource member follows the rules of a resource type. No other value type has a resource type as a parent, field or type argument; only `Ext[T]` and function types may mention one. A type parameter stands for value types only, unless a resource form bounds it or it is the `T` of `Ext[T]` and its `use`. An ordinary form is never asked of a resource type, except that a borrow can be shown (`Show`), directly or by interpolation.
+3. A resource is second-class. An expression of a resource type may appear only in the positions listed here, and everywhere else it is a compile error:
+   - *In flight*, the result of an acquirer call or a resource constructor: as the initializer of an `ext` binding, as the result of an acquirer, or as the first argument of `using` (§23.3.1, §23.4).
+   - *Owned*, by an `ext` binding (§9.6): the binding is named only as the receiver of `use` or of a consume call, as the argument for an `Ext[T]` parameter, or in the result of an acquirer, which moves it (§23.3).
+   - *Borrowed*, as a parameter of the resource type: as the argument for another borrowing parameter, as the receiver of a field read, as the subject of `case` or `is`, or to be shown.
+
+   So a `let`, `var` or `ref` binding of a resource type is a compile error, and a resource is never stored in a data structure, a ref or a durable slot. The one exception is a field of a resource type that holds it (§23.5.4).
+4. Ownership is lexical. The scope of the `ext` binding owns the resource and must release it. Everything else borrows, and a borrow cannot be stored, returned or released, so the only transfer is the move of an owned binding into an acquirer's result (§23.3.1), and there is nothing else to track beyond one binding.
+5. Release is explicit and visible. A resource type names a resource form (§23.2) whose `consume` functions end the resource. The compiler checks that one of them has run on every path out of the owner's scope, and that nothing uses the resource afterwards.
+6. Value types are unchanged. Nothing in this chapter applies to a type unless it is declared with `resource` or is a union with a resource member.
+7. `Dispose` stays as the backstop for exits the compiler cannot see: traps and cancellation (§23.6). It does not replace release, because an error at release time reaches the program only through a consume function.
 
 > **Hint.** `ext` is the only binding that fits. A `ref` update is optimistic and reruns its closure (§9.4), and a release must never run twice. An `ext` closure runs exactly once while holding a lock (§9.6).
 
@@ -3912,10 +3924,10 @@ form Transaction[T] {
 }
 ```
 
-A type becomes a resource type by declaring the form in an `is` clause (§3.10). The form's type argument is inferred from the declaring type, as the one of `Dispose[T]` is (§11.4):
+A resource type is declared with `resource` in place of `type`, and names its form in an `is` clause (§3.10). The form's type argument is inferred from the declaring type, as the one of `Dispose[T]` is (§11.4):
 
 ```
-pub opaque type File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile
+pub resource File(handle: RuntimeFile) is { Closable, Immediate } on Dispose abandonFile
 
 fn close(f: File) -> () | CloseError { … }   // flushes, reports the error
 fn abandonFile(f: File) -> () { … }          // fallback: frees, never fails
@@ -3924,13 +3936,13 @@ fn abandonFile(f: File) -> () { … }          // fallback: frees, never fails
 Rules:
 
 1. `consume` is a contextual keyword, valid only before a function in a form body (§2.5). A form without a consume function is an ordinary form, and nothing in this chapter applies to it.
-2. A resource form is nominal. A type fits it only by declaring it with `is`; defining the functions is not enough. This is the one place where a type declares a form (the rule in Chapter 4 that fitting is never declared on a type), as `distinct` is the one place where identity is not structural (§3.9). Without it, any type that happens to have a function named `close` would silently become a resource.
-3. A type that declares a resource form must define every function of the form in its own module (except the derived close of Closable, §23.5.4), and must be `opaque` or `distinct`, since a resource type with structural identity could merge with a same-shaped declaration. It should also declare an `on Dispose` handler (§23.6); the runtime alone calls that function, and a direct call of it is a compile error.
+2. A `resource` declaration names at least one resource form in its `is` clause, and only a `resource` declaration may name one. Defining the functions of a form is not enough, so a type that happens to have a function named `close` does not become a resource. This is the one place where a type declares a form (the rule in Chapter 4 that fitting is never declared on a type). `resource` is a contextual keyword, valid only where a declaration starts (§2.5).
+3. A `resource` is opaque: only its own module can construct it or read its fields. `opaque` and `distinct` are not written on it. Its parents, if any, are resource types. Its module defines every function of its forms, except the derived `close` of `Closable` (§23.5.4). It should also declare an `on Dispose` handler (§23.6); the runtime alone calls that function, and a direct call of it is a compile error.
 4. A resource form has exactly one type parameter, the resource type.
 5. A consume function ends the resource whatever it returns. A failed release is reported through the result and never retried: the resource is gone either way. The value is then marked released, and its `Dispose` handler does not run for it (§11.5). A trap inside a consume function releases the value the same way.
 6. The result of a consume function cannot contain a resource type.
 7. Every other function of a resource form borrows (§23.3.3). So does any other function with a parameter of the resource type.
-8. A resource type is never `Solid` (§3.11) or `Storable` (Chapter 21), so it cannot appear in a signal or a durable slot. The automatic forms that compare or copy values, such as `Eq`, are switched off for it (§3.11).
+8. A resource type is never `Solid` (§3.11) or `Storable` (Chapter 21), so it cannot appear in a signal or a durable slot. The automatic forms that compare or copy values, such as `Eq`, are switched off for it (§3.11). `Show` stays, because showing a borrow only reads it.
 
 > **Hint.** A form with several consume functions describes a protocol: a `Transaction` must end in `commit` or in `abort`, and the compiler checks that exactly one of them runs on every path.
 
@@ -3961,7 +3973,7 @@ fn openLogger(path: Path) -> Logger | OpenError {
 
 #### 23.3.2 Using a binding
 
-A borrowing function, one whose first parameter is the resource type whether it belongs to the form or not, is called on the value inside the binding's lock, through `use` (§9.3). Calling it on the binding itself, as `f.read(16)`, is a compile error, so every lock a program takes is visible. The `use` call takes the binding's lock, runs its closure once on the value and releases the lock, which is an `ext` access (§9.6):
+A borrowing function, one whose first parameter is the resource type whether it belongs to the form or not, is called on the value inside the binding's lock, through `use` (§9.3). Calling it on the binding itself, as `f.read(16)`, is a compile error, so every lock a program takes is visible. A function whose first parameter is `Ext[T]` takes the binding itself (§23.3.3), so it may be called on it, as `src.copyAll(dst)`. The `use` call takes the binding's lock, runs its closure once on the value and releases the lock, which is an `ext` access (§9.6):
 
 ```
 let n = f.use { h -> h.read(16) }   // one call under the lock
@@ -3977,10 +3989,11 @@ Of the access functions of §9.3 a resource binding offers only `use` with a clo
 
 A parameter of resource type `T` is a borrow: the function receives the value for one call, as the parameter of an `ext` closure does.
 
-1. A borrow cannot be stored in a data structure or a ref, returned, or captured by a closure that escapes (§6.4.1). Passing it on to another borrowing call, or capturing it in a closure that does not escape, is fine.
+1. A borrow appears only in the positions of §23.1, item 3, so it is never stored, returned or given a second name by `let`, `var` or `ref`. Passing it on to another borrowing parameter is fine. A `case` or `is` that narrows a union with a resource member gives a borrow again.
 2. A borrow cannot be released. Calling a consume function on one is a compile error.
 3. Only an acquirer can have a resource type in its result, so a borrow cannot be passed through to the caller.
 4. A function that needs the binding itself rather than one call's value, to give it to several tasks for example, takes a parameter of type `Ext[T]` and is called with the binding, as `Ref[T]` parameters are (§9.3). It borrows in the same way and cannot release it.
+5. A closure, a local function, a partial application, a `lazy` value or a handler that names a resource binding or a borrow *holds* it, directly or through another holder, and so does every name bound to a holder. A holder may be called, passed on or captured only while the resource is live. It never leaves the scope that owns the binding, or the call that received the borrow.
 
 ```
 fn copyAll(src: Ext[File], dst: Ext[File]) -> () | IoError { … }   // borrows both
@@ -3988,13 +4001,15 @@ fn copyAll(src: Ext[File], dst: Ext[File]) -> () | IoError { … }   // borrows 
 
 #### 23.3.4 Release
 
-The owner releases a resource by calling a consume function on its binding, the one kind of call made on the binding itself rather than through use. The call takes the lock, runs the function and ends the binding.
+The owner releases a resource by calling a consume function on its binding, which is made on the binding itself rather than through use. The call takes the lock, runs the function and ends the binding. Whether a call is a consume call is decided by the function it resolves to (§5.6.1), never by its name.
 
-1. On every path out of the binding's scope, exactly one consume function of the form has run: normal completion, `return`, an `else` part, and an error value leaving the block. A move (§23.3.1) counts as a release. Traps and cancellation are not paths (§23.6).
+1. On every path out of the binding's scope, exactly one consume function of the form has run: normal completion, `return`, `break`, `continue`, `pass`, an `else` part, and an error value leaving the block. A move (§23.3.1) counts as a release. Traps and cancellation are not paths (§23.6). A `return` in a trap handler belongs to the trap: the resources that it leaves open go to their `Dispose` handlers.
 2. After a consume call the binding is dead, and any later use is a compile error. A consume call or a move inside a loop, on a binding declared outside it, is a compile error.
-3. Where paths join (`if` and `else`, `case` arms), the binding must be in the same state on all of them. A resource released on one arm only is a compile error that names the other arm.
-4. Release happens only in the owner's own scope. A consume call or a move inside a closure, a combinator branch, a task started through a group, an `atomic` block or an update closure is a compile error, because that code may run zero times, several times or after the owner. An `else` part (§7.1.1) is not such a closure: it runs at most once, in the owner's scope, and must leave. Closures may still borrow: every branch and task ends before the owner's scope does (§10.1).
+3. A resource is consumed within its scope, and a block nested in it (an `if` or `else`, a `case` arm, the right operand of `and` or `or`, an inner block) is part of that scope. Only the paths count: each path consumes the resource exactly once (rule 1). If one arm consumes it and another arm that continues does not, that is a compile error, reported once, that names the other arm.
+4. Release happens only in the owner's own scope and in the task that binds the resource, because tasks have independent lifetimes. A nested block may release it, a nested task or closure never. A consume call or a move inside a closure, a local function, a `lazy` value, a handler, a combinator branch, a task started through a group, an `atomic` block or an update closure is a compile error, because that code may run zero times, several times or after the owner. An `else` part (§7.1.1) is not such a closure: it runs at most once, in the owner's scope, and must leave. Closures may still borrow, and so may combinator branches, which end before the call does (§10.1). A task started through a group lives until the group ends, so it holds only a resource bound outside the closure of the group, or a borrow received outside it. The same holds for a handler that covers the start of a task (§11.3). In a function that is given the group as a parameter, no binding, borrow or Ext\[T\] parameter counts as bound outside. A guard of a `case` arm releases and moves nothing either: when it fails, the next arm runs with the resource already gone. A consume call refused by this rule does not count as the release.
 5. The prefixes of §2.8 and §8.4 apply to a consume call like to any call; `~ f.close()` discards the result but keeps its errors in the type.
+6. An `on` handler may run at any point of what it covers, the rest of its block (§8.3.1, §11.3). A binding that the handler holds (§23.3.3, rule 5) can therefore not be released or moved there. To use a resource in a handler, put the handler and the code it covers in an inner block and release the resource after that block. A trap handler goes further: in what it covers, no resource bound outside its block is released or moved, whether the handler holds it or not. After a trap the program goes on behind the block, and nobody could tell whether the resource was already consumed.
+7. A release is never hidden behind another name. A consume function is not used as a value, and it fills only a slot marked `consume`. The slots of a resource form are filled only by the type’s own functions, or by the same slot of a generic caller.
 
 ```
 fn firstLine(path: Path) -> Str | Closed | OpenError | IoError | CloseError {
@@ -4078,8 +4093,8 @@ let served = listener.serve(limit: 64) { conn -> handle(conn) }
 `Pool` and `Registry` are standard-library resource types that own their members, which are themselves resources. Members are reached only by borrowing, one call at a time. Both are intrinsic-backed like the hubs (§10.6). The signatures below are body-less intrinsic listings (§19.2) and omit fn. Every `T` is bounded by `Closable`, so the container can release it. A pool or registry left to Dispose disposes its members.
 
 ```
-pub opaque type Pool[T: Closable](handle: RuntimePool) is Closable
-pub opaque type Registry[K, T: Closable, E](handle: RuntimeRegistry) is Closable
+pub resource Pool[T: Closable](handle: RuntimePool) is Closable
+pub resource Registry[K, T: Closable, E](handle: RuntimeRegistry) is Closable
 
 // Pool: a fixed number of interchangeable members made by a factory
 pool[T: Closable, E](size: Int, make: () -> T | E) -> Pool[T] | E     // acquirer
@@ -4122,10 +4137,10 @@ fn crawl(urls: List[Str], host: Str) -> () | UnknownHost | IoError | CloseError 
 
 #### 23.5.4 Types that hold resources
 
-A type with a resource field is itself a resource type. It must be nominal and must declare a resource form, and it is a compile error that names the field otherwise. It is therefore bound with `ext` and never stored, like the resource it holds.
+A type with a resource field is itself a resource type. It must be declared with `resource`, and it is a compile error that names the field otherwise. It is therefore bound with `ext` and never stored, like the resource it holds.
 
 ```
-pub opaque type Logger(file: File, level: Int) is Closable
+pub resource Logger(file: File, level: Int) is Closable
 ```
 
 For `Closable`, the compiler derives `close` when the module does not define it: it releases the resource fields in reverse order of declaration, returns the first error and emits the others as ReleaseFailed signals. This is a courtesy default; forms hold no defaults themselves (Chapter 4). A consume function that is written by hand owns its first parameter. Inside it, the resource fields of that parameter are owned bindings, which must each be released on every path; its other fields can be read normally. Such a field is reached by its path: in the holder's consume function l.file is an owned binding that must be released or moved on every path, and in a borrowing function l.file is a borrow for one call.
@@ -4139,7 +4154,7 @@ What happens at each way a resource's scope can end:
 | Exit | What happens |
 | --- | --- |
 | Normal completion, `return`, an `else` part, an error value | Checked: a consume function must have run on the path (§23.3.4). |
-| A trap (§8.3) | Not a path. Unwinding runs the `Dispose` handler of every live resource it drops, as for any value: at once for an Immediate type, later for a Deferred one (§13.3). |
+| A trap (§8.3) | Not a path. Unwinding runs the `Dispose` handler of every live resource it drops, as for any value: at once for an Immediate type, later for a Deferred one (§13.3). A `return` in a trap handler (§8.3.1) does the same for the live resources of the function that it leaves. |
 | Cancellation (§10.4) | Handled as a trap is. It waits while an `ext` closure, which includes a release function, is running, and takes effect when that finishes. |
 | A trap inside a consume function | The resource counts as released, and `Dispose` does not run for it (§23.2). |
 | A failed release | The error is the result of the consume call. Nothing retries it. |
@@ -4147,7 +4162,7 @@ What happens at each way a resource's scope can end:
 **Dispose.** The handler is the backstop and its form is unchanged (§11.4). The advice of §13.3, that a type whose release can fail should offer an explicit `close` that reports errors, becomes a rule for resource types, which the compiler enforces at every use. The `Db` example of §11.5 and §16.5 reads:
 
 ```
-pub opaque type Db(handle: CPtr[DbHandle]) is { Closable, Immediate } on Dispose abandonDb
+pub resource Db(handle: CPtr[DbHandle]) is { Closable, Immediate } on Dispose abandonDb
 
 fn close(db: Db) -> () | CloseError { … }   // sqlite3_close, its status mapped to an error
 fn abandonDb(db: Db) -> () { ~ sqlite3_close(db.handle) }
@@ -4161,17 +4176,22 @@ fn abandonDb(db: Db) -> () { ~ sqlite3_close(db.handle) }
 
 ### 23.7 Diagnostics
 
-Each violation is a compile error that names the resource, the position and, where one applies, the way out:
+Each violation is a compile error that names the resource, the position and, where one applies, the way out. It says that the type is a resource type and points to its declaration:
 
 - A `let`, `var` or `ref` binding of a resource type. The message suggests `ext`.
 - A resource stored in a data structure or ref, returned from a function that is not an acquirer, or captured by a closure that escapes.
 - An acquirer call or resource constructor outside the initializer of an `ext` binding, the result of an acquirer (including a closure of acquirer type) or the first argument of `using`.
+- A resource type as a parent, field or type argument of a value type, given for a type parameter that no resource form bounds, or asked of an ordinary form other than `Show`.
+- Any other expression of a resource type outside the positions of §23.1, item 3.
 - A resource not released on some path. The message names the exit, either a `return` or the end of the scope, and lists the consume functions that would end it.
 - A resource used after its release, or released twice. The message names the earlier consume call.
-- A release inside a closure, a combinator branch, a group task, an `atomic` block or an update closure.
+- A holder (§23.3.3, rule 5) called, passed on or captured after the release, or leaving the scope of the resource. The message names the resource that it holds. Also a started task, or a handler that covers its start, that holds a resource bound inside the group. The message suggests binding it outside.
+- A release of a binding that an `on` handler covering the release holds. The message names the handler and suggests an inner block. The same for a release, inside what a trap handler covers, of a resource bound outside the handler’s block.
+- A consume function used as a value, or one that would fill a slot not marked `consume`.
+- A release inside a closure, a local function, a `lazy` value, a handler, a guard of a `case` arm, a combinator branch, a group task, an `atomic` block or an update closure.
 - A release of a borrow.
 - Paths that join with the binding in different states. The message names the arm that releases it.
-- A type with a resource field that does not declare a resource form, a type that declares one without defining all its functions (except a derived close, §23.5.4), and a resource type that is neither `opaque` nor `distinct`.
+- A `type` that names a resource form; a `resource` that names none, that does not define all functions of its forms (except a derived close, §23.5.4), that has a parent which is no resource type, or that is written with `opaque` or `distinct`.
 - A consume call or a move inside a loop or a closure; using on a form with several consume functions; a resource form without exactly one type parameter; a consume function whose result contains a resource type; an ext initializer with other members and no else part; a using body whose result mentions a resource type; an acquirer that returns a borrow; a direct call of the function named by on Dispose.
 
 ### 23.8 Decisions
@@ -4244,7 +4264,7 @@ The first draft of this chapter left these points open. They are now decided:
 | Modules | `import` `as` |
 | Operators | `and` `or` `not` |
 
-Contextual keywords are reserved only in their position: `ok`, `fail` and `retry` after `emit`; `prefix` at the end of a function signature; `this` in a value condition; `consume` before a function in a form body (Chapter 23); `from` after `embed` and in manifest imports; and `package`, `runtime`, `name`, `summary`, `description`, `export`, `dev`, `main` and `native` in `package.crag`.
+Contextual keywords are reserved only in their position: `ok`, `fail` and `retry` after `emit`; `prefix` at the end of a function signature; `this` in a value condition; `consume` before a function in a form body (Chapter 23); `resource` where a declaration starts (§23.2); `from` after `embed` and in manifest imports; and `package`, `runtime`, `name`, `summary`, `description`, `export`, `dev`, `main` and `native` in `package.crag`.
 
 In `package.crag`, `rules` opens the rules block, and inside it `layers`, `expose`, `forbid`, `imports`, `effects`, `only`, `allow`, `cycles`, `between` and `in` are contextual keywords (Chapter 22).
 
@@ -4312,6 +4332,7 @@ Tick an item once it is decided, and update the chapter it points to.
 - [x] Storable closures: only `Expr` values are storable; plain closures are not (§21.5, §18.8)
 - [x] Resource types among runtime handles: `Store` is one; stream ends and hubs are not (§10.5.3, §21.3)
 - [x] The open points of linear resources: decided in §23.8 (no call sugar; moves in acquirers; field paths and derived `close`; nesting instead of `using(a, b)`; lazy, resizable pools that replace a member after a trap; `ReleaseFailed`; session-scoped resource bindings in the REPL; `Store` as a resource; `Process` with `wait` and `kill`)
+- [ ] Asserting partial effects, such as "may use refs but never io", possibly as a negated marker in the style of `is not Show` (§3.14). Module-level restriction exists in §22.6.
 
 ### C.2 Placeholder syntax used in this draft
 
@@ -4346,7 +4367,7 @@ A newline ends a statement except where §2.3 says otherwise. The lexer turns ea
 
 ```
 module     = NL* (topDecl (NL+ topDecl)*)? NL*
-topDecl    = import | typeDecl | formDecl | fnDecl | letDecl | embedDecl | testDecl
+topDecl    = import | typeDecl | resourceDecl | formDecl | fnDecl | letDecl | embedDecl | testDecl
 
 import     = "import" path ("as" name)?
            | "import" path "." "{" item ("," item)* ","? "}"
@@ -4359,6 +4380,7 @@ typeDecl   = "pub"? ("opaque" | "distinct")? "type" name typeParams? typeBody cl
 typeBody   = ε                                        // tag type, §3.2
            | "(" fields? ")"                          // record type, §3.3
            | "=" type                                 // alias, §3.5; or "=" expr, a computed type, §18.3
+resourceDecl = "pub"? "resource" name typeParams? ("(" fields? ")")? clauses   // always opaque; its isClause names a resource form, §23.2
 fields     = spread ("," field)* ","? | field ("," field)* ","?
 spread     = ".." type
 field      = name ":" type ("=" expr)?
