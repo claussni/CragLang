@@ -1076,3 +1076,32 @@ Format:
 - Alternatives: for 20, a permission `T may be Resource`, and `ext` for
   resources only; for 25, always two errors, or as built.
 - By: maintainer, 2026-12-25 (recorded by the session)
+
+## 2026-12-25: Chapter 23, no `resource` keyword; rulings 27 to 30
+- Context: the maintainer reversed the keyword of the entry "Chapter 23
+  revised in the live specification", so that resolution works the same
+  for all types. The live specification is changed (revision 1045:
+  §2.5, §3.9 to §3.11, §11.4, §20.8.6, §23.1, §23.2, §23.5.4, §23.7,
+  Appendices A, B.1 and D.2, and every declaration).
+- Decision:
+  27. No `resource` declaration. A type is a resource type when its
+      `is` clause names a resource form; the compiler infers the marker
+      `Resource`. It must be `opaque` or `distinct`. A type with a
+      resource as a parent or field is itself a resource type and must
+      name a form; this also answers N4, for generic types too. The
+      language server shows the marker: a hint at the declaration and
+      a semantic token modifier wherever the name appears (§20.8.6, the
+      session's wording). `Closable` and `Transaction` stay forms.
+  28. A type parameter that stands for value types only counts as `not
+      Resource` without saying so (N1).
+  29. No exception from invariance: `Ext[TlsConn]` is not an
+      `Ext[Conn]` (§3.13.3, N3).
+  30. A resource type may be a bound beside `where T is Resource`; alone
+      it stays an error (N5, loosens ruling 11).
+  By ruling 25, one mistake gives one error, so the session reads: no
+  further report about a binding after a refused release (N2), and only
+  E0665 for a release in `atomic` or an update closure (N8). N7 falls
+  away with the codes E0681 and E0682; N6 (`typeInfo`) stays open.
+- Alternatives: writing the marker `Resource` in the `is` clause;
+  keeping the keyword.
+- By: maintainer, 2026-12-25 (recorded by the session)
