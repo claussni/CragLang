@@ -1195,6 +1195,7 @@ fn handler_tag(kind: HandlerKind) -> ExceptionTag {
     ExceptionTag::from_u32(match kind {
         HandlerKind::Transaction => 1,
         HandlerKind::Trap => 2,
+        HandlerKind::Dispose => 3,
     })
 }
 
@@ -1381,6 +1382,7 @@ fn run_backend(
                 })?;
                 let kind = match tag.as_u32() {
                     1 => HandlerKind::Transaction,
+                    3 => HandlerKind::Dispose,
                     _ => HandlerKind::Trap,
                 };
                 handlers.push(CallHandler {

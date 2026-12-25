@@ -20,11 +20,12 @@
 //! which never returns. The frames below it are suspended at calls, and the
 //! stack map of each call lists the slots of the boxes the frame holds
 //! across it, each with a reference of its own. `rt_trap` walks the
-//! frame-pointer chain to the fiber's first frame, releases those boxes,
-//! records the trap and ends the fiber.
+//! frame-pointer chain to the fiber's first frame, takes those boxes,
+//! records the trap and ends the fiber. In which order they are given up,
+//! and where their dispose handlers run, is for `leave`.
 //!
 //! A trap stops at the first frame whose call has a trap handler
-//! (Specification §8.3.1): the frames above it release what they hold, the
+//! (Specification §8.3.1): the frames above it are left, the
 //! trap is recorded in the task context, and that frame continues at the
 //! handler. Without one, the trap ends its task. A trap a handler of its
 //! own frame takes goes there without the unwinder, through
@@ -47,7 +48,8 @@ use crag_abi::{
 
 use crate::die;
 use crate::fiber::{Fiber, STATUS_TRAPPED, TaskContext, Worker};
-use crate::rc::{drop_box, holds_box};
+use crate::leave::Gather;
+use crate::rc::holds_box;
 use crate::system::Words;
 use crate::text::make_text;
 
@@ -337,87 +339,110 @@ unsafe extern "C" fn trap_entry(
             Vec::new()
         };
         let mut stack = earlier;
-        let land_at = |fp_at: usize, handler: usize, offset: u32, unwound: Vec<Frame>| {
-            // The handler's frame and those below it stay.
-            (*fiber).caught_stack = unwound;
-            if !again {
-                (*ctx).caught_ret.store(first, Ordering::Relaxed);
-            }
-            (*ctx).caught_kind.store(kind, Ordering::Relaxed);
-            (*ctx).caught_position.store(position, Ordering::Relaxed);
-            leave_handlers(worker, fiber, fp_at - offset as usize);
-            land(fp_at - offset as usize, fp_at, handler)
-        };
-        unwind(worker, ret, fp, trap_kind.catchable(), land_at, &mut stack);
+        let code = Worker::code(worker);
         // The position lies in the code that trapped first: this code, or
         // where the handler took a trap raised again.
-        let code = Worker::code(worker);
         let at = match again {
             true => (*ctx).caught_ret.load(Ordering::Relaxed),
             false => first,
         };
-        let detail = code
-            .origin(at, position)
-            .map(|(_, _, _, detail)| detail)
-            .filter(|d| !d.is_empty());
-        let offset = code.offset(at, position);
-        let trap = Trap {
+        let trap = |stack: Vec<Frame>| Trap {
             kind: trap_kind,
-            position: (position != NO_POSITION).then(|| offset.unwrap_or(position as u32)),
+            position: (position != NO_POSITION)
+                .then(|| code.offset(at, position).unwrap_or(position as u32)),
             stack,
-            detail,
+            detail: code
+                .origin(at, position)
+                .map(|(_, _, _, detail)| detail)
+                .filter(|d| !d.is_empty()),
         };
+        let kinds: &[HandlerKind] = match trap_kind.catchable() {
+            true => &[HandlerKind::Dispose, HandlerKind::Trap],
+            false => &[],
+        };
+        match unwind(worker, fiber, ret, fp, kinds, Some(&mut stack)) {
+            // A dispose handler that a trap ends does not stop the code
+            // that gives up what an earlier trap left (Specification
+            // §13.3).
+            Some((HandlerKind::Dispose, landing)) => {
+                crate::teardown::trapped(&trap(stack), "a dispose handler");
+                crate::dispose::ended(fiber);
+                land(landing.sp, landing.fp, landing.pc)
+            }
+            Some((_, landing)) => {
+                // The handler's frame and those below it stay.
+                (*fiber).caught_stack = stack;
+                (*ctx).caught_ret.store(at, Ordering::Relaxed);
+                (*ctx).caught_kind.store(kind, Ordering::Relaxed);
+                (*ctx).caught_position.store(position, Ordering::Relaxed);
+                land(landing.sp, landing.fp, landing.pc)
+            }
+            None => {}
+        }
         // The fiber takes the trap, so nothing on this stack owns anything
         // when `leave` abandons it.
-        (*(*ctx).fiber.load(Ordering::Relaxed)).trap = Some(trap);
+        (*fiber).trap = Some(trap(stack));
         (*ctx).status.store(STATUS_TRAPPED, Ordering::Relaxed);
         leave(worker)
     }
 }
 
-/// Releases the boxes every frame below the trapping one holds, from the
-/// return address at `ret` and the frame pointer `fp` down the chain to the
-/// fiber's first frame, whose saved frame pointer is zero, or, with
-/// `catch`, to the first frame whose call has a trap handler, which `land`
-/// continues. Returns the functions of the frames the code map knows, the
-/// trapping one first.
+/// Where a frame goes on after code it called was left: its stack and frame
+/// pointers, and the handler.
+struct Landing {
+    sp: usize,
+    fp: usize,
+    pc: usize,
+}
+
+/// Takes the boxes every frame below the one that leaves its code holds
+/// (see `leave`), from the return address at `ret` and the frame pointer
+/// `fp` down the chain to the first frame whose call has a handler of one of
+/// the `kinds`, or past the fiber's first frame, whose saved frame pointer
+/// is zero. The functions of the frames the code map knows go to `stack`, if
+/// one is given, the innermost first.
 ///
 /// # Safety
 ///
 /// As for `trap_entry`.
 unsafe fn unwind(
     worker: *mut Worker,
+    fiber: *mut Fiber,
     mut ret: *const usize,
     mut fp: usize,
-    catch: bool,
-    land: impl Fn(usize, usize, u32, Vec<Frame>),
-    stack: &mut Vec<Frame>,
-) {
+    kinds: &[HandlerKind],
+    mut stack: Option<&mut Vec<Frame>>,
+) -> Option<(HandlerKind, Landing)> {
     // SAFETY: as the caller promises. Each frame's stack pointer at its call
     // lies just above the return address; the frame pointer of the frame
     // below holds the next link of the chain, and the return address
     // into that frame lies just above it.
     unsafe {
         let code = Worker::code(worker);
-        let (heap, types) = Worker::heap_and_types(worker);
+        let mut gather = Gather::new(worker, fiber);
         loop {
             let at = ret.read();
-            if catch && let Some((handler, offset)) = code.handler(at, HandlerKind::Trap) {
-                land(fp, handler, offset, std::mem::take(stack));
-                die("a trap handler was left");
-            }
             let sp = ret as usize + 8;
-            code.frames_at(at, stack);
-            for &offset in code.slots(at).iter() {
-                // A function value's environment may be null, and the
-                // first word of an inline string no pointer.
-                let ptr = ((sp + offset as usize) as *const *mut u8).read();
-                if holds_box(ptr) {
-                    drop_box(heap, types, ptr);
+            for &kind in kinds {
+                if let Some((pc, offset)) = code.handler(at, kind) {
+                    gather.land(sp, fp);
+                    let sp = fp - offset as usize;
+                    return Some((kind, Landing { sp, fp, pc }));
                 }
             }
+            if let Some(stack) = &mut stack {
+                code.frames_at(at, stack);
+            }
+            let slots = code.slots(at);
+            let held = slots.iter().map(|&offset| {
+                // A function value's environment may be null, and the
+                // first word of an inline string no pointer.
+                ((sp + offset as usize) as *const *mut u8).read()
+            });
+            let held = held.filter(|&ptr| holds_box(ptr)).collect();
+            gather.frame(held, sp, fp);
             if fp == 0 {
-                return;
+                return None;
             }
             ret = (fp + 8) as *const usize;
             fp = (fp as *const usize).read();
@@ -478,43 +503,23 @@ pub(crate) unsafe extern "C" fn rt_tx_throw(ctx: *const TaskContext) -> ! {
     )
 }
 
-/// The Rust half of `rt_tx_throw`: releases what the frames hold up to the
+/// The Rust half of `rt_tx_throw`: takes what the frames hold up to the
 /// first whose call has a handler, and continues that frame there.
 ///
 /// # Safety
 ///
 /// Called only by `rt_tx_throw`. `ret` is where the return address into the
 /// throwing frame lies, and `fp` is that frame's frame pointer.
-unsafe extern "C" fn throw_entry(
-    ctx: *const TaskContext,
-    mut ret: *const usize,
-    mut fp: usize,
-) -> ! {
+unsafe extern "C" fn throw_entry(ctx: *const TaskContext, ret: *const usize, fp: usize) -> ! {
     // SAFETY: as for `trap_entry`; a runtime call never has a handler, so
-    // the throwing frame is released like the others.
+    // the throwing frame is left like the others.
     unsafe {
         let worker: *mut Worker = (*ctx).worker.load(Ordering::Relaxed);
         let fiber = (*ctx).fiber.load(Ordering::Relaxed);
-        let code = Worker::code(worker);
-        let (heap, types) = Worker::heap_and_types(worker);
-        loop {
-            let at = ret.read();
-            if let Some((handler, offset)) = code.handler(at, HandlerKind::Transaction) {
-                leave_handlers(worker, fiber, fp - offset as usize);
-                land(fp - offset as usize, fp, handler);
-            }
-            let sp = ret as usize + 8;
-            for &offset in code.slots(at).iter() {
-                let ptr = ((sp + offset as usize) as *const *mut u8).read();
-                if holds_box(ptr) {
-                    drop_box(heap, types, ptr);
-                }
-            }
-            if fp == 0 {
-                die("a transaction's conflict reached no atomic block");
-            }
-            ret = (fp + 8) as *const usize;
-            fp = (fp as *const usize).read();
+        let kinds = [HandlerKind::Transaction];
+        match unwind(worker, fiber, ret, fp, &kinds, None) {
+            Some((_, landing)) => land(landing.sp, landing.fp, landing.pc),
+            None => die("a transaction's conflict reached no atomic block"),
         }
     }
 }
@@ -614,20 +619,6 @@ unsafe fn caught_origin(ctx: &TaskContext) -> Option<(String, u32, u32, String)>
         ctx.caught_ret.load(Ordering::Relaxed),
         ctx.caught_position.load(Ordering::Relaxed),
     )
-}
-
-/// Records that the dispose handlers called above the frame whose stack
-/// pointer is `sp` were left.
-///
-/// # Safety
-///
-/// The worker runs the fiber, and nothing else uses its heap meanwhile.
-unsafe fn leave_handlers(worker: *mut Worker, fiber: *mut Fiber, sp: usize) {
-    // SAFETY: as the caller promises.
-    unsafe {
-        let depth = (*fiber).stack.top() - sp;
-        crate::dispose::over(&mut *fiber, &mut *(*worker).heap(), depth, false);
-    }
 }
 
 /// Continues a frame at a handler: its stack and frame pointers, and where.

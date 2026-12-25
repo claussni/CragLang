@@ -338,12 +338,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.switch_to(handler);
         self.assign(
             unit,
-            Rvalue::Intrinsic(Intrinsic::SideReset, vec![side_ptr, side_end]),
+            Rvalue::Intrinsic(Intrinsic::Unwound, vec![signal_mark]),
         );
-        // A throw may have left handlers of the frames it left.
         self.assign(
             unit,
-            Rvalue::Intrinsic(Intrinsic::SignalReset, vec![signal_mark]),
+            Rvalue::Intrinsic(Intrinsic::SideReset, vec![side_ptr, side_end]),
         );
         match outer {
             Some(outer) => self.terminate(Terminator::Jump(outer)),
@@ -392,8 +391,20 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
 
     /// Delivers the signals an outcome made deliverable.
     fn drain_signals(&mut self) {
-        let unit = Ty::unit(self.db);
-        self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalDrain, Vec::new()));
+        self.deliver(Intrinsic::SignalDrain, Vec::new());
+    }
+
+    /// An operation that may run signal handlers.
+    pub(super) fn deliver(&mut self, op: Intrinsic<'db>, args: Vec<Operand<'db>>) {
+        let target = self.new_block();
+        self.terminate(Terminator::Deliver {
+            op,
+            args,
+            target,
+            unwind: None,
+            catch: None,
+        });
+        self.switch_to(target);
     }
 
     /// Leaves the attempt of the transaction for an `atomic` block of a

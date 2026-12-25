@@ -68,7 +68,11 @@ pub fn elide_rc<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'db>,
     }
     for block in &mut body.blocks {
         block.statements.retain(|st| {
-            !matches!(st, Statement::Retain(l) | Statement::Release(l) if borrowed.contains(l))
+            !matches!(st, Statement::Retain(l)
+                | Statement::Release(l)
+                | Statement::Leave(l)
+                | Statement::Outlive(l)
+                | Statement::Outlived(l) if borrowed.contains(l))
         });
     }
     for l in borrowed {
@@ -152,7 +156,9 @@ fn skip_empty_blocks(body: &mut MirBody<'_>) {
 /// call or trap continues at, nor where an `atomic` attempt ends.
 fn plain_edges<'a>(terminator: &'a mut Terminator<'_>) -> Vec<&'a mut BlockId> {
     match terminator {
-        Terminator::Call { target, .. } | Terminator::CallValue { target, .. } => vec![target],
+        Terminator::Call { target, .. }
+        | Terminator::CallValue { target, .. }
+        | Terminator::Deliver { target, .. } => vec![target],
         Terminator::Trap { .. } => Vec::new(),
         other => other.successors_mut(),
     }
@@ -287,7 +293,7 @@ fn only_read<'db>(body: &MirBody<'db>, live: &Liveness<'db>, part: &Part) -> boo
                     }
                     continue;
                 }
-                Statement::Release(l) if part.locals.contains(l) => continue,
+                Statement::Release(l) | Statement::Leave(l) if part.locals.contains(l) => continue,
                 Statement::Assign(dst, Rvalue::Use(Operand::Local(src)))
                     if part.locals.contains(dst) && part.locals.contains(src) =>
                 {
@@ -332,7 +338,7 @@ fn outlived<'db>(body: &MirBody<'db>, live: &Liveness<'db>, part: &Part) -> bool
                     alive.insert(*dst);
                     continue;
                 }
-                Statement::Release(l) if part.locals.contains(l) => {
+                Statement::Release(l) | Statement::Leave(l) if part.locals.contains(l) => {
                     alive.remove(l);
                     continue;
                 }

@@ -1284,3 +1284,43 @@ Format:
   `on Trap`, and at a task's end, the rule holds within that plan.
 - Alternatives: none.
 - By: session, 2026-12-26, for the maintainer to confirm
+
+## 2026-12-26: How a trap gives up what the code held (structure)
+- Context: plan `resource-declaration`, step 1, third round; §8.3.1,
+  §10.4, §11.3, §13.1, §13.3; ruling 34. Replaces the parts of "Who runs
+  dispose handlers" that say how the queue is kept and when the handlers
+  of a task that stopped are forgotten.
+- Decision:
+  1. The unwinder frees nothing out of turn. It takes the frames'
+     references, innermost first, into a list of steps on the fiber
+     (`crag-runtime/src/leave.rs`), with the points between them where
+     signal handlers end. The list is worked off where the trap or the
+     rerun lands (`rt_unwound`), or by the worker once the fiber has
+     stopped. A dispose handler that runs sets the rest aside in constant
+     time.
+  2. MIR says which references the unwinding gives up: `Statement::Leave`
+     instead of `Release`, wherever only code that runs nothing else comes
+     before the trap or the landing. The backend no longer guesses it from
+     the shape of blocks. The text of MIR shows both as `release`, as the
+     tests of `crag-mir` expect; it doesn't tell them apart.
+  3. The unwinder takes its own references to what the environments of the
+     signal handlers hold, also to what one on the side stack borrows. So
+     no order of the other values can free what a handler still needs.
+     `Statement::Hold` keeps a registered handler's function value alive
+     up to a trap.
+  4. A value that was there before a handler of its own function is named
+     by its boxes (`Statement::Outlive`), and goes once the handler has
+     ended. Only functions with an `on` for a signal do this, and only for
+     types that may have a dispose handler to run. The names decide who
+     hears a value, never whether memory is safe.
+  5. Emitting a signal ends a block (`Terminator::Deliver`), as a call
+     does, so that a trap in a signal handler has drop edges.
+  6. The call of a dispose handler at a landing has a handler of a kind of
+     its own (`HandlerKind::Dispose`): a trap there is reported, and the
+     original trap stays the one that is handled.
+- Alternatives: 1: landing pads in every frame with signal handlers
+  (rejected: every runtime call that may trap or stop would need an
+  exception edge). 4: the creation order of the locals in the stack maps
+  (rejected for now: they list slots without identity, and it would cost
+  every function).
+- By: implementer, 2026-12-26

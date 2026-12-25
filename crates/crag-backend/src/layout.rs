@@ -29,9 +29,9 @@ use crate::split::{element_storage, ref_storage};
 use crag_abi::{CountedField, ElementLayout, FieldGuard, HEADER_SIZE, TypeDescriptor};
 use crag_db::AsId;
 use crag_db::Db;
-use crag_hir::{ItemKind, Program, item_tree, module_index};
+use crag_hir::{ItemKind, Marker, Program, item_tree, module_index};
 use crag_types::{
-    Builtin, Ty, TyKind, TypeDefKind, dispose_handler, fields_of, is_subtype, parent,
+    Builtin, Ty, TyKind, TypeDefKind, carries, dispose_handler, fields_of, is_subtype, parent,
     record_subtypes, type_def, type_hash, type_header,
 };
 
@@ -458,7 +458,8 @@ pub fn deferred<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
     }
 }
 
-/// Whether a value of `ty` may hold something `Immediate`.
+/// Whether a value of `ty` is `Immediate`, by its own marker or for what it
+/// holds (§13.3 rule 2), or may hold something that is.
 fn immediate<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>, seen: &mut Vec<Ty<'db>>) -> bool {
     if seen.contains(&ty) {
         return false;
@@ -473,6 +474,7 @@ fn immediate<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>, seen: &mut Vec
             | Builtin::RuntimeSocket => true,
             _ => args.iter().any(|&a| immediate(db, program, a, seen)),
         },
+        TyKind::Named(..) if carries(db, program, ty, Marker::Immediate) == Some(true) => true,
         TyKind::Named(..) | TyKind::Record { .. } => fields_of(db, program, ty)
             .is_some_and(|fields| fields.iter().any(|&(_, f)| immediate(db, program, f, seen))),
         TyKind::Union(members) => members.iter().any(|&m| immediate(db, program, m, seen)),

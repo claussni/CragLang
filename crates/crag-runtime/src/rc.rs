@@ -147,6 +147,16 @@ pub(crate) unsafe fn retain(ptr: *mut u8) {
     }
 }
 
+/// Whether a box is static or on the side stack, and so not counted.
+///
+/// # Safety
+///
+/// `ptr` points at a live box.
+pub(crate) unsafe fn is_static(ptr: *mut u8) -> bool {
+    // SAFETY: as the caller promises.
+    unsafe { count(ptr).load(Ordering::Relaxed) & STATIC_COUNT != 0 }
+}
+
 /// Gives up a reference to a box; whether it was the last. A static box is
 /// not counted.
 ///
@@ -412,8 +422,15 @@ system_stack_fn!(
 /// Two words of a runtime function's result, in its two result registers.
 #[repr(C)]
 pub struct Disposal {
-    pub(crate) ptr: *mut u8,
+    ptr: *mut u8,
     code: u64,
+}
+
+impl Disposal {
+    /// Whether no box waits.
+    pub(crate) fn is_none(&self) -> bool {
+        self.ptr.is_null()
+    }
 }
 
 /// The next box whose handler must run and its dispose code, which takes

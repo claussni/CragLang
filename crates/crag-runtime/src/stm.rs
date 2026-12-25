@@ -768,17 +768,29 @@ system_stack_fn!(
     /// Aborts the blocks begun inside `depth`, innermost first, as `rt_tx_abort`
     /// aborts one.
     fn rt_tx_unwind(ctx: *const TaskContext, depth: u64) {
-        loop {
-            // SAFETY: as the caller promises, a worker runs the fiber.
-            let fiber = unsafe { &*(*ctx).fiber.load(Ordering::Relaxed) };
-            if fiber.tx.as_deref().map_or(0, |log| u64::from(log.depth)) <= depth {
-                return;
-            }
-            // SAFETY: as the caller promises.
-            unsafe { abort(ctx) };
-        }
+        // SAFETY: as the caller promises.
+        unsafe { unwind(ctx, depth) }
     }
 );
+
+/// How many `atomic` blocks the fiber is in.
+pub(crate) fn blocks(fiber: &Fiber) -> u64 {
+    fiber.tx.as_deref().map_or(0, |log| u64::from(log.depth))
+}
+
+/// Aborts the blocks of the fiber of `ctx` begun inside `depth`.
+///
+/// # Safety
+///
+/// Called on the system stack while a worker runs the fiber of `ctx`.
+pub(crate) unsafe fn unwind(ctx: *const TaskContext, depth: u64) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        while blocks(&*(*ctx).fiber.load(Ordering::Relaxed)) > depth {
+            abort(ctx);
+        }
+    }
+}
 
 system_stack_fn!(
     /// `rt_tx_abort(ctx)`: see `crag_abi::RuntimeFn::TxAbort`.

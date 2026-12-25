@@ -39,6 +39,7 @@ use crag_hir::{
 };
 
 use crate::def::{TypeDefKind, place_positional, signature, type_def, type_header, type_parent};
+use crate::dispose_handler;
 use crate::generic::mentions;
 use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{Callee, ErrorKind, Site, TypeError};
@@ -846,7 +847,7 @@ fn handler_levels<'db>(
             }
             let given = bindings.iter().enumerate().any(|(b, ty)| {
                 !inside.contains(&BindingId(b as u32))
-                    && ty.is_none_or(|t| may_hold_group(db, program, t, &mut HashSet::new()))
+                    && ty.is_none_or(|t| may_hold_group(db, program, t))
             });
             let level = match given {
                 true => EscapeLevel::Scoped,
@@ -858,29 +859,49 @@ fn handler_levels<'db>(
     levels
 }
 
-/// How many types `may_hold_group` looks at before it says yes: generic
-/// types may nest without end.
-const GROUP_PARTS: usize = 256;
+/// How many types `may_hold` looks at before it says yes: generic types may
+/// nest without end.
+const PARTS: usize = 256;
 
 /// Whether a value of a type may hold a task group, or a function that
-/// captures one. A value may be of any subtype of its type, and what is not
-/// known of those counts as yes.
-fn may_hold_group<'db>(
+/// captures one.
+fn may_hold_group<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
+    let group = |t: Ty<'db>| matches!(t.kind(db), TyKind::Named(item, _) if item.module(db).path(db) == TASKS);
+    may_hold(db, program, ty, &group, &mut HashSet::new())
+}
+
+/// Whether giving up a value of a type may run a dispose handler (§13.3): of
+/// the value, of something in it, or of what a function in it captures. The
+/// ends of streams and hubs hold values of types that are not known.
+pub fn may_dispose<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
+    let disposes = |t: Ty<'db>| match t.kind(db) {
+        TyKind::Builtin(b, _) => matches!(b, Builtin::RuntimeStream | Builtin::RuntimeHub),
+        TyKind::Named(..) => dispose_handler(db, program, t).is_some(),
+        _ => false,
+    };
+    may_hold(db, program, ty, &disposes, &mut HashSet::new())
+}
+
+/// Whether a value of a type may be or hold one of a type that `is` says
+/// yes to. A value may be of any subtype of its type, and what is not known
+/// of those counts as yes, as does what a function captures.
+fn may_hold<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
+    is: &dyn Fn(Ty<'db>) -> bool,
     seen: &mut HashSet<Ty<'db>>,
 ) -> bool {
     if !seen.insert(ty) {
         return false;
     }
-    if seen.len() > GROUP_PARTS {
+    if seen.len() > PARTS || is(ty) {
         return true;
     }
     let mut any = |parts: Vec<Ty<'db>>| {
         parts
             .into_iter()
-            .any(|t| may_hold_group(db, program, t, seen))
+            .any(|t| may_hold(db, program, t, is, seen))
     };
     match ty.kind(db) {
         TyKind::Error | TyKind::Param(..) | TyKind::Fn { .. } => true,
@@ -889,8 +910,7 @@ fn may_hold_group<'db>(
         TyKind::Record { fields, .. } => any(fields.iter().map(|&(_, t)| t).collect()),
         TyKind::Union(parts) | TyKind::Builtin(_, parts) => any(parts.clone()),
         TyKind::Named(item, args) => {
-            item.module(db).path(db) == TASKS
-                || any(args.clone())
+            any(args.clone())
                 || unlisted_subtypes(db, program, *item, !args.is_empty())
                 || any(record_subtypes(db, program, ty))
                 || match &type_def(db, program, *item).kind {

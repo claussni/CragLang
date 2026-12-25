@@ -208,13 +208,27 @@ suspending_fn!(
     }
 );
 
+/// A trap that the calling runtime function raises leaves a region where
+/// cancellation waits. If the task was cancelled meanwhile and this was the
+/// last, it stops at its next check, once a handler took the trap.
+pub(crate) fn trap_leaves_region(ctx: &TaskContext) {
+    leave(ctx);
+    if due(ctx) {
+        request(ctx, StopReason::Cancel);
+    }
+}
+
 /// Leaves a region where cancellation waits, trapping the calling runtime
 /// function if the task was cancelled meanwhile and this was the last.
 pub(crate) fn leave_region(ctx: &TaskContext) {
+    leave(ctx);
+    stop_if_due(ctx);
+}
+
+fn leave(ctx: &TaskContext) {
     let depth = ctx.no_cancel.load(Ordering::Relaxed);
     if depth == 0 {
         crate::die("left a region where cancellation waits that was never entered");
     }
     ctx.no_cancel.store(depth - 1, Ordering::Relaxed);
-    stop_if_due(ctx);
 }

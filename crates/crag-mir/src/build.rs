@@ -848,8 +848,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         // A call in an `atomic` block goes to its handler when the code it
         // called leaves the attempt.
         if let Some(frame) = self.atomic.last()
-            && let Terminator::Call { unwind, .. } | Terminator::CallValue { unwind, .. } =
-                &mut terminator
+            && let Terminator::Call { unwind, .. }
+            | Terminator::CallValue { unwind, .. }
+            | Terminator::Deliver { unwind, .. } = &mut terminator
         {
             *unwind = Some(frame.handler);
         }
@@ -857,15 +858,29 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         // there calls, to its handler (§8.3.1).
         let landing = self.catches.last().copied();
         match &mut terminator {
-            Terminator::Call { catch, .. } | Terminator::CallValue { catch, .. } => {
-                *catch = landing
-            }
+            Terminator::Call { catch, .. }
+            | Terminator::CallValue { catch, .. }
+            | Terminator::Deliver { catch, .. } => *catch = landing,
             Terminator::Trap { kind, catch, .. }
                 if !matches!(kind, TrapKind::Error | TrapKind::Unsupported) =>
             {
                 *catch = landing
             }
             _ => {}
+        }
+        // The signal handlers around a trap stay active while what was
+        // created under them is given up (§11.3).
+        if let Terminator::Trap { .. } = &terminator {
+            let handlers = self.handlers.iter().flat_map(|block| &block.closures);
+            let held: Vec<Local> = handlers
+                .filter_map(|closure| match closure {
+                    Operand::Local(l) => Some(*l),
+                    Operand::Const(_) => None,
+                })
+                .collect();
+            if !held.is_empty() {
+                self.push(Statement::Hold(held));
+            }
         }
         self.block_catch[self.current.index()] = landing;
         let slot = &mut self.blocks[self.current.index()].1;

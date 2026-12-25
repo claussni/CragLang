@@ -37,7 +37,6 @@
 //! What code generation does not handle yet ends its block with a trap and
 //! is listed.
 
-use std::collections::HashSet;
 use std::ops::Range;
 
 use crag_abi::{
@@ -162,11 +161,14 @@ pub fn lower_to_lir<'db>(
         forms: Vec::new(),
         blocks: vec![None; mir.blocks.len()],
         current: (0, Vec::new()),
-        catch: None,
         unsupported: Vec::new(),
         calls: Vec::new(),
         types: Vec::new(),
         tracked: Vec::new(),
+        outlives: mir.blocks.iter().any(|block| {
+            let mut statements = block.statements.iter();
+            statements.any(|s| matches!(s, Statement::Outlive(_)))
+        }),
         data: Vec::new(),
         true_index: named("True").map_or(-1, |t| type_index(db, program, t)),
         false_index: named("False").map_or(-1, |t| type_index(db, program, t)),
@@ -198,7 +200,6 @@ pub fn lower_to_lir<'db>(
         result: result.cloned(),
         sret: None,
         fresh: None,
-        unwinds: false,
         kept: Vec::new(),
         owned: Vec::new(),
         results: None,
@@ -243,7 +244,6 @@ pub fn lower_to_lir<'db>(
         Some((size, _)) => size.div_ceil(8) as usize,
         None => layout(db, program, mir.result).map_or(0, Layout::words),
     };
-    let landings = landings(mir);
     let unknown_param = l.layouts[..mir.params].iter().any(Option::is_none);
     for (b, block) in mir.blocks.iter().enumerate() {
         l.current = (b, Vec::new());
@@ -257,7 +257,6 @@ pub fn lower_to_lir<'db>(
             })
             .collect();
         l.owned.clear();
-        l.catch = block.catch;
         l.scope = block.inlined;
         if unknown_param || returns > 2 {
             l.unsupported("types of parameters or results");
@@ -268,17 +267,8 @@ pub fn lower_to_lir<'db>(
             _ => Ok(()),
         };
         let lowered = entry
-            .and_then(|()| {
-                let mut statements = block.statements.iter().enumerate();
-                statements.try_for_each(|(k, s)| {
-                    l.unwinds = unwinds(mir, &landings, b, k);
-                    l.statement(s)
-                })
-            })
-            .and_then(|()| {
-                l.unwinds = false;
-                l.terminator(&block.terminator, returns)
-            });
+            .and_then(|()| block.statements.iter().try_for_each(|s| l.statement(s)))
+            .and_then(|()| l.terminator(&block.terminator, returns));
         if let Err(what) = lowered {
             l.unsupported(what);
         }
@@ -413,40 +403,6 @@ fn handlers(unwind: &Option<BlockId>, catch: &Option<BlockId>) -> Vec<(HandlerKi
         .collect()
 }
 
-/// The blocks where a trap goes on in this function: the landings of the
-/// calls and traps with a trap handler around, or where what dies on the
-/// way there is released.
-fn landings(mir: &MirBody<'_>) -> HashSet<BlockId> {
-    mir.blocks
-        .iter()
-        .filter_map(|block| match &block.terminator {
-            Terminator::Call { catch, .. }
-            | Terminator::CallValue { catch, .. }
-            | Terminator::Trap { catch, .. } => *catch,
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether statement `k` of block `b` is a release a trap makes: one of the
-/// first at a landing, or one of the last before the trap is raised.
-fn unwinds(mir: &MirBody<'_>, landings: &HashSet<BlockId>, b: usize, k: usize) -> bool {
-    let releases = |s: &[Statement<'_>]| s.iter().all(|s| matches!(s, Statement::Release(_)));
-    let block = &mir.blocks[b];
-    if landings.contains(&BlockId(b as u32)) && releases(&block.statements[..=k]) {
-        return true;
-    }
-    let traps = |t: &Terminator<'_>| matches!(t, Terminator::Trap { .. });
-    releases(&block.statements[k..])
-        && match &block.terminator {
-            Terminator::Jump(next) => {
-                let next = &mir.blocks[next.index()];
-                releases(&next.statements) && traps(&next.terminator)
-            }
-            terminator => traps(terminator),
-        }
-}
-
 /// Where the expressions of an inlined call's code lie: the positions and
 /// source of the callee's owner.
 struct Scope<'db> {
@@ -478,8 +434,6 @@ struct Lower<'a, 'db> {
     /// MIR block `i` is LIR block `i`; tests add more.
     blocks: Vec<Option<LirBlock>>,
     current: (usize, Vec<Inst>),
-    /// The handler of the trap handler around the MIR block being lowered.
-    catch: Option<BlockId>,
     unsupported: Vec<Unsupported>,
     calls: Vec<InstanceKey<'db>>,
     /// The types it allocates, with their descriptors.
@@ -522,11 +476,10 @@ struct Lower<'a, 'db> {
     /// already: the retain that follows the read is its own, and without
     /// one the value dies at once.
     fresh: Option<Local>,
-    /// Whether the statement being lowered releases what the frame holds as
-    /// a trap leaves its code. The dispose handlers this leaves to run wait
-    /// for the trap's handler, or the task's end: the signal handlers still
-    /// registered may be released already.
-    unwinds: bool,
+    /// Whether the code names values that outlive a signal handler
+    /// (`Statement::Outlive`), so that a trap may leave some of them to a
+    /// handler's end.
+    outlives: bool,
     /// The locals the block's reclaims keep, whose reads are not retained
     /// (Plan §11.10.1), and those of them a read gave values of their own.
     kept: Vec<Local>,
@@ -865,6 +818,11 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             Statement::Retain(local) => self.count(*local, Count::Retain),
             Statement::Release(local) => self.count(*local, Count::Release),
+            Statement::Leave(local) => self.count(*local, Count::Leave),
+            Statement::Outlive(local) => self.count(*local, Count::Outlive),
+            Statement::Outlived(local) => self.count(*local, Count::Outlived),
+            // Only liveness asks for it.
+            Statement::Hold(_) => Ok(()),
             Statement::Reclaim { local, token, kept } => self.reclaim(*local, *token, kept),
             Statement::Poll => {
                 self.push(Inst::Poll);
@@ -920,11 +878,17 @@ enum Found<'db> {
     },
 }
 
-/// How `count_form` counts.
+/// What `count_form` does with each reference a value holds.
 #[derive(Clone, Copy)]
 enum Count {
     Retain,
     Release,
+    /// Hands it over to be given up in its turn (`RuntimeFn::Leave`).
+    Leave,
+    /// `RuntimeFn::Outlive`.
+    Outlive,
+    /// `RuntimeFn::Outlived`.
+    Outlived,
 }
 
 /// Whether a split value's registers are the words of its layout: a

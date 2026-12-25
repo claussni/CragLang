@@ -170,16 +170,27 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let signal_mark = intrinsic(self, int, Intrinsic::SignalMark, Vec::new());
         let depth = intrinsic(self, int, Intrinsic::TxDepth, Vec::new());
         let (landing, join) = (self.new_block(), self.new_block());
+        // The signal handlers of this block that the rest registers end with
+        // it on both ways out: the landing knows none of them.
+        let registered = self.handlers.last().map_or(0, |b| b.closures.len());
         self.catches.push(landing);
         self.block_rest(stmts, tail, dest, handlers);
+        if let Some(block) = self.handlers.last_mut()
+            && block.closures.len() > registered
+        {
+            let mut ops = vec![signal_mark.clone()];
+            ops.extend(block.closures.drain(registered..));
+            if !matches!(dest, Dest::Return) {
+                intrinsic(self, unit, Intrinsic::SignalReset, ops);
+            }
+        }
         self.join(dest, join);
         self.catches.pop();
 
         self.switch_to(landing);
-        intrinsic(self, unit, Intrinsic::SideReset, vec![side_ptr, side_end]);
-        intrinsic(self, unit, Intrinsic::SignalReset, vec![signal_mark]);
         intrinsic(self, unit, Intrinsic::TxUnwind, vec![depth]);
-        intrinsic(self, unit, Intrinsic::Dispose, Vec::new());
+        intrinsic(self, unit, Intrinsic::Unwound, vec![signal_mark]);
+        intrinsic(self, unit, Intrinsic::SideReset, vec![side_ptr, side_end]);
         let kind = intrinsic(self, int, Intrinsic::TrapCaught(0), Vec::new());
         let takes: Vec<(ExprId, Ty<'db>)> = handlers
             .iter()

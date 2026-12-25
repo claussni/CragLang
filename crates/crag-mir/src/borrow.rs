@@ -232,6 +232,15 @@ fn solve<'db>(db: &'db dyn Db, program: Program, group: &[InstanceKey<'db>]) -> 
                             }
                         }
                     }
+                    Terminator::Deliver { op, args, .. } => {
+                        for (i, o) in args.iter().enumerate() {
+                            if let Operand::Local(l) = o
+                                && op.consumes(i)
+                            {
+                                owned.extend(param(*l));
+                            }
+                        }
+                    }
                     Terminator::Return(Operand::Local(l)) => owned.extend(param(*l)),
                     _ => {}
                 }

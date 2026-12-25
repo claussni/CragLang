@@ -646,6 +646,7 @@ impl<'db> Check<'_, 'db> {
                 self.consumed(callee);
                 args.iter().for_each(|o| self.consumed(o));
             }
+            Terminator::Deliver { args, .. } => args.iter().for_each(|o| self.consumed(o)),
             // A result given by value is packed from registers, or loaded
             // from its box.
             Terminator::Return(_) if self.gives_flat => {}

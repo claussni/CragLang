@@ -284,6 +284,11 @@ impl Heap {
         std::mem::take(&mut self.disposals)
     }
 
+    /// Replaces the queue.
+    pub(crate) fn set_disposals(&mut self, queue: VecDeque<*mut u8>) {
+        self.disposals = queue;
+    }
+
     /// How many boxes wait for their dispose handlers.
     pub fn disposals(&self) -> usize {
         self.disposals.len()

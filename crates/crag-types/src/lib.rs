@@ -62,7 +62,7 @@ pub use def::{
 };
 pub use derive::{Derived, derived_op, derived_parts};
 pub use effect::{EffectSet, Restriction};
-pub use escape::{BindingsOnly, EscapeLevel, Escapes};
+pub use escape::{BindingsOnly, EscapeLevel, Escapes, may_dispose};
 pub use generic::{
     Bounds, CallSite, Filling, FitError, FormBound, FormDef, Instance, MarkerBound, Slot, bounds,
     form_def, instantiate, param_bound, slots, type_param_names, written_show,
