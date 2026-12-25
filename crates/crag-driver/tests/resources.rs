@@ -16,11 +16,13 @@
 
 //! Linear resources: resource forms, `ext`-owned resources and their
 //! release (Specification Chapter 23, the part `Store` needs; plan
-//! `resource-forms`). The codes E0660–E0680 are those of the decisions
+//! `resource-forms`), and what a resource type declares (plan
+//! `resource-declaration`). The codes E0660–E0680 are those of the decisions
 //! "Diagnostic codes of Chapter 23", "Diagnostic codes of Chapter 23:
 //! the rulings", "Diagnostic codes of Chapter 23: rulings 10 to 12" and
 //! "Diagnostic codes of Chapter 23: ruling 14" in
-//! `docs/agents/decisions.md`.
+//! `docs/agents/decisions.md`; those from E0683 on are those of the plan
+//! `resource-declaration` ("Diagnostics").
 //!
 //! `tests/resources/` is the must-refuse table: one small program per
 //! file, after the shared resource type `RES`, in two groups. The
@@ -579,6 +581,38 @@ fn a_resource_type_that_is_not_nominal_is_e0669() {
 }
 
 #[test]
+fn a_type_that_holds_a_resource_without_a_form_is_e0683_naming_it() {
+    // §23.5.4: "A type with a resource field is itself a resource type. It
+    // must be nominal and must name a resource form, and it is a compile
+    // error that names the field otherwise." §23.7: "A type with a
+    // resource field or parent that names no resource form". A type with
+    // two fields: the message names the one that holds the resource.
+    let field = "opaque type Holder(level: Int, inner: Res)\n";
+    let message = refused_with_res("holder-field", field, "E0683");
+    assert!(message.contains("inner"), "{message}");
+    assert!(!message.contains("level"), "{message}");
+    let parent = "opaque type Sub(..Res, m: Int)\n";
+    let message = refused_with_res("holder-parent", parent, "E0683");
+    assert!(message.contains("Res"), "{message}");
+}
+
+#[test]
+fn a_type_that_holds_a_resource_and_names_a_form_must_still_be_nominal() {
+    // §23.5.4: "A type with a resource field is itself a resource type. It
+    // must be nominal and must name a resource form". §23.2 rule 3: "A
+    // resource type must be `opaque` or `distinct`". `Holder` names its
+    // form, so it is E0669 and not E0683. "Inside [the consume function],
+    // the resource fields of that parameter are owned bindings, which must
+    // each be released on every path": this part of §23.5.4 is not built
+    // yet, so the test does not ask that E0669 is the only code.
+    let body = "type Holder(r: Res) is Closable\n\n\
+                fn close(h: Holder) -> () | CloseError {\n  h.r.close()\n}\n";
+    let found = diagnose("holder-structural", &format!("{RES}{body}"));
+    assert!(codes(&found).contains(&"E0669"), "{found:?}");
+    assert!(!codes(&found).contains(&"E0683"), "{found:?}");
+}
+
+#[test]
 fn a_resource_type_without_its_forms_functions_is_e0668() {
     // §23.2 rule 3: "A type that declares a resource form must define
     // every function of the form in its own module". §23.7: "a type that
@@ -867,12 +901,13 @@ fn a_closure_that_captures_the_binding_is_called_before_the_release() {
 
 #[test]
 fn a_type_whose_parent_is_a_resource_type_is_a_resource_type() {
-    // §23.1 item 1: "A `let`, `var` or `ref` binding of a resource type
-    // is a compile error". Ruling 4: "A type whose parent is a resource
-    // type is a resource type, with its parent's resource forms." `Sub`
-    // declares no form itself; its parent `Res` declares `Closable`.
-    // As in `let r = fresh()` above, the test asks only for E0660.
-    let body = "opaque type Sub(..Res, m: Int)\n\n\
+    // §23.1 item 3: "So a `let`, `var` or `ref` binding of a resource
+    // type is a compile error". Item 2: "A type with a resource as a
+    // parent or field is itself a resource type and must name a form", so
+    // `Sub` names its own. As in `let r = fresh()` above, the test asks
+    // only for E0660.
+    let body = "opaque type Sub(..Res, m: Int) is Closable\n\n\
+                fn close(s: Sub) -> () | CloseError {\n  ()\n}\n\n\
                 fn sub() -> Sub {\n  Sub(n: 1, m: 2)\n}\n\n\
                 fn f() -> Int {\n  let s = sub()\n  0\n}\n";
     let message = refused_with_res("subtype-let", body, "E0660");
@@ -1657,9 +1692,9 @@ fn stated_codes(rule: &str) -> Vec<&str> {
     stated
 }
 
-/// A code of Chapter 23: E0660 to E0680.
+/// A code of Chapter 23: E0660 to E0686.
 fn of_chapter_23(code: &str) -> bool {
-    is_code(code) && ("E0660"..="E0680").contains(&code)
+    is_code(code) && ("E0660"..="E0686").contains(&code)
 }
 
 /// The codes of other chapters that a rule of the table may state: a

@@ -1,0 +1,5 @@
+// §23.5.4: "A type with a resource field is itself a resource type. It must be
+// nominal and must name a resource form, and it is a compile error that names
+// the field otherwise."
+// [E0683]
+opaque type Holder(r: Res)

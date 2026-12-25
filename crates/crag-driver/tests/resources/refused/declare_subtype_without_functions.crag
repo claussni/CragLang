@@ -1,0 +1,14 @@
+// §23.2 rule 3: "Its module defines every function of its forms". The `finish`
+// of the parent `Base` is not one for `Sub`: "the parent's consume functions
+// would leave the rest unreleased". [E0668]
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Base(n: Int) is Ending
+
+fn finish(b: Base) -> () {
+  ()
+}
+
+opaque type Sub(..Base, m: Int) is Ending

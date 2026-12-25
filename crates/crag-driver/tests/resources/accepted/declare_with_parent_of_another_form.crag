@@ -1,0 +1,24 @@
+// §23.2 rule 2: "A type fits it only by naming it with is". Rule 3: "Its
+// parents, if any, are resource types. A borrow of it may be given where a
+// parent is expected". Ruling 31: "A type has only the resource forms it names
+// itself." `Tls` names `Ending` alone, so `finish` alone ends it.
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Tls(..Res, m: Int) is Ending
+
+fn tls() -> Tls {
+  Tls(n: 1, m: 2)
+}
+
+fn finish(t: Tls) -> () {
+  ()
+}
+
+fn f() -> Int {
+  ext t = tls()
+  let n = t.use { h -> read(h) }
+  t.finish()
+  n
+}

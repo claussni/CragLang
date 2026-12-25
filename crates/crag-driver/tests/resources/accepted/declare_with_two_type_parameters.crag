@@ -1,0 +1,17 @@
+// §23.2 rule 3: "Its module defines every function of its forms". §23.5.3
+// declares such a type, `Registry[K, T: Closable, E]`. The names and the order
+// of the type parameters of `close` are its own: it takes every `Pair`.
+opaque type Pair[A, B](a: A, b: B) is Closable
+
+fn close[Y, X](p: Pair[X, Y]) -> () | CloseError {
+  ()
+}
+
+fn paired() -> Pair[Int, Str] {
+  Pair(a: 1, b: "one")
+}
+
+fn f() -> () | CloseError {
+  ext p = paired()
+  p.close()
+}

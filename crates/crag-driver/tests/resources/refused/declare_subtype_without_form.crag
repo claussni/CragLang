@@ -1,0 +1,4 @@
+// §23.1 item 2: "A type with a resource as a parent or field is itself a
+// resource type and must name a form (§23.5.4), so no value type contains one."
+// The form of `Res` is not one that `Sub` names (§23.2 rule 2). [E0683]
+opaque type Sub(..Res, m: Int)

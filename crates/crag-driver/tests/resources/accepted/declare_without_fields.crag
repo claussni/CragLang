@@ -1,0 +1,13 @@
+// §23.1 item 2: "A type is a resource type when it names a resource form in its
+// is clause (§23.2)". Nothing asks for a field.
+opaque type Token is Closable
+
+fn close(t: Token) -> () | CloseError {
+  ()
+}
+
+opaque type Ticket() is Closable
+
+fn close(t: Ticket) -> () | CloseError {
+  ()
+}

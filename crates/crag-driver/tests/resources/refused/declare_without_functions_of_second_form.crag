@@ -1,0 +1,11 @@
+// §23.2 rule 3: "Its module defines every function of its forms". `Both` has
+// the `close` of `Closable` and no `finish`. [E0668]
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Both(n: Int) is { Closable, Ending }
+
+fn close(b: Both) -> () | CloseError {
+  ()
+}

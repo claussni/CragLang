@@ -1,0 +1,5 @@
+// §23.1 item 2: "A type with a resource as a parent or field is itself a
+// resource type and must name a form (§23.5.4), so no value type contains one."
+// One fault, one error: `Sub` is not nominal either, but it names no form.
+// [E0683]
+type Sub(..Res, m: Int)

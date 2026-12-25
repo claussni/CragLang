@@ -1,0 +1,7 @@
+// §23.2 rule 3: "Its module defines every function of its forms". `Box[Str]` is
+// a resource type too (§23.1 item 2), and no `close` takes it. [E0668]
+opaque type Box[T](item: T) is Closable
+
+fn close(b: Box[Int]) -> () | CloseError {
+  ()
+}

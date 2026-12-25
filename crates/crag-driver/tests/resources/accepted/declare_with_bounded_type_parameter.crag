@@ -1,0 +1,8 @@
+// §23.5.3: "pub opaque type Pool[T: Closable](handle: RuntimePool) is Closable"
+// and "close[T: Closable](p: Pool[T]) -> () | CloseError    // Closable's
+// consume function".
+opaque type Pool[T: Closable](size: Int) is Closable
+
+fn close[T: Closable](p: Pool[T]) -> () | CloseError {
+  ()
+}

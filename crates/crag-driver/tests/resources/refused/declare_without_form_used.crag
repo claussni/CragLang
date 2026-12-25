@@ -1,0 +1,11 @@
+// §23.5.4: "A type with a resource field is itself a resource type. It must be
+// nominal and must name a resource form, and it is a compile error that names
+// the field otherwise."
+// The fault is that of the declaration and is reported once, there; what is
+// done with a `Holder` gives no further error (plan `resource-declaration`,
+// step 2 item 1). [E0683]
+opaque type Holder(r: Res)
+
+fn same(h: Holder) -> Holder {
+  h
+}

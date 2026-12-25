@@ -1,0 +1,22 @@
+// §23.2 rule 2: "A type fits it only by naming it with is". `Box` names
+// `Closable`, so `Box[Int]` fits the bound of `hold`, whose `x.close()` is the
+// `close` of `Box` (§23.3.4 rule 7: "The slots of a resource form are filled
+// only by the type's own functions").
+opaque type Box[T](item: T) is Closable
+
+fn close[T](b: Box[T]) -> () | CloseError {
+  ()
+}
+
+fn boxed() -> Box[Int] {
+  Box(item: 1)
+}
+
+fn hold[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  x.close()
+}
+
+fn f() -> () | CloseError {
+  hold(boxed)
+}

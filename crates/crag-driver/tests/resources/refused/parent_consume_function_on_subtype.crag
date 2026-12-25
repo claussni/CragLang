@@ -1,0 +1,24 @@
+// Ruling 31: "A type has only the resource forms it names itself. It does not
+// inherit its parent's (§23.2 rules 2 and 3): close of the parent Conn does not
+// end a Tls(..Conn) that names Transaction." §23.8 item 1: "The only calls made
+// on the binding itself are consume calls and calls of functions that take an
+// Ext[T]." `close` is no consume function of `Tls`. [E0675]
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Tls(..Res, m: Int) is Ending
+
+fn tls() -> Tls {
+  Tls(n: 1, m: 2)
+}
+
+fn finish(t: Tls) -> () {
+  ()
+}
+
+fn f() -> () {
+  ext t = tls()
+  let done = t.close()
+  t.finish()
+}

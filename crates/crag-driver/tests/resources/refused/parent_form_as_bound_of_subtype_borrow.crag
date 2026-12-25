@@ -1,0 +1,25 @@
+// Ruling 31: "A type has only the resource forms it names itself. It does not
+// inherit its parent's (§23.2 rules 2 and 3)". Rule 2: "A type fits it only by
+// naming it with is". The `T` of `peekAny` takes `Tls`, which does not name
+// `Closable`. [E0679]
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Tls(..Res, m: Int) is Ending
+
+fn tls() -> Tls {
+  Tls(n: 1, m: 2)
+}
+
+fn finish(t: Tls) -> () {
+  ()
+}
+
+fn peekAny[T: Closable](x: T) -> Int {
+  1
+}
+
+fn f(t: Tls) -> Int {
+  peekAny(t)
+}
