@@ -1,0 +1,11 @@
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." `T` is also the type of `x`. [E0676]
+fn put[T](c: Ext[T], x: T) -> Int {
+  1
+}
+
+fn f(c: Ext[Res], p: Res) -> Int {
+  put(c, p)
+}

@@ -1,0 +1,7 @@
+// §3.12: a closure that captures an ext is "bindings-only, like the ref itself
+// (§9.2): it may be passed as an argument and called, but never stored in a
+// data structure or a ref, and never returned." That holds whatever `T` is.
+// [E0603]
+fn same[T](c: Ext[T]) -> Ext[T] {
+  c
+}

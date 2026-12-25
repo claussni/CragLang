@@ -1,0 +1,24 @@
+// §3.13.3: "Ref types are invariant." §9.6: an `ext` is "a locking ref of the
+// compiler-owned type Ext[T]". Ruling 29: "No exception from invariance:
+// Ext[TlsConn] is not an Ext[Conn]". [E0301]
+opaque type Sub(..Res, m: Int) is Closable
+
+fn sub() -> Sub {
+  Sub(n: 1, m: 2)
+}
+
+fn close(s: Sub) -> () | CloseError {
+  ()
+}
+
+fn look(c: Ext[Res]) -> Int {
+  c.use { h -> h.read() }
+}
+
+fn f() -> Int | CloseError {
+  ext s = sub()
+  let n = look(s)
+  let done = s.close()
+  if done is CloseError { return done }
+  n
+}

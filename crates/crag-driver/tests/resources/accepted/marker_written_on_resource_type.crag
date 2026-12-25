@@ -1,0 +1,18 @@
+// §3.11: the marker Resource is "Inferred, or asserted with is Resource, which
+// is an error only if the type names no resource form". Ruling 32: "Writing out
+// an inferred type is never an error". The claim changes nothing: `Shown` is a
+// resource type and released as one.
+opaque type Shown(n: Int) is { Resource, Closable }
+
+fn shown() -> Shown {
+  Shown(n: 1)
+}
+
+fn close(s: Shown) -> () | CloseError {
+  ()
+}
+
+fn f() -> () | CloseError {
+  ext s = shown()
+  s.close()
+}

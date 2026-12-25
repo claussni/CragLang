@@ -1,0 +1,3 @@
+// §3.11: the marker Resource is "asserted with is Resource, which is an error
+// only if the type names no resource form". [E0687]
+opaque type Fake(n: Int) is Resource

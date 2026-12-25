@@ -1,0 +1,13 @@
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." The `T` of `handed` is also its result, so it stands for value
+// types only; the `T` of `outer` fits any type. [E0676]
+fn handed[T](c: Ext[T]) -> T {
+  c.use()
+}
+
+fn outer[T](c: Ext[T]) -> Int {
+  let x = handed(c)
+  1
+}

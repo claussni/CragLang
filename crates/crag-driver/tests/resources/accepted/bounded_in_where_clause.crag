@@ -1,6 +1,8 @@
-// Ruling 11: "may be bounded by resource forms only, in its bound and in
-// where clauses alike"; so a resource form in a `where` clause bounds the
-// parameter as one in brackets does (ruling 1).
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." A resource form in a `where` clause bounds the parameter as one in
+// brackets does (§4.2).
 fn peekW[T](c: Ext[T]) -> Int where Closable[T] {
   1
 }

@@ -1,10 +1,9 @@
-// Ruling 11: "A type parameter that is instantiated with a resource type may
-// be bounded by resource forms only, in its bound and in where clauses alike.
-// Any other bound on it makes the instantiation E0676."
-// `Sized` has no consume function, so it is an ordinary form (§23.2 rule 1).
-// The function that fills it, `size`, is a borrowing function of `Res`, and
-// `g` only calls it: the program stores, returns and releases nothing, so
-// the ordinary form on `T` is the one fault, where `g` takes `Res`. [E0676]
+// §23.1 item 2: "An ordinary form is never asked of a resource type, except
+// that a borrow can be shown (Show)". `Sized` has no consume function, so it is
+// an ordinary form (§23.2 rule 1). The function that fills it, `size`, is a
+// borrowing function of `Res`, and `g` only calls it: the program stores,
+// returns and releases nothing, so the ordinary form on `T` is the one fault,
+// where `g` takes `Res`. [E0676]
 form Sized[T] {
   size(x: T) -> Int
 }

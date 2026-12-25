@@ -1,0 +1,33 @@
+// Conformance: Specification §4.2 and §4.7, overloads that require a marker
+// and its absence.
+
+import std.test
+
+type Key(raw: Str) is Secret
+
+fn act[T, U](x: T, f: (T) -> U) -> (secret: Bool, value: U) where T is Secret {
+  (secret: True, value: f(x))
+}
+
+fn act[T, U](x: T, f: (T) -> U) -> (secret: Bool, value: U) where T is not Secret {
+  (secret: False, value: f(x))
+}
+
+fn next(n: Int) -> Int { n + 1 }
+
+fn length(k: Key) -> Int { k.raw.byteCount() }
+
+// "Overloads that require a marker and its absence of the same type parameter,
+// such as where T is Secret and where T is not Secret, are disjoint: no type
+// argument fits both, so they need no combined overload." The result `U` comes
+// from the closure alone.
+test "4.7 the marker of T decides a call whose closure settles U" {
+  assertEqual(act(1, { v -> v + 1 }), (secret: False, value: 2))
+  assertEqual(act(Key(raw: "abc"), { k -> k.raw.byteCount() }), (secret: True, value: 3))
+}
+
+// The same, with a function in place of the closure.
+test "4.7 the marker of T decides a call that is given a function" {
+  assertEqual(act(1, next), (secret: False, value: 2))
+  assertEqual(act(Key(raw: "abc"), length), (secret: True, value: 3))
+}

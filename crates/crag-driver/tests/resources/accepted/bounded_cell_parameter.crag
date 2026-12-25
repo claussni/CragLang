@@ -1,6 +1,7 @@
-// Ruling 1: "A type parameter of a function may be instantiated with a
-// resource type only when it is bounded by a resource form (as
-// Pool[T: Closable], §23.5.3)". Ruling 2 for the method form.
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." Ruling 2 for the method form.
 fn peekAny[T: Closable](c: Ext[T]) -> Int {
   1
 }

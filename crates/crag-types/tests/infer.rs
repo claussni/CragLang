@@ -2085,7 +2085,7 @@ fn bad(k: Key, p: Plain, g: (Int) -> Int) {
         [
             "`send(x)`: the requirement `T is Solid` does not hold for U",
             "`Solid`: a marker is required in a `where` clause: `where T is Solid`",
-            "`Sized`: only a marker that describes types can be required of a type parameter: `Solid`, `Pure`, `Secret`, `Storable`, `Immediate` or `Deferred`",
+            "`Sized`: only a marker that describes types can be required of a type parameter: `Solid`, `Pure`, `Secret`, `Storable`, `Immediate`, `Deferred` or `Resource`",
             "`send(k)`: the requirement `T is not Secret` does not hold for Key",
             "`send([k])`: the requirement `T is not Secret` does not hold for List[Key]",
             "`send(p)`: the requirement `T is Solid` does not hold: Plain is not Solid: it is marked or required `not Solid`",
@@ -2102,6 +2102,71 @@ fn overloads_that_require_a_marker_and_its_absence_are_disjoint() {
 fn mask[T](x: T) -> Int where T is Secret { 0 }
 fn mask[T](x: T) -> Int where T is not Secret { 1 }
 fn f(k: Key) -> Int { mask(k) + mask(1) }";
+    assert_eq!(errors(text), Vec::<String>::new());
+}
+
+#[test]
+fn disjoint_overloads_stay_apart_when_a_closure_settles_another_parameter() {
+    // §4.7: "Overloads that require a marker and its absence of the same
+    // type parameter, such as `where T is Secret` and `where T is not
+    // Secret`, are disjoint: no type argument fits both". §4.2: "Whether a
+    // type argument carries a marker is decided from its type alone": `T`
+    // is known from `x`, whether or not `U` is.
+    let pair = "type Key(raw: Str) is Secret
+fn act[T, U](x: T, f: (T) -> U) -> U where T is Secret { f(x) }
+fn act[T, U](x: T, f: (T) -> U) -> U where T is not Secret { f(x) }
+fn next(n: Int) -> Int { n + 1 }
+fn length(k: Key) -> Int { size(k.raw) }
+";
+    for (arguments, call) in [
+        (
+            "closures",
+            "act(1, { v -> v + 1 }) + act(k, { v -> size(v.raw) })",
+        ),
+        (
+            "named",
+            "act(1, f: { v -> v + 1 }) + act(k, f: { v -> size(v.raw) })",
+        ),
+        ("functions", "act(1, next) + act(k, length)"),
+        (
+            "method form",
+            "1.act { v -> v + 1 } + k.act { v -> size(v.raw) }",
+        ),
+    ] {
+        let text = format!("{pair}fn g(k: Key) -> Int {{ {call} }}");
+        assert_eq!(errors(&text), Vec::<String>::new(), "{arguments}");
+    }
+}
+
+#[test]
+fn ext_types_are_invariant_as_ref_types_are() {
+    // §3.13.3: "`List[Int]` fits `List[Int | Str]`. Ref types are
+    // invariant." Appendix B.3 lists `Ref[T]` and `Ext[T]` together as the
+    // "Compiler-owned ref types". `put` would write a `Str` into the cell
+    // of `n`, an `Int`. The `ref` program is the measure for the `ext` one.
+    let with = |cell: &str, binding: &str| {
+        errors(&format!(
+            "fn put(c: {cell}[Int | Str]) -> () {{ let old = c.swap(\"a\") }}
+fn f() {{
+  {binding} n = 0
+  put(n)
+}}"
+        ))
+    };
+    let of_ref = with("Ref", "ref");
+    assert_eq!(of_ref.len(), 1, "{of_ref:?}");
+    let as_ext: Vec<String> = of_ref.iter().map(|e| e.replace("Ref[", "Ext[")).collect();
+    assert_eq!(with("Ext", "ext"), as_ext);
+}
+
+#[test]
+fn an_ext_fits_a_parameter_of_its_own_type() {
+    // §3.13.3: "Ref types are invariant": the type itself fits.
+    let text = "fn put(c: Ext[Int | Str]) -> () { let old = c.swap(\"a\") }
+fn f() {
+  ext n: Int | Str = 0
+  put(n)
+}";
     assert_eq!(errors(text), Vec::<String>::new());
 }
 

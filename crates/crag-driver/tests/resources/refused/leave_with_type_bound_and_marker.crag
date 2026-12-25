@@ -1,0 +1,7 @@
+// §23.1 item 2: "A resource type may itself be a bound, as in [T: Conn], beside
+// where T is Resource." §23.3.4 rule 1: "On every path out of the binding's
+// scope, exactly one consume function of the form has run". [E0663]
+fn own[T: Res](mk: () -> T) -> Int where T is Resource {
+  ext x = mk()
+  x.use { h -> read(h) }
+}

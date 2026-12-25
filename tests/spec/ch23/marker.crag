@@ -1,0 +1,148 @@
+// Conformance: the marker `Resource` (Specification §3.11, §23.1 item 2) and
+// the access functions of an `ext` that it decides on (§9.3, §9.6).
+
+import std.resource
+import std.test
+
+opaque type Num(n: Int) is Closable
+
+fn num(n: Int) -> Num { Num(n: n) }
+
+fn read(x: Num) -> Int { x.n }
+
+fn close(x: Num) -> () | CloseError { () }
+
+opaque type SubNum(..Num, m: Int) is Closable
+
+fn subNum() -> SubNum { SubNum(n: 5, m: 6) }
+
+fn close(x: SubNum) -> () | CloseError { () }
+
+fn twice[T](c: Ext[T], f: (T) -> Int) -> Int where T is Resource {
+  c.use(f) + c.use { h -> f(h) }
+}
+
+fn kind[T](c: Ext[T]) -> Str where T is Resource { "resource" }
+
+fn kind[T](c: Ext[T]) -> Str where T is not Resource { "value" }
+
+fn inner[T](c: Ext[T], n: Int) -> Int { n + 1 }
+
+fn outer[T](c: Ext[T], n: Int) -> Int { inner(c, n) + c.inner(n) }
+
+fn pump[T: Num](c: Ext[T]) -> Int where T is Resource {
+  c.use { h -> read(h) }
+}
+
+fn bump[T](x: T, f: (T) -> T) -> T {
+  ext n = x
+  n.update(f)
+  n.use()
+}
+
+fn taken[T](c: Ext[T]) -> T { c.use() }
+
+fn beside() -> List[Int] {
+  ext r = num(7)
+  ext n = 0
+  n.update { v -> v + 2 }
+  let seen = n.use { v -> v + 1 }
+  let held = r.use { h -> h.read() }
+  let old = n.swap(9)
+  let last = n.use()
+  case r.close() {
+    _ -> [seen, held, old, last]
+  }
+}
+
+fn emptied() -> List[Int] {
+  ext o: Option[Int] = 4
+  let first = o.empty().orElse(0)
+  let second = o.empty().orElse(0)
+  [first, second]
+}
+
+fn doubled() -> Int {
+  ext r = num(4)
+  let n = twice(r, read)
+  case r.close() {
+    _ -> n
+  }
+}
+
+fn kinds() -> List[Str] {
+  ext r = num(1)
+  ext n = 0
+  let found = [kind(r), kind(n)]
+  case r.close() {
+    _ -> found
+  }
+}
+
+fn passed() -> List[Int] {
+  ext r = num(1)
+  ext n = 0
+  let found = [outer(r, 1), outer(n, 2)]
+  case r.close() {
+    _ -> found
+  }
+}
+
+fn pumped() -> List[Int] {
+  ext r = num(3)
+  ext s = subNum()
+  let found = [pump(r), pump(s)]
+  let first = s.close()
+  let second = r.close()
+  found
+}
+
+fn takenOut() -> Int {
+  ext n = 8
+  taken(n)
+}
+
+// §9.3: "update: Replace the value with the closure's result"; "use: Compute
+// something from the current value without changing it"; "swap: Place a new
+// value and return the old one"; "`r.use()` with no closure returns the current
+// value"; "Both forms apply to `ext` unchanged." A resource is bound beside it.
+test "9.3 an ext of a plain value keeps every access function" {
+  assertEqual(beside(), [3, 7, 2, 9])
+}
+
+// "empty: For a type that includes `Empty`: return the value and leave `Empty`
+// in its place".
+test "9.3 empty takes the value out of an ext" {
+  assertEqual(emptied(), [4, 0])
+}
+
+// "There is one `use` with a closure for `T is Resource` and one for `T is not
+// Resource`".
+test "9.6 a function that requires T is Resource uses the binding" {
+  assertEqual(doubled(), 8)
+}
+
+// "A generic function that says neither can therefore take the binding and pass
+// it on, but not access it."
+test "9.6 a function that says nothing of T passes the binding on" {
+  assertEqual(passed(), [4, 6])
+}
+
+// §4.7: "Overloads that require a marker and its absence of the same type
+// parameter … are disjoint: no type argument fits both".
+test "4.7 the marker Resource decides between two overloads" {
+  assertEqual(kinds(), ["resource", "value"])
+}
+
+// "A resource type may itself be a bound, as in `[T: Conn]`, beside `where T is
+// Resource`."
+test "23.1 a resource type bounds a type parameter beside the marker" {
+  assertEqual(pumped(), [3, 5])
+}
+
+// "A type parameter that stands for value types only counts as `not Resource`
+// without saying so."
+test "23.1 a type parameter of a value needs no requirement" {
+  assertEqual(bump(1, { v -> v + 1 }), 2)
+  assertEqual(takenOut(), 8)
+}

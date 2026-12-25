@@ -1,0 +1,13 @@
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound". `Holder` is a resource type itself, but asks for no resource.
+// [E0676]
+opaque type Holder[T](x: T) is Closable
+
+fn close[T](h: Holder[T]) -> () | CloseError {
+  ()
+}
+
+fn look(h: Holder[Res]) -> Int {
+  1
+}

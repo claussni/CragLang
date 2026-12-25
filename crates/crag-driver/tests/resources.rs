@@ -771,12 +771,12 @@ fn an_unbounded_type_parameter_takes_no_resource_type() {
     // §23.3.3 rule 3: "Only an acquirer can have a resource type in its
     // result, so a borrow cannot be passed through to the caller."
     // §23.3.2: "the closure-less use() would hand the value out, so it
-    // does not exist for it." Ruling 1: "A type parameter of a function
-    // may be instantiated with a resource type only when it is bounded
-    // by a resource form (as `Pool[T: Closable]`, §23.5.3) … This closes
-    // `fn through[T](c: Ext[T]) -> T { use(c) }`". `through` would hand
-    // the one resource of `r` to a second owner; the call `through(r)`
-    // is the one rule broken (E0676).
+    // does not exist for it." §23.1 item 2: "A type parameter stands for
+    // value types only, unless it is required to be a resource, …, or it
+    // appears in the signature only as the `T` of `Ext[T]`". The `T` of
+    // `through` is also its result. `through` would hand the one resource
+    // of `r` to a second owner; the call `through(r)` is the one rule
+    // broken (E0676).
     let body = "fn through[T](c: Ext[T]) -> T {\n  use(c)\n}\n\n\
                 fn f() -> () | CloseError {\n  ext r = fresh()\n  \
                 ext r2 = through(r)\n  let first = r2.close()\n  r.close()\n}\n";
@@ -1502,6 +1502,35 @@ fn a_resource_type_in_a_parent_cycle_is_refused() {
     }
 }
 
+// ---- The marker `Resource` (rulings 20 and 28 to 32; plan
+// `resource-declaration`, step 2a). The programs are in the table; here
+// are the words of the messages. ----
+
+#[test]
+fn an_access_that_the_type_parameter_does_not_settle_names_both_requirements() {
+    // §9.6: "There is one `use` with a closure for `T is Resource` and one
+    // for `T is not Resource`; the other access functions of an `ext`
+    // require `T is not Resource`. A generic function that says neither can
+    // therefore take the binding and pass it on, but not access it." The
+    // way out is to say one of the two (plan, step 2a).
+    let body = "fn peek[T](c: Ext[T]) -> Int {\n  c.use { h -> 1 }\n}\n";
+    let message = refused_with_res("unmarked-use", body, "E0507");
+    assert!(message.contains("T is Resource"), "{message}");
+    assert!(message.contains("T is not Resource"), "{message}");
+}
+
+#[test]
+fn an_owner_of_a_marked_type_parameter_is_told_to_bound_it_by_a_form() {
+    // §23.3.4 rule 1: "On every path out of the binding's scope, exactly
+    // one consume function of the form has run". §23.1 item 5: "A resource
+    // type names a resource form (§23.2) whose `consume` functions end the
+    // resource." The marker names no form, so there is no function to list
+    // (§23.7), and the message asks for one (plan, step 2a).
+    let body = "fn own[T](mk: () -> T) -> () where T is Resource {\n  ext x = mk()\n}\n";
+    let message = refused_with_res("marked-owner", body, "E0663");
+    assert!(message.contains("resource form"), "{message}");
+}
+
 // ---- Programs that break two rules with one expression, where neither
 // the specification nor a ruling says which is reported ----
 
@@ -1692,16 +1721,20 @@ fn stated_codes(rule: &str) -> Vec<&str> {
     stated
 }
 
-/// A code of Chapter 23: E0660 to E0686.
+/// A code of Chapter 23: E0660 to E0687.
 fn of_chapter_23(code: &str) -> bool {
-    is_code(code) && ("E0660"..="E0686").contains(&code)
+    is_code(code) && ("E0660"..="E0687").contains(&code)
 }
 
 /// The codes of other chapters that a rule of the table may state: a
-/// call no function takes (E0303), an effect where it is forbidden
-/// (E0601), a binding that escapes (E0603), a type that must be Solid
-/// (E0607) and a module-level binding that is not Solid (E0608).
-const OTHER_CODES: [&str; 5] = ["E0303", "E0601", "E0603", "E0607", "E0608"];
+/// value of another type than the one expected (E0301), a call no
+/// function takes (E0303), a marker requirement that is not met (E0507),
+/// an effect where it is forbidden (E0601), a binding that escapes
+/// (E0603), a type that must be Solid (E0607) and a module-level binding
+/// that is not Solid (E0608).
+const OTHER_CODES: [&str; 7] = [
+    "E0301", "E0303", "E0507", "E0601", "E0603", "E0607", "E0608",
+];
 
 /// Why a table program does not cite its rule as the table asks, if so.
 fn miscited(rule: &str) -> Option<String> {

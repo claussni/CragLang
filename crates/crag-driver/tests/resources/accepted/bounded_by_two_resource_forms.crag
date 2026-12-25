@@ -1,6 +1,7 @@
-// Ruling 11: "A type parameter that is instantiated with a resource type may
-// be bounded by resource forms only, in its bound and in where clauses
-// alike." Both `Closable` and `Tagged` are resource forms.
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." Both `Closable` and `Tagged` are resource forms.
 form Tagged[T] {
   consume drop(x: T) -> ()
 }

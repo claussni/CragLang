@@ -1,0 +1,9 @@
+// §3.11: "A resource type (Chapter 23): one that names a resource form,
+// whichever it is, or a union with such a member."
+fn look[T](x: T) -> Int where T is Resource {
+  1
+}
+
+fn f(p: Res | MakeError) -> Int {
+  look(p)
+}

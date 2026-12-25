@@ -1,0 +1,18 @@
+// §23.2 rule 2: "From the form the compiler infers the marker Resource." §4.2:
+// "A type parameter carries what its own requirements say": the `T` of `outer`
+// is bounded by a resource form and meets the requirement of `twice`.
+fn twice[T](c: Ext[T], f: (T) -> Int) -> Int where T is Resource {
+  c.use(f) + c.use { h -> f(h) }
+}
+
+fn outer[T: Closable](c: Ext[T], f: (T) -> Int) -> Int {
+  twice(c, f)
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = outer(r, read)
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

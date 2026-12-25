@@ -1,8 +1,9 @@
-// Ruling 11: "A type parameter that is instantiated with a resource type may
-// be bounded by resource forms only, in its bound and in where clauses alike.
-// Any other bound on it makes the instantiation E0676."
-// The bound `Res` is a named type (§4.2), not a resource form. The result is
-// an Int, so the bound is the one fault. [E0676]
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." "A resource type may itself be a bound, as in [T: Conn], beside
+// where T is Resource." `tally` has the bound `Res` without the marker, and `T`
+// is the type of `x`. The result is an Int, so this is the one fault. [E0676]
 fn tally[T: Res](x: T) -> Int {
   1
 }

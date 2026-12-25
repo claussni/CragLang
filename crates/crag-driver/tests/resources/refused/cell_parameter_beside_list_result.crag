@@ -1,0 +1,13 @@
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." `T` is also the element type of the result. [E0676]
+fn listed[T](c: Ext[T]) -> List[T] {
+  []
+}
+
+fn f() -> () | CloseError {
+  ext r = fresh()
+  let kept = listed(r)
+  r.close()
+}

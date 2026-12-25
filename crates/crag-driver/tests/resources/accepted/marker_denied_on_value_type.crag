@@ -1,0 +1,10 @@
+// Ruling 32: "Only a false claim is an error; the session reads the same for is
+// not Resource." §23.1 item 2: "every other type is a value type": `Plain`
+// names no resource form, so the claim is true and `Plain` stays a plain value.
+type Plain(n: Int) is not Resource
+
+fn f() -> Int {
+  let p = Plain(n: 1)
+  let all = [p]
+  p.n
+}

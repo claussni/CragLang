@@ -1,0 +1,16 @@
+// §4.2: "Whether a type argument carries a marker is decided from its type
+// alone, whether the marker is inferred or declared."
+// §3.11: the marker is carried by "A resource type (Chapter 23): one that names
+// a resource form, whichever it is, or a union with such a member". The `T` of
+// `takes` is `Ext[Res]`, which holds a resource and is neither. [E0507]
+fn takes[T](f: (T) -> Int) -> Int where T is Resource {
+  1
+}
+
+fn look(c: Ext[Res]) -> Int {
+  c.use { h -> h.read() }
+}
+
+fn f() -> Int {
+  takes(look)
+}

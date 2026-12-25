@@ -1,0 +1,15 @@
+// §9.6: "Ext[T] itself fits any type. There is one use with a closure for T is
+// Resource and one for T is not Resource; the other access functions of an ext
+// require T is not Resource. A generic function that says neither can therefore
+// take the binding and pass it on, but not access it."
+fn twice[T](c: Ext[T], f: (T) -> Int) -> Int where T is Resource {
+  c.use(f) + c.use { h -> f(h) }
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  let n = twice(r, read)
+  let done = r.close()
+  if done is CloseError { return done }
+  n
+}

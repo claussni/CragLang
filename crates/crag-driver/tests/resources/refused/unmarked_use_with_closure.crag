@@ -1,0 +1,11 @@
+// §9.6: "Ext[T] itself fits any type. There is one use with a closure for T is
+// Resource and one for T is not Resource; the other access functions of an ext
+// require T is not Resource. A generic function that says neither can therefore
+// take the binding and pass it on, but not access it."
+// §4.2: "A type parameter carries what its own requirements say; a marker
+// they neither require nor exclude is not known, and a requirement on it is not
+// met."
+// [E0507]
+fn peek[T](c: Ext[T]) -> Int {
+  c.use { h -> 1 }
+}

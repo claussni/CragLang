@@ -1,0 +1,27 @@
+// §23.1 item 2: "A resource type may itself be a bound, as in [T: Conn], beside
+// where T is Resource." §23.2 rule 3: "A borrow of it may be given where a
+// parent is expected", so `read` takes the borrow of a `T`.
+opaque type Sub(..Res, m: Int) is Closable
+
+fn sub() -> Sub {
+  Sub(n: 1, m: 2)
+}
+
+fn close(s: Sub) -> () | CloseError {
+  ()
+}
+
+fn pump[T: Res](c: Ext[T]) -> Int where T is Resource {
+  c.use { h -> read(h) }
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  ext s = sub()
+  let n = pump(r) + pump(s)
+  let first = s.close()
+  let done = r.close()
+  if first is CloseError { return first }
+  if done is CloseError { return done }
+  n
+}

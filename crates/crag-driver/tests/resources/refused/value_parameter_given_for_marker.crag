@@ -1,0 +1,10 @@
+// §23.1 item 2: "A type parameter that stands for value types only counts as
+// not Resource without saying so."
+// So the `T` of `outer` does not meet the requirement of `look`. [E0507]
+fn look[T](x: T) -> Int where T is Resource {
+  1
+}
+
+fn outer[T](x: T) -> Int {
+  look(x)
+}

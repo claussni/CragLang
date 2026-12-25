@@ -1,0 +1,12 @@
+// §23.1 item 2: "A type parameter that stands for value types only counts as
+// not Resource without saying so." `T` appears as the argument of `Option`, not
+// "only as the T of Ext[T]", so it stands for value types only, and `empty`
+// (§9.3) is there for the `Option[T]` of the cell.
+fn drain[T](c: Ext[Option[T]]) -> Option[T] {
+  c.empty()
+}
+
+fn f() -> Int {
+  ext o: Option[Int] = 4
+  drain(o).orElse(0)
+}

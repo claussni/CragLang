@@ -1,0 +1,13 @@
+// §3.11: "A resource type (Chapter 23): one that names a resource form,
+// whichever it is, or a union with such a member."
+// §23.1 item 2: "A type alias may name such a union; it is only another name
+// for it and follows the same rules."
+type Opened = Res | MakeError
+
+fn look[T](x: T) -> Int where T is Resource {
+  1
+}
+
+fn f(p: Opened) -> Int {
+  look(p)
+}

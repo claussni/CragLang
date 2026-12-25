@@ -1,0 +1,12 @@
+// §23.1 item 2: "A type parameter that stands for value types only counts as
+// not Resource without saying so."
+// `T` is the type of the value parameter `x`.
+fn bump[T](x: T, f: (T) -> T) -> T {
+  ext n = x
+  n.update(f)
+  n.use()
+}
+
+fn f() -> Int {
+  bump(1, { v -> v + 1 })
+}

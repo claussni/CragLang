@@ -1,0 +1,21 @@
+// §23.1 item 2: "As a type argument only Ext[T], function types and other
+// resource types take one." "A type parameter stands for value types only,
+// unless it is required to be a resource, by where T is Resource or by a
+// resource form as its bound". §23.5.3 declares `Pool[T: Closable]` this way.
+opaque type Pool[T: Closable](size: Int) is Closable
+
+fn close[T: Closable](p: Pool[T]) -> () | CloseError {
+  ()
+}
+
+opaque type Guard[T](size: Int)
+  where T is Resource
+  is Closable
+
+fn close[T](g: Guard[T]) -> () | CloseError where T is Resource {
+  ()
+}
+
+fn sizes(p: Pool[Res], g: Guard[Res]) -> Int {
+  p.size + g.size
+}

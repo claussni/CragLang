@@ -1,0 +1,8 @@
+// §23.1 item 2: "the compiler infers the marker Resource (§3.11) for every
+// resource type". Ruling 32: "Only a false claim is an error; the session reads
+// the same for is not Resource." [E0687]
+opaque type Hidden(n: Int) is { Closable, not Resource }
+
+fn close(h: Hidden) -> () | CloseError {
+  ()
+}

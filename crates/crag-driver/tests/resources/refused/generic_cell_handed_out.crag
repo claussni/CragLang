@@ -1,7 +1,8 @@
-// Ruling 1: "A type parameter of a function may be instantiated with a
-// resource type only when it is bounded by a resource form (as
-// Pool[T: Closable], §23.5.3)".
-// "This closes fn through[T](c: Ext[T]) -> T { use(c) }". [E0676]
+// §23.1 item 2: "A type parameter stands for value types only, unless it is
+// required to be a resource, by where T is Resource or by a resource form as
+// its bound, or it appears in the signature only as the T of Ext[T], which fits
+// any type." `T` is also the result of `through`, so it stands for value types
+// only, and inside `through` the access is that of a value (ruling 28). [E0676]
 fn through[T](c: Ext[T]) -> T {
   use(c)
 }

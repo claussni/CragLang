@@ -1,9 +1,8 @@
-// Ruling 11: "A type parameter that is instantiated with a resource type may
-// be bounded by resource forms only, in its bound and in where clauses alike.
-// Any other bound on it makes the instantiation E0676."
-// `Tagged` is a resource form that `Two` declares; `Sized` is an ordinary
-// one beside it, filled by a borrowing function of `Two`. The ordinary form
-// on `T` is the one fault, where `g` takes `Two`. [E0676]
+// §23.1 item 2: "An ordinary form is never asked of a resource type, except
+// that a borrow can be shown (Show)". `Tagged` is a resource form that `Two`
+// declares; `Sized` is an ordinary one beside it, filled by a borrowing
+// function of `Two`. The ordinary form on `T` is the one fault, where `g` takes
+// `Two`. [E0676]
 form Tagged[T] {
   consume drop(x: T) -> ()
 }

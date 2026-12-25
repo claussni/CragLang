@@ -1,0 +1,19 @@
+// §4.7: "Overloads that require a marker and its absence of the same type
+// parameter, such as where T is Secret and where T is not Secret, are disjoint:
+// no type argument fits both, so they need no combined overload."
+fn kind[T](c: Ext[T]) -> Int where T is Resource {
+  1
+}
+
+fn kind[T](c: Ext[T]) -> Int where T is not Resource {
+  2
+}
+
+fn f() -> Int | CloseError {
+  ext r = fresh()
+  ext n = 0
+  let a = kind(r) + kind(n)
+  let done = r.close()
+  if done is CloseError { return done }
+  a
+}

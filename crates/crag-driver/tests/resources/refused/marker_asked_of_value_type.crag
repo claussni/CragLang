@@ -1,0 +1,11 @@
+// §4.2: "Whether a type argument carries a marker is decided from its type
+// alone, whether the marker is inferred or declared."
+// §23.1 item 2: "every other type is a value type". `Int` names no resource
+// form. [E0507]
+fn look[T](x: T) -> Int where T is Resource {
+  1
+}
+
+fn f() -> Int {
+  look(1)
+}

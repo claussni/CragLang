@@ -1,0 +1,10 @@
+// §23.2 rule 2: "From the form the compiler infers the marker Resource." §4.2:
+// "A type parameter carries what its own requirements say", so the `T` of
+// `outer` does not meet the requirement of `plain`. [E0507]
+fn plain[T](c: Ext[T]) -> Int where T is not Resource {
+  1
+}
+
+fn outer[T: Closable](c: Ext[T]) -> Int {
+  plain(c)
+}

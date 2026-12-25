@@ -1,0 +1,11 @@
+// §4.2: "A type parameter carries what its own requirements say; a marker
+// they neither require nor exclude is not known, and a requirement on it is not
+// met."
+// The `T` of `outer` says neither. [E0507]
+fn needs[T](c: Ext[T]) -> Int where T is Resource {
+  1
+}
+
+fn outer[T](c: Ext[T]) -> Int {
+  needs(c)
+}

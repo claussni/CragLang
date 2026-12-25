@@ -1,0 +1,12 @@
+// §4.2: "Whether a type argument carries a marker is decided from its type
+// alone, whether the marker is inferred or declared."
+// §3.11: "A resource type (Chapter 23): one that names a resource form,
+// whichever it is, or a union with such a member."
+// [E0507]
+fn plain[T](x: T) -> Int where T is not Resource {
+  1
+}
+
+fn f(p: Res | MakeError) -> Int {
+  plain(p)
+}

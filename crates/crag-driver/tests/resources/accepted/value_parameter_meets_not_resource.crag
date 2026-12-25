@@ -1,0 +1,17 @@
+// §23.1 item 2: "A type parameter that stands for value types only counts as
+// not Resource without saying so."
+// The `T` of `outer` is also the type of `x`, so it meets the requirement of
+// `plain`.
+fn plain[T](c: Ext[T]) -> Int where T is not Resource {
+  1
+}
+
+fn outer[T](c: Ext[T], x: T) -> Int {
+  c.swap(x)
+  plain(c)
+}
+
+fn f() -> Int {
+  ext n = 0
+  outer(n, 1)
+}

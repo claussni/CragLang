@@ -1,0 +1,6 @@
+// §9.6: "the other access functions of an ext require T is not Resource."
+// §23.3.2: "the closure-less use() would hand the value out, so it does not
+// exist for it." [E0675]
+fn peek[T: Res](c: Ext[T]) -> Int where T is Resource {
+  c.use().read()
+}
