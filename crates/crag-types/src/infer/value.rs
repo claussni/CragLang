@@ -449,6 +449,25 @@ impl<'a, 'db> Infer<'a, 'db> {
                 .collect(),
             _ => typed.iter().collect(),
         };
+        // Overloads that require a marker and its absence are told apart
+        // by it (§4.7); when none holds, the first says what is missing.
+        let fitting = if fitting.len() > 1 {
+            let holding: Vec<_> = fitting
+                .iter()
+                .copied()
+                .filter(|(i, _, args)| {
+                    let args: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
+                    candidates[*i].kind != CandidateKind::Generic
+                        || check_markers(db, program, candidates[*i].function, &args, false).is_ok()
+                })
+                .collect();
+            match holding.is_empty() {
+                true => fitting[..1].to_vec(),
+                false => holding,
+            }
+        } else {
+            fitting
+        };
         if fitting.is_empty()
             && let Some(ty) = self.lift_value(id, &candidates, targs.as_deref(), expected)
         {
@@ -474,7 +493,10 @@ impl<'a, 'db> Infer<'a, 'db> {
                             return self.err_ty();
                         }
                         match instantiate(db, program, function, args, self.call_site()) {
-                            Ok(instance) => self.callees.push((id, Callee::Instance(instance))),
+                            Ok(instance) => {
+                                self.inferred_result(id, &instance);
+                                self.callees.push((id, Callee::Instance(instance)));
+                            }
                             Err(fit) => self.error(Site::Expr(id), ErrorKind::Unfit(fit)),
                         }
                         *ty

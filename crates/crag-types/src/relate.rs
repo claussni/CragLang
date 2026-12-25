@@ -69,8 +69,8 @@ type Widened<'a, 'db> = Option<&'a RefCell<Vec<Ty<'db>>>>;
 /// `to`, its parent, or to an open record type: a resource type goes
 /// only to a resource type. Only declared types are asked about: what a
 /// type parameter is depends on its bounds, which are lowered with this
-/// relation, and one that a resource form bounds takes no type that
-/// has another bound (ruling 11).
+/// relation. One that takes a resource has a resource type as its named
+/// bound, if any (§23.1 item 2): no resource type fits another.
 fn leaves<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -146,8 +146,12 @@ fn subtype<'db>(
         }
         (TyKind::Builtin(a, a_args), TyKind::Builtin(b, b_args)) if a == b => {
             // Cells are written through, so their types are invariant
-            // (§9.2, §21.2), and a slot's type is the schema it opened.
-            if matches!(a, Builtin::Ref | Builtin::Dur | Builtin::Slot) {
+            // (§3.13.3, §9.2, §21.2), and a slot's type is the schema it
+            // opened.
+            if matches!(
+                a,
+                Builtin::Ref | Builtin::Ext | Builtin::Dur | Builtin::Slot
+            ) {
                 a_args == b_args
             } else {
                 a_args.iter().zip(b_args).all(|(&x, &y)| fits(x, y))

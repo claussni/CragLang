@@ -362,6 +362,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                             return None;
                         }
                     };
+                self.inferred_result(id, &instance);
                 let params = self.at_args(
                     candidate,
                     &args.iter().copied().map(Some).collect::<Vec<_>>(),
@@ -478,8 +479,9 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// Whether a generic candidate's bounds hold for the type arguments
-    /// the typed arguments fix, if they fix all; a candidate whose bounds
-    /// fail is not viable.
+    /// the typed arguments fix; a candidate whose bounds fail is not
+    /// viable. While one is open, only the markers of the others are asked:
+    /// each is decided from its type argument alone (§4.2).
     fn bounds_hold(
         &self,
         candidate: &Candidate<'db>,
@@ -493,8 +495,8 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
         let plan = self.plan(&candidate.params, positional, named, builds_record);
         let args = self.provisional_args(candidate, plan.as_ref(), targs, positional);
-        let Some(args) = args.into_iter().collect::<Option<Vec<_>>>() else {
-            return true;
+        let Some(args) = args.iter().copied().collect::<Option<Vec<_>>>() else {
+            return check_markers(self.db, self.program, candidate.function, &args, false).is_ok();
         };
         args.iter().any(|a| a.is_error(self.db))
             || instantiate(
@@ -505,6 +507,32 @@ impl<'a, 'db> Infer<'a, 'db> {
                 self.call_site(),
             )
             .is_ok()
+    }
+
+    /// The marker requirement that alone keeps a call from the candidates
+    /// its arguments fit (§4.2): of an access to an `ext` whose type says
+    /// neither `is Resource` nor `is not Resource`, for one (§9.6).
+    pub(super) fn marker_obstacle(
+        &self,
+        candidates: &[Candidate<'db>],
+        positional: &[Arg<'db>],
+        named: &[(Name<'db>, Arg<'db>)],
+        builds_record: bool,
+        targs: Option<&[Ty<'db>]>,
+    ) -> Option<FitError<'db>> {
+        candidates.iter().find_map(|c| {
+            if c.kind != CandidateKind::Generic {
+                return None;
+            }
+            let plan = self.plan(&c.params, positional, named, builds_record);
+            let args = self.provisional_args(c, plan.as_ref(), targs, positional);
+            let params = self.at_args(c, &args);
+            let plan = self.plan(&params, positional, named, builds_record)?;
+            if !self.plan_fits(&params, &plan, positional, named) {
+                return None;
+            }
+            check_markers(self.db, self.program, c.function, &args, true).err()
+        })
     }
 
     /// A candidate as ranking sees it: the declared type of the parameter

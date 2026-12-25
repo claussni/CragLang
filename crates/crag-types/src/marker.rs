@@ -709,6 +709,7 @@ pub fn carries<'db>(
             Err(why) if why.why.unknown() => None,
             Err(_) => Some(false),
         },
+        Marker::Resource => crate::resource::carries_resource(db, program, ty),
     }
 }
 

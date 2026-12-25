@@ -735,6 +735,12 @@ pub enum ErrorKind<'db> {
         /// Whether the type is `opaque` or `distinct`, as it must be too.
         nominal: bool,
     },
+    /// `is Resource` on a type that names no resource form, or `is not
+    /// Resource` on one that does (§3.11; ruling 32 of 2026-12-25).
+    FalseResourceMarker {
+        ty: Ty<'db>,
+        negated: bool,
+    },
     /// A resource type declared with a parent that is no resource type
     /// (ruling 10 of 2026-12-23).
     ResourceParent {
@@ -874,6 +880,7 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::ResourceWidened { .. } => crag_diag::RESOURCE_ESCAPE,
             ErrorKind::ResourceParent { .. } => crag_diag::RESOURCE_PARENT,
             ErrorKind::ResourceInValueType { .. } => crag_diag::RESOURCE_IN_VALUE_TYPE,
+            ErrorKind::FalseResourceMarker { .. } => crag_diag::FALSE_RESOURCE_MARKER,
             ErrorKind::Unsupported { .. } => crag_diag::UNSUPPORTED,
         }
     }
@@ -1137,7 +1144,7 @@ impl<'db> ErrorKind<'db> {
                 param.text(db),
                 marker.name()
             ),
-            ErrorKind::NotAMarker => "only a marker that describes types can be required of a type parameter: `Solid`, `Pure`, `Secret`, `Storable`, `Immediate` or `Deferred`".into(),
+            ErrorKind::NotAMarker => "only a marker that describes types can be required of a type parameter: `Solid`, `Pure`, `Secret`, `Storable`, `Immediate`, `Deferred` or `Resource`".into(),
             ErrorKind::MixedBound => "a bound unites forms or types, not both".into(),
             ErrorKind::NoErrors { function } => {
                 format!("`{}` of a value that has no errors", item(function))
@@ -1318,6 +1325,14 @@ impl<'db> ErrorKind<'db> {
                     Exit::Pass => "where this `pass` hands a value on",
                     Exit::End => "at the end of its scope",
                 };
+                if consumes.is_empty() {
+                    return format!(
+                        "the resource `{}` is not released {exit}, and nothing says what ends \
+                         it: its type is only known to be a resource; bound the type parameter \
+                         by a resource form, as `T: Closable`, and call its consume function",
+                        name(n)
+                    );
+                }
                 format!(
                     "the resource `{}` is not released {exit}; call {} on it on every path",
                     name(n),
@@ -1427,23 +1442,29 @@ impl<'db> ErrorKind<'db> {
                 name: n,
                 ty,
                 consumes,
-            } => format!(
-                "a resource binding offers only `use` with a closure and its consume \
-                 function{} {}, not `{}`; reach the {} through `use {{ h -> … }}`",
-                if consumes.len() == 1 { "" } else { "s" },
-                calls(db, consumes),
-                name(n),
-                ty.display(db)
-            ),
+            } => {
+                let consumes = match consumes.as_slice() {
+                    [] => String::new(),
+                    [one] => format!(" and its consume function `{}`", name(one)),
+                    several => format!(" and its consume functions {}", calls(db, several)),
+                };
+                format!(
+                    "a resource binding offers only `use` with a closure{consumes}, not `{}`; \
+                     reach the {} through `use {{ h -> … }}`",
+                    name(n),
+                    ty.display(db)
+                )
+            }
             ErrorKind::ResourceTypeArgument {
                 function,
                 param,
                 arg,
                 other: None,
             } => format!(
-                "the type parameter `{0}` of `{1}` takes {2}, which holds a resource, only when \
-                 a resource form bounds it, as `{0}: Closable`: `{1}` could hand the resource \
-                 out",
+                "the type parameter `{0}` of `{1}` stands for value types only and does not take \
+                 {2}, which is a resource or may hold one: `{1}` could store it or hand it out. \
+                 It takes a resource when it is required to be one, by `where {0} is Resource` \
+                 or by a resource form as its bound, as `{0}: Closable`",
                 name(param),
                 item(function),
                 arg.display(db)
@@ -1454,11 +1475,12 @@ impl<'db> ErrorKind<'db> {
                 arg,
                 other: Some(other),
             } => format!(
-                "the type parameter `{0}` of `{1}` takes {2}, which holds a resource, only when \
-                 resource forms alone bound it: {other} is no resource form, and what fits it \
-                 would get the resource as a plain value",
+                "the type parameter `{0}` of `{1}` is bounded by {2} alone, so it stands for \
+                 value types only and does not take {3}, which is a resource or may hold one; a \
+                 type bounds a resource only beside `where {0} is Resource`",
                 name(param),
                 item(function),
+                other,
                 arg.display(db)
             ),
             ErrorKind::ExtInitializerResources { resources } => {
@@ -1507,6 +1529,16 @@ impl<'db> ErrorKind<'db> {
                     resource.display(db)
                 )
             }
+            ErrorKind::FalseResourceMarker { ty, negated: false } => format!(
+                "{} says `is Resource`, but names no resource form, which alone makes a type a \
+                 resource type; name one, as `is Closable`, or leave the marker out",
+                ty.display(db)
+            ),
+            ErrorKind::FalseResourceMarker { ty, negated: true } => format!(
+                "{} says `is not Resource`, but names a resource form or has a resource type as \
+                 a member, so it is a resource type",
+                ty.display(db)
+            ),
             ErrorKind::ResourceParent { ty, parent } => format!(
                 "the resource type {} has the parent {}, which is no resource type; a \
                  resource type spreads only resource types",

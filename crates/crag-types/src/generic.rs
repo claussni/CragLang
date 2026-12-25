@@ -313,11 +313,24 @@ impl<'db> FitError<'db> {
                 param.text(db),
                 why.message(db, *arg)
             ),
-            FitError::Marker { param, arg, bound } => format!(
-                "the requirement `{}` does not hold for {}",
-                bound.display(param.text(db)),
-                arg.display(db)
-            ),
+            FitError::Marker { param, arg, bound } => {
+                let mut message = format!(
+                    "the requirement `{}` does not hold for {}",
+                    bound.display(param.text(db)),
+                    arg.display(db)
+                );
+                // The way out for a type parameter that says neither: a
+                // function that accesses an `Ext[T]` says which (§9.6).
+                if bound.marker == Marker::Resource
+                    && let TyKind::Param(..) = arg.kind(db)
+                {
+                    let arg = arg.display(db);
+                    message += &format!(
+                        ": say `where {arg} is Resource` or `where {arg} is not Resource`"
+                    );
+                }
+                message
+            }
             FitError::NotDeclared { bound, ty } => format!(
                 "{} does not hold: `{}` is a resource form, which a type fits only by \
                  declaring it with `is`, and {} does not; defining the functions is not enough",
@@ -526,7 +539,8 @@ pub fn form_def<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) -> Fo
         .form
         .as_ref()
         .is_some_and(|f| f.slots.iter().any(|s| s.consume));
-    let params: Vec<u32> = resource.then_some(0).into_iter().collect();
+    let mut params = resource_params(&def.markers);
+    params.extend(resource.then_some(0));
     refuse_ordinary(&mut lower, form, &written, &params);
     for slot in body.form.iter().flat_map(|f| &f.slots) {
         for &(_, ty) in &slot.params {
@@ -663,18 +677,6 @@ pub fn bounds<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Boun
     for bound in forms {
         expand(db, program, bound, &mut bounds.forms, &mut bounds.any_of);
     }
-    // The type parameters that resource forms bound are resource types
-    // inside the function.
-    let params: Vec<u32> = bounds
-        .forms
-        .iter()
-        .filter(|b| resource_form(db, program, b.form))
-        .filter_map(|b| match b.args.first()?.kind(db) {
-            TyKind::Param(Some(o), i, _) if *o == item => Some(*i),
-            _ => None,
-        })
-        .collect();
-    refuse_ordinary(&mut lower, item, &written, &params);
     // A marker a form requires is required of the type parameter that
     // the bound gives the form (§4.2).
     for form in bounds.forms.clone() {
@@ -698,8 +700,86 @@ pub fn bounds<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Boun
             }
         }
     }
+    // A resource form as a bound implies the marker `Resource` (§23.2
+    // rule 2), and the type parameters that carry it are resource types
+    // inside the declaration.
+    for bound in &bounds.forms {
+        if let Some(i) = resource_param(db, program, item, bound) {
+            let marker = MarkerBound::new(i, Marker::Resource, Polarity::Carries);
+            if !bounds.markers.contains(&marker) {
+                bounds.markers.push(marker);
+            }
+        }
+    }
+    refuse_ordinary(
+        &mut lower,
+        item,
+        &written,
+        &resource_params(&bounds.markers),
+    );
     bounds.errors = lower.errors;
     bounds
+}
+
+/// The type parameter of `owner` that a resource form bounds, by its
+/// index: none for another bound.
+fn resource_param<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: ItemId<'db>,
+    bound: &FormBound<'db>,
+) -> Option<u32> {
+    match bound.args.first()?.kind(db) {
+        TyKind::Param(Some(o), i, _) if *o == owner && resource_form(db, program, bound.form) => {
+            Some(*i)
+        }
+        _ => None,
+    }
+}
+
+/// The type parameters required to be resources, by their index.
+fn resource_params(markers: &[MarkerBound]) -> Vec<u32> {
+    markers
+        .iter()
+        .filter(|m| m.marker == Marker::Resource && m.polarity == Polarity::Carries)
+        .map(|m| m.param)
+        .collect()
+}
+
+/// Whether the markers `function` requires of its type arguments hold,
+/// for those that are known, and the first that does not. A marker is
+/// decided from its type argument alone (§4.2), so another that is still
+/// open changes nothing.
+///
+/// `Resource` of a parameter that a resource form bounds is left to the
+/// form with `written`, whose error says that the type does not name it.
+pub(crate) fn check_markers<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    args: &[Option<Ty<'db>>],
+    written: bool,
+) -> Result<(), FitError<'db>> {
+    let b = bounds(db, program, function);
+    if b.markers.is_empty() {
+        return Ok(());
+    }
+    let names = type_param_names(db, program, function);
+    for &bound in &b.markers {
+        let i = bound.param as usize;
+        let implied = || {
+            b.forms
+                .iter()
+                .any(|f| resource_param(db, program, function, f) == Some(bound.param))
+        };
+        if written && !resource_params(&[bound]).is_empty() && implied() {
+            continue;
+        }
+        if let Some(&Some(arg)) = args.get(i) {
+            check_marker(db, program, names[i], arg, bound)?;
+        }
+    }
+    Ok(())
 }
 
 /// The named type a type parameter is bounded by (§4.2). Subtyping asks
@@ -844,12 +924,8 @@ fn instantiate_at<'db>(
             return Err(FitError::Bound { param, arg, bound });
         }
     }
-    for &bound in &b.markers {
-        let i = bound.param as usize;
-        let arg = args.get(i).copied().unwrap_or_else(|| Ty::error(db));
-        let param = type_param_names(db, program, function)[i];
-        check_marker(db, program, param, arg, bound)?;
-    }
+    let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
+    check_markers(db, program, function, &known, true)?;
     let mut fillings = Vec::new();
     for bound in &b.forms {
         let bound = bound.subst(db, program, function, args);
@@ -917,8 +993,7 @@ pub(crate) fn bounds_follow<'db>(
             .iter()
             .map(|f| f.subst(db, program, function, args))
             .collect();
-        given.any_of.contains(&union)
-            || union.iter().any(|f| given.forms.contains(f) || fixed(f))
+        given.any_of.contains(&union) || union.iter().any(|f| given.forms.contains(f) || fixed(f))
     })
 }
 

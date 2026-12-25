@@ -22,8 +22,12 @@
 
 use super::*;
 use crate::effect::ext_access;
+use crate::generic::Instance;
 use crate::relate::widened_resource;
-use crate::resource::{consume_callee, consume_functions, resource_cell, use_with_closure};
+use crate::resource::{
+    ParamKind, consume_callee, consume_functions, may_hold_resource, outside_ext, param_kind,
+    resource_cell, use_with_closure,
+};
 
 /// What a call of a candidate calls, as far as its consume function goes.
 fn callee_of<'db>(candidate: &Candidate<'db>) -> Callee<'db> {
@@ -100,6 +104,35 @@ impl<'a, 'db> Infer<'a, 'db> {
             self.error(Site::Expr(id), kind);
         }
         refused
+    }
+
+    /// Refuses a resource for a type parameter that stands for any type by
+    /// the written signature, when the result left to inference names it
+    /// other than as the `T` of `Ext[T]`: the errors of the function, or
+    /// all of its result. Such a result is a part of the signature the
+    /// writer left out (§23.1 item 2, §3.13.1), and could hand out a
+    /// closure that takes the resource as a plain value.
+    pub(super) fn inferred_result(&mut self, id: ExprId, instance: &Instance<'db>) {
+        let (db, program, function) = (self.db, self.program, instance.function);
+        let Some(result) = self.result_of(function) else {
+            return;
+        };
+        for (i, &arg) in instance.args.iter().enumerate() {
+            let index = i as u32;
+            if param_kind(db, program, function, index) == ParamKind::Either
+                && outside_ext(db, result, function, index)
+                && may_hold_resource(db, program, arg)
+                && let Some(&param) = type_param_names(db, program, function).get(i)
+            {
+                let kind = ErrorKind::ResourceTypeArgument {
+                    function,
+                    param,
+                    arg,
+                    other: None,
+                };
+                self.error(Site::Expr(id), kind);
+            }
+        }
     }
 
     /// Whether a candidate is a consume function: of a declared resource

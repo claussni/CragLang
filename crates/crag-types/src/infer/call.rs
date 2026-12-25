@@ -438,6 +438,21 @@ impl<'a, 'db> Infer<'a, 'db> {
         {
             return ty;
         }
+        if candidates.len() > 1
+            && matches!(selection, Selection::NoneViable)
+            && !self.any_error(&positional)
+            && let Some(fit) = self.marker_obstacle(
+                &candidates,
+                &positional,
+                &named,
+                builds_record,
+                targs.as_deref(),
+            )
+        {
+            self.error(Site::Expr(id), ErrorKind::Unfit(fit));
+            self.unresolved(&positional, fields);
+            return self.err_ty();
+        }
         let chosen = match selection {
             Selection::One(i) => Some(i),
             // A lone candidate is checked, to say what is wrong.
@@ -663,7 +678,10 @@ impl<'a, 'db> Infer<'a, 'db> {
         self.mapping_rules(id, function, &args);
         if !uninferred && !args.iter().any(|a| a.is_error(db)) {
             match instantiate(db, program, function, &args, self.call_site()) {
-                Ok(instance) => self.callees.push((id, Callee::Instance(instance))),
+                Ok(instance) => {
+                    self.inferred_result(id, &instance);
+                    self.callees.push((id, Callee::Instance(instance)));
+                }
                 Err(fit) => self.error(Site::Expr(id), ErrorKind::Unfit(fit)),
             }
         }
