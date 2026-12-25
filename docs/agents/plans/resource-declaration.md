@@ -1,11 +1,11 @@
 # Plan: resource-declaration
 
-Status: **approved by the maintainer on 2026-12-24, not blocked.** The
-rebuilt walk, the codes E0681 to E0686 and all nine steps are approved;
-the open questions are answered (rulings 18 and 20 to 26, table at the
-end). Updated on 2026-12-25 for these rulings, which add step 2a. The
-rulings leave eight smaller questions, N1 to N8, also at the end. Each
-holds up only the rows it names, never a whole step.
+Status: **not blocked.** The rebuilt walk, the codes E0683 to E0686 and
+steps 1 to 9 were approved on 2026-12-24. Updated on 2026-12-25 for
+rulings 27 to 30, which drop the `resource` keyword. New since the
+approval, for the maintainer to confirm: the content of step 2, and step
+10. The questions P1 to P6 at the end hold up only the rows they name,
+never a whole step.
 
 Written from reading. Nothing was built for this plan: what the programs
 of the fifth review do is the requester's report on a build of `2659e4d`,
@@ -16,13 +16,13 @@ server on 2026-12-25.
 ## Task
 
 Bring the compiler in line with the revised Chapter 23 (live
-Specification, revision 1005) and settle the fifth architect review of
-`resource-forms` (implemented to `2659e4d`). A resource type gets its own
-declaration, `resource Name(…) is Form`, and carries the marker
-`Resource`. The body checker is rebuilt around one positional check and
-one release walk that refuses by default. Rulings 16 to 26 are built. A
-crash of signal handlers in group tasks, which has nothing to do with
-resources, is fixed first.
+Specification, revision 1045) and settle the fifth architect review of
+`resource-forms` (implemented to `2659e4d`). A type is a resource type
+when its `is` clause names a resource form, and it then carries the
+inferred marker `Resource`. The body checker is rebuilt around one
+positional check and one release walk that refuses by default. Rulings 16
+to 30 are built. A crash of signal handlers in group tasks, which has
+nothing to do with resources, is fixed first.
 
 Milestone: M8, as a prerequisite of the Store (Plan §11.11.7). The
 Implementation Plan has no component for Chapter 23.
@@ -35,17 +35,22 @@ disagrees, the quotes win.
 ## Spec refs
 
 **§23.1**
-- Item 2: "`type` declares a value type and `resource` declares a
-  resource type (§23.2); no type is both. A union with a resource member
-  follows the rules of a resource type. A `type` alias may name such a
-  union; it is only another name for it and follows the same rules. No
-  other value type has a resource type as a parent, field or type
-  argument; only `Ext[T]` and function types may mention one. Every
-  resource type carries the marker `Resource` (§3.11). A type parameter
-  stands for value types only, unless it is required to be a resource, by
-  `where T is Resource` or by a resource form as its bound, or it appears
-  in the signature only as the `T` of `Ext[T]`, which fits any type. An
-  ordinary form is never asked of a resource type, except that a borrow
+- Item 2: "A type is a resource type when it names a resource form in its
+  `is` clause (§23.2); every other type is a value type. No keyword
+  separates them: the compiler infers the marker `Resource` (§3.11) for
+  every resource type, and editors show it (§20.8.6). A union with a
+  resource member follows the rules of a resource type. A `type` alias may
+  name such a union; it is only another name for it and follows the same
+  rules. A type with a resource as a parent or field is itself a resource
+  type and must name a form (§23.5.4), so no value type contains one. As a
+  type argument only `Ext[T]`, function types and other resource types
+  take one. A type parameter stands for value types only, unless it is
+  required to be a resource, by `where T is Resource` or by a resource
+  form as its bound, or it appears in the signature only as the `T` of
+  `Ext[T]`, which fits any type. A type parameter that stands for value
+  types only counts as `not Resource` without saying so. A resource type
+  may itself be a bound, as in `[T: Conn]`, beside `where T is Resource`.
+  An ordinary form is never asked of a resource type, except that a borrow
   can be shown (`Show`), directly or by interpolation, also in a generic
   function that requires `T is Resource` beside the bound `Show`."
 - Item 3: "A resource is second-class. An expression of a resource type
@@ -65,16 +70,15 @@ disagrees, the quotes win.
     error, and a resource is never stored in a data structure, a ref or a
     durable slot. The one exception is a field of a resource type that
     holds it (§23.5.4)."
-- Item 6: "Nothing in this chapter applies to a type unless it is declared
-  with `resource` or is a union with a resource member."
+- Item 6: "Nothing in this chapter applies to a type unless it names a
+  resource form or is a union with a resource member."
 
 **§23.2**
-- Rule 2: "A `resource` declaration names at least one resource form in
-  its `is` clause, and only a `resource` declaration may name one. […]
-  `resource` is a contextual keyword, valid only where a declaration
-  starts (§2.5)."
-- Rule 3: "A `resource` is opaque: only its own module can construct it or
-  read its fields. `opaque` and `distinct` are not written on it. Its
+- Rule 2: "A resource form is nominal. A type fits it only by naming it
+  with `is`; defining the functions is not enough […]. From the form the
+  compiler infers the marker `Resource`."
+- Rule 3: "A resource type must be `opaque` or `distinct`, since a type
+  with structural identity could merge with a same-shaped declaration. Its
   parents, if any, are resource types. A borrow of it may be given where a
   parent is expected, but an owned resource keeps its exact type: it is
   not bound or returned as its parent, because the parent's consume
@@ -174,16 +178,29 @@ resource type and points to its declaration". New bullets:
 - "A release inside a closure, a local function, a `lazy` value, a
   handler, a guard of a `case` arm, a combinator branch, a group task, an
   `atomic` block or an update closure."
-- "A `type` that names a resource form; a `resource` that names none, that
-  does not define all functions of its forms (except a derived close,
-  §23.5.4), that has a parent which is no resource type, or that is
-  written with `opaque` or `distinct`."
+- "A type with a resource field or parent that names no resource form; a
+  resource type that is neither `opaque` nor `distinct`, that does not
+  define all functions of its forms (except a derived close, §23.5.4), or
+  that has a parent which is no resource type."
+
+**§23.5**
+- §23.5.3: "`pub opaque type Pool[T: Closable](handle: RuntimePool) is
+  Closable`" and "`close[T: Closable](p: Pool[T]) -> () | CloseError`".
+- §23.5.4: "A type with a resource field is itself a resource type. It
+  must be nominal and must name a resource form, and it is a compile error
+  that names the field otherwise."
 
 **Other chapters**
-- §3.11, table: "`Resource` | A resource type (Chapter 23): declared with
-  `resource`, whichever resource form it names, or a union with such a
-  member. Always inferred and never written in the `is` clause of a
-  declaration; required of a type parameter with `where T is Resource`."
+- §3.11, table: "`Resource` | A resource type (Chapter 23): one that names
+  a resource form, whichever it is, or a union with such a member. Always
+  inferred and never written in the `is` clause of a declaration; required
+  of a type parameter with `where T is Resource`."
+- §20.8.6: "**Resource hints.** A type that is a resource (Chapter 23)
+  shows the inferred marker `Resource` as a hint after its name in the
+  declaration. Wherever the name of a resource type appears, in signatures
+  and bindings too, its semantic token carries the modifier `resource`, so
+  an editor can set it apart, and hover lists the marker with the consume
+  functions of its forms."
 - §4.2: "Whether a type argument carries a marker is decided from its type
   alone, whether the marker is inferred or declared. A type parameter
   carries what its own requirements say; a marker they neither require nor
@@ -197,17 +214,10 @@ resource type and points to its declaration". New bullets:
   the "Compiler-owned ref types".
 - §23.8 item 1: "The only calls made on the binding itself are consume
   calls and calls of functions that take an Ext[T]."
-- §2.5, Appendix B.1: `resource` is a contextual keyword, valid where a
-  declaration starts.
-- §3.9: "A `resource` declaration (§23.2) is always opaque, so neither
-  `opaque` nor `distinct` is written on it."
-- §11.4 rule 1 names `resource` among the nominal declarations.
-- Appendix D.2: `topDecl = import | typeDecl | resourceDecl | formDecl |
-  …` and `resourceDecl = "pub"? "resource" name typeParams? ("(" fields?
-  ")")? clauses   // always opaque; its isClause names a resource form,
-  §23.2`.
+- §3.9: "`opaque` implies `distinct`: a type that reveals nothing cannot
+  merge by accident with a same-shaped declaration."
 - §3.10, §11.5, §13.3, §15.7, §16.5 and §21.3 write every resource as
-  `pub resource Name(…) is …`.
+  `pub opaque type Name(…) is …`.
 - Unchanged and relied on: §3.12 (bindings-only values), §8.3.1 (trap
   handlers cover the rest of their block), §11.3 (a signal handler covers
   the rest of its block and the tasks started there).
@@ -244,8 +254,8 @@ and the code should have the same shape.
    - A trap handler's cover is a barrier over the rest of its block whose
      base is the number of bindings owned where that *block* began. A
      resource bound in the same block can still be released there.
-   - A refused release settles the binding (ruling 25): the walk goes on
-     without asking for another release. How far that goes is N2.
+   - A refused release settles the binding (ruling 25): the walk reports
+     nothing more about it.
    - A new variant of `Expr` or `Stmt` does not compile until someone
      classifies it. That is what makes refusal the default.
 
@@ -283,37 +293,56 @@ of constructs to the compiler.
 
 No code is renumbered. `crag-diag` says that a code "never changes
 meaning" and that "a retired rule keeps its code with a `retired` note",
-so a rule that is gone is retired and a new rule gets a new code. Free
-from E0681 on (checked in `crates/crag-diag/diagnostics/`).
+so a new rule gets a new code. The registry ends at E0680. E0681 and
+E0682 were planned for the keyword and never released; they stay unused.
 
 | Code | What happens |
 |---|---|
-| E0669 ResourceTypeNotNominal | **Retired** (step 2): a `resource` is always opaque, so the rule cannot be broken. Its failing example, `type Plain(n: Int) is Closable`, is then E0681 |
-| E0668, E0678 | Same rule, now of `resource` declarations |
-| E0676 | **Stays**: a resource given for a type parameter that stands for value types only, or asked of an ordinary form. More parameters take a resource now: one with `where T is Resource`, and one that appears only as the `T` of `Ext[T]`. `Show` is exempt beside the marker. Its failing example, `fn count[T](c: Ext[T])`, becomes a correct program and is replaced by `fn count[T](x: T)`; the title ("no resource form bounds") and the text change with it (step 2a) |
-| E0507 | Same rule (§4.2), now for `Resource` too: `where T is Resource` given a value type, `where T is not Resource` given a resource, and an access to an `Ext[T]` whose `T` says neither (step 2a) |
-| E0665 | Same rule. The message names the construct, and guards join |
+| E0669 ResourceTypeNotNominal | **Live, as it is.** Rule, examples and message fit §23.2 rule 3; nothing to change |
+| E0668 | Same rule. The fault with generic types is fixed (step 2) |
+| E0678 | Same rule. The entry says that a subtype of a resource "is a resource type too"; it adds that the subtype names its own form (step 2) |
+| E0676 | **Stays**: a resource given for a type parameter that stands for value types only, or asked of an ordinary form. More parameters take a resource now: one with `where T is Resource`, also beside a resource type as its bound (ruling 30), and one that appears only as the `T` of `Ext[T]`. `Show` is exempt beside the marker. Its failing example, `fn count[T](c: Ext[T])`, becomes a correct program and is replaced by `fn count[T](x: T)`; the title ("no resource form bounds") and the text change with it (step 2a) |
+| E0507 | Same rule (§4.2), now for `Resource` too: `where T is Resource` given a value type, `where T is not Resource` given a resource, and an access to an `Ext[T]` whose `T` is not known (step 2a) |
+| E0665 | Same rule. The message names the construct, and guards join. It replaces the E0601 of the same call in `atomic` and update closures (step 6) |
 | E0664 | Same rule. Joined by capturing a dead holder, and by a release in what a trap handler covers |
 | E0661 | Same family: what a resource never converts to. Joined by an owned resource bound or returned as its parent (ruling 22, step 5). The sentence of the entry that a resource "fits its own type and its resource parents" is limited to borrows |
-| E0660, E0662, E0663, E0666, E0667, E0670–E0675, E0677, E0679, E0680 | Meaning unchanged; examples migrated, messages in step 9 |
+| E0660, E0662, E0663, E0666, E0667, E0670–E0675, E0677, E0679, E0680 | Meaning unchanged; messages in step 9 |
 
-None merges with another. New codes, approved with this plan (the second
-half of E0681 came later and is N7):
+None merges with another. New codes, approved with this plan. After
+ruling 27 each still has a rule:
 
 | Code | Name | Rule | Step |
 |---|---|---|---|
-| E0681 | ResourceDeclaration | A `type` that names a resource form, or a `resource` that names none (§23.2 rule 2). Also the marker `Resource`, plain or negated, in the `is` clause of a declaration (§3.11), since the declaration is what makes a type a resource (step 2a) | 2 |
-| E0682 | ResourceModifier | `opaque` or `distinct` on a `resource` (§23.2 rule 3) | 2 |
-| E0683 | ResourceInValueType | A resource type as a parent, field or type argument of a value type (§23.1 item 2) | 3 |
+| E0683 | ResourceInValueType | A resource type as a parent, field or type argument of a type that names no resource form (§23.1 item 2) | 2, 3 |
 | E0684 | ResourcePosition | Any other expression of a resource type outside the positions of §23.1 item 3 | 5 |
 | E0685 | ConsumeFunctionValue | A consume function used as a value (§23.3.4 rule 7); today reported as E0666, whose rule is another one | 5 |
 | E0686 | GroupHoldsResource | A task, or a handler covering its start, that holds a resource not bound outside the group (§23.3.4 rule 4) | 8 |
 
+**E0683, case by case.** No case moves to an existing code. Checked: the
+compiler reports nothing today for a parent or field without a form, nor
+for `(r: Res)`, `List[Res]` or `Holder[Res]` in a signature.
+
+| Program | Code |
+|---|---|
+| `opaque type Sub(..Res, m: Int)`, `opaque type Holder(r: Res)`: names no form | E0683. No existing code has this rule: E0668 is about the functions of a form that *is* named, E0669 about the modifier, E0678 about a parent that is *no* resource. Confirm with P1 |
+| The same without `opaque` or `distinct` | E0683 alone; its message asks for the modifier and the form |
+| `type Holder(r: Res) is Closable` | E0669, as today |
+| `(r: Res)`, an anonymous record: can name no form | E0683 |
+| `List[Res]`, `Ref[Res]`, `Lazy[Res]`, and `Phantom[Res]` of a declared value type | E0683 |
+| `Holder[Res]` for `opaque type Holder[T](x: T) is Closable`: a resource type whose `T` stands for value types | E0676 (P3) |
+
 ## Steps
 
-Each step is tested, implemented and reviewed on its own, in this order.
-Step 1 can go at any time and is being implemented. Step 2a came with
-ruling 20; the other steps keep their numbers.
+Each step is tested, implemented and reviewed on its own.
+
+| Step | Ready | Needs |
+|---|---|---|
+| 1 | being implemented | – |
+| 2 | **now**, items 2 and 3; item 1 with the answer to P1 | nothing; touches no file of step 1 |
+| 2a | after 2 | 2, as both change `resource.rs` |
+| 3 | after 2a | the marker |
+| 4 to 9 | in this order | the step before |
+| 10 | any time after 2a | the marker; holds up nothing |
 
 ### Step 1. Handlers that a started task inherits
 
@@ -363,77 +392,72 @@ there, so each program prints the handler's line.
 - `on Trap` in the same shape: the trap of the task goes to the handlers
   around the group (§8.3.1, §10.4), and nothing crashes.
 
-### Step 2. The `resource` declaration
+### Step 2. What a resource type declares (ruling 27)
 
-*Grammar* (`crag-syntax`). `declaration` (`grammar/mod.rs:57-72`) takes
-the word `resource`, after the modifiers and before an identifier, as
-`form_fn` (:355-371) does with `consume`. It gets its own node kind,
-`S::ResourceDecl`, with clauses and no `= T` form. Elsewhere `resource`
-stays a name: `ReleaseFailed` has a field called `resource`. `crag-fmt`
-prints it (`print.rs:362, :959`).
+No grammar, HIR or migration: resources are written as today. What is left
+are rules of the declaration, in `crag-types/src/resource.rs` and, for
+item 2, `infer/resource.rs`.
 
-*HIR* (`crag-hir`).
-- `items.rs:341`: still `ItemKind::Type`. The item's name is the
-  identifier after the word `resource`, as for `consume` at :349-351.
-- `lower.rs:519-618`: `TypeDecl` (`hir.rs:126-149`) gains `resource:
-  bool`; `opaque` is set with it. `opaque` or `distinct` on it is a new
-  `LowerError` (E0682).
-- `scope.rs:680-696`, `type_shape`: gives `None` for a resource as for
-  `opaque`. **Without this, two resources of the same shape merge** (§3.3).
-- `body.rs:142` takes the new node.
+1. **A form must be named** (§23.1 item 2, §23.5.4) [E0683]. In
+   `resource_errors` (:556): a type without a form of its own whose parent
+   is a resource type, or that has a field with a resource member, also a
+   `T` bounded by a resource form. The message names the parent or field.
+   Such a type is reported once, here, and gives no further error of this
+   chapter for its values.
+2. **Only the type's own forms count** (§23.2 rules 2 and 3).
+   `resource_forms` (:112) adds the forms of the parents (ruling 4), and
+   `own_function` (:402) accepts the parent's function for them. Checked:
+   with `Tls(..Conn, …) is Txn`, where `Conn is Closable`, `t.close()`
+   ends an owned `Tls` through its parent's `close`, and `[T: Closable]`
+   takes it. Rule 3 says why that is wrong. Both functions stop at the
+   type itself, and `binding_call` (`infer/resource.rs:217`) takes a
+   consume function only of the resource's own type; `t.close()` is then a
+   call that the binding does not offer [E0675], and the bound is not met
+   [E0679]. The handling of cycles in `resource_forms` is no longer
+   needed. This replaces rulings 4 and 12 where they speak of parents.
+3. **Generic resource types** (a fault, checked). `opaque type Box[T](item:
+   T) is Closable` with `fn close[T](b: Box[T]) -> () | CloseError` is
+   E0668, though §23.5.3 declares `Pool` this way; `Pool[T: Closable]` and
+   two parameters fail alike. *Cause:* `defines` (:355) compares the
+   function's first parameter with the type by `==`, and the `T` of `close`
+   is not the `T` of `Box`. `own_function` has the same fault at `Box[Int]`,
+   so `[T: Closable]` does not take it. *Fix:* match the first parameter
+   against the type with `generic::bind` (`generic.rs:1275`), as
+   `handler::fit` (`handler.rs:409`) does for `on Dispose`, and compare the
+   rest with those arguments. The function must take *every* instance of
+   the type: when the declaration is checked, a `close(b: Box[Int])`, or a
+   `close[T: Closable]` for an unbounded `Box[T]`, is still E0668.
 
-*Types* (`crag-types`). `resource::resource_errors` (:556-664): E0681 both
-ways, E0668 and E0678 for resources, E0669 no longer reported. By rules 2
-and 3 a `resource` with a resource parent names its own form and defines
-its functions; the parent's forms are no longer enough. This replaces
-ruling 4 for declarations. `canonical.rs:80` gets a bit for `resource` in
-the type's hash. `opaque type T(…) is Closable` is E0681.
+*Diagnostics.* E0683 is added; E0678 gets its half sentence.
 
-*Driver.* `repl.rs:236-243` (`is_definition`) and `:1215` (completion),
-`lsp/analysis.rs:698`.
+*Tests, refused.* A subtype of `Res` that names no form, a type with a
+field `r: Res`, one with `r: Res | Int`, one with only `is Immediate`, the
+same as a plain `type`, and `type Box[T: Closable](x: T)` [E0683]; `type
+Holder(r: Res) is Closable` with its `close` [E0669]; a subtype that names
+`Closable` and has no `close` of its own [E0668]; a second form in the
+clause whose functions are missing [E0668]; the two programs of item 2,
+each with a `t.commit()` at the end [E0675; E0679]; the two functions at
+the end of item 3 [E0668].
 
-*Migration.*
-- `std/` and `examples/` declare no resource type. Only the comment at
-  `std/resource.crag:21-22` changes.
-- `tests/spec/ch23/resources.crag:11`.
-- `crates/crag-driver/tests/resources.rs`: the prelude at :53, and :576,
-  :586, :629, :875, :888, :908, :965-968, :1014, :1243, :1333, :1448,
-  :1455-1456, :1558, :1588. The type at :229 stays an opaque type, since
-  its test says that defining `close` makes no resource.
-- `accepted/`: `bounded_by_two_resource_forms`,
-  `fill_borrowing_slot_with_borrowing_function`,
-  `protocol_with_two_consume_functions`.
-- `refused/`: `acquire_two_resource_members`, `bind_let_of_subtype`,
-  `bound_ordinary_form_beside_resource_form`, `declare_solid`,
-  `declare_without_functions`, `fill_borrowing_slot_with_consume_function`,
-  `generic_subtype`, `parent_anonymous_record`, `parent_error`,
-  `parent_plain_type`, `release_borrow_in_consume_function`,
-  `release_borrow_union`. In the two subtype rows, `Sub` also gets its
-  form and its `close`. `declare_not_nominal` becomes the row of E0681.
-- The examples in `crates/crag-diag/diagnostics/E0660–E0680.md`, and any
-  text there that calls for `opaque` or `distinct` on a resource.
-- The range of codes the table covers (E0660..=E0680) and the header of
-  `resources.rs`.
-- `docs/agents/plans/std-store.md` writes `Store` as an opaque type; it
-  becomes `pub resource Store(…)`. That plan's owner changes it.
+*Tests, accepted.* A subtype with its own form and `close`, released by it
+(run); `Box[T]`, two type parameters, also in another order and with other
+names in `close`, and `Guard[T: Closable]`; `Box[Int]` given for `[T:
+Closable]` and released (run); a resource type without fields; two modules
+with a resource of the same name and shape, each released by its own
+`close` (run, §23.2 rule 3; `type_shape`, `crag-hir/src/scope.rs:680`,
+keeps nominal types apart already).
 
-*Tests.* Conformance, `tests/spec/ch23/resources.crag`: the migrated
-program runs as before (§23.2). Syntax tests in `crag-syntax`:
-declaration with and without `pub`, type parameters, fields; `resource` as
-the name of a field, a parameter, a `let` and a function; error recovery.
-Formatter round trip. Rows, refused: `type … is Closable` and `opaque type
-… is Closable` [E0681], `resource` without `is` and with only `Immediate`
-[E0681], `opaque resource` and `distinct resource` [E0682], a subtype that
-names no form [E0681] and one without its functions [E0668], construction
-and a field read from another module [the codes of any opaque type].
-Accepted: two resources of one shape stay two types; a resource with a
-resource parent and its own form. REPL: a `resource` entered at the prompt
-is a definition.
+*From the reverted commit `3ce4fbd`*, with `opaque type` for `resource`:
+the two modules with same-named, same-shaped resources, the resource
+parent, the type parameters, the resource without fields, and the second
+form without functions. Its tests of the grammar, the formatter, E0681 and
+E0682 are not taken over. The planner has no `git` and names these from
+the requester's list; test-author checks their quotes against §23.2 as it
+reads now.
 
-### Step 2a. The marker `Resource` (ruling 20)
+### Step 2a. The marker `Resource` (rulings 20, 28 to 30)
 
-Its own step, between 2 and 3: it needs the declaration of step 2, and
-step 3's rule on `Show` needs the marker.
+Between 2 and 3: step 3's rule on `Show` needs the marker.
 
 *How markers work today.*
 - `hir::Marker` (`hir.rs:781`) lists them, `from_name` resolves the word
@@ -477,10 +501,15 @@ others are open. This is right by §4.2 for every marker.
 - A parameter with the marker alone has no known consume function. An
   `ext x = mk()` of it can only end in E0663, whose message then says to
   bound it by a resource form.
-- `is Resource` and `is not Resource` on a declaration are E0681 (N7). Today
-  any unknown name in an `is` clause is accepted silently (checked:
-  `type Bogus(n: Int) is Nonsense`), so this needs a check of its own in
-  `resource_errors`. The silence about other names is a separate matter.
+- **A resource type as a bound** (ruling 30). `[T: Conn] where T is
+  Resource` takes `Conn` and its subtypes: `type_arguments_of` drops the
+  refusal by `named_bound` (:173) when `T` has the marker. Without it,
+  `[T: Conn]` stays E0676. In the body a borrow of `T` fits `Conn`. `T` has
+  no known consume function, since a subtype may name another form (§23.2
+  rule 2).
+- `is Resource` and `is not Resource` on a declaration are accepted
+  silently today, as any unknown name is (checked). §3.11 forbids them;
+  the code is P2.
 
 *What a type parameter stands for.* One query in `resource.rs`,
 `param_kind`, with three answers that every later step uses:
@@ -495,8 +524,9 @@ others are open. This is right by §4.2 for every marker.
   exemption of `use_with_closure`: a resource, or a type argument that is
   itself an `Either`, given for a `Value` is E0676. So `fn f[T](c: Ext[T])
   { through(c) }` is refused in `f` when `through` returns its `T`.
-- `carries` answers "not known" for an `Either`. For an unmarked `Value`
-  see N1.
+- `carries` answers "not known" for an `Either` and "no" for a `Value`
+  (ruling 28), so `fn bump[T](x: T, f: (T) -> T) -> T { ext n = x … n.use()
+  }` needs no `where` clause.
 - In a body, an `Ext[T]` with an `Either` is treated as a cell that holds
   a resource by the positional check, the holders and the group rule
   (steps 5, 7, 8). Otherwise `fn bg[T](g: Group, c: Ext[T], f: (Ext[T]) ->
@@ -530,8 +560,8 @@ pub fn empty[T](r: Ext[Option[T]]) -> Option[T] where T is not Resource
 *`Ext` is covariant today, a bug.* `relate.rs:150` leaves `Ext` out of the
 invariant types. Checked: an `Ext[Int]` is accepted for `Ext[Int | Str]`,
 and the callee then writes a `Str` into it; for `Ref` the same program is
-E0301. §3.13.3 settles it. `Builtin::Ext` joins the list. Whether a
-resource is an exception is N3.
+E0301. §3.13.3 settles it. `Builtin::Ext` joins the list. Resources are no
+exception (ruling 29): an `Ext[Sub]` does not fit `Ext[Res]`.
 
 *What breaks.* `std/`, `examples/` and `tests/spec/` have no function over
 a generic `Ext[T]` beside the prelude's own. The functions of the test
@@ -547,7 +577,7 @@ The small preludes in `crag-types/tests/infer.rs:54-64` and
 *Files.* `crag-hir`: `hir.rs`. `crag-types`: `marker.rs`, `generic.rs`,
 `resource.rs`, `relate.rs`, `result.rs`, `infer/select.rs`,
 `infer/call.rs`, `infer/resource.rs`. `std/core.crag`. `crag-diag`: E0507,
-E0517, E0676, E0681.
+E0517, E0676.
 
 *Tests.*
 - `infer.rs`: the three lines above give no error; the same pair with a
@@ -558,33 +588,38 @@ E0517, E0676, E0681.
   unmarked `pass[T](c: Ext[T], f: (Ext[T]) -> ())` called with a resource
   and with a plain `ext n = 0`; an unmarked function that calls another;
   one function each for `T is Resource` and `T is not Resource` under one
-  name; `where T is Resource` given a union with a resource member.
+  name; `where T is Resource` given a union with a resource member; `bump`
+  above, called with an `Int` (ruling 28); `pump[T: Res](c: Ext[T]) where T
+  is Resource`, called with a `Res` and a subtype (ruling 30).
 - Refused rows: `c.use(f)`, `c.use()`, `c.update`, `c.swap` and `c.empty()`
   with an unmarked `T` [E0507]; `where T is Resource` given `Int` and
   given `Ext[Res]` [E0507]; `where T is not Resource` given `Res` and
   given `Res | MakeError` [E0507]; an unmarked `T` that also appears as `x:
   T`, as a result, in `List[T]` and in `f: (T) -> ()`, given `Res`
-  [E0676]; an unmarked `T` passed on to such a function [E0676]; `type
-  X(n: Int) is Resource`, `is not Resource`, and `resource … is {
-  Closable, Resource }` [E0681]; an unmarked `Ext[T]` returned [E0603].
+  [E0676]; an unmarked `T` passed on to such a function [E0676]; an
+  unmarked `Ext[T]` returned [E0603]; an `Ext[Sub]` for a parameter
+  `Ext[Res]` [E0301, ruling 29]; an owned `ext x = mk()` of `T: Res` with
+  the marker, never released [E0663].
 - Run: `ext n = 0` with `update`, `use { … }` and `use()` as before
   (§9.3), also in `tests/spec/ch23/resources.crag` beside a resource.
 
 ### Step 3. Rules on types (§23.1 item 2)
 
-- E0683 for `type Sub(..Res)`, `type Box(r: Res)`, `(r: Res)`,
-  `List[Res]`, `Ref[Res]`, `Lazy[Res]`, wherever the type is written or
-  inferred. An inferred one is reported only when nothing else is reported
-  at that expression, so `[p]` stays E0661 alone. `Ext[Res]` and function
-  types stay allowed. For a named type, the message says to declare it
-  with `resource` and names the field (§23.5.4).
+- E0683 beyond declarations, which step 2 covers: `(r: Res)`, `List[Res]`,
+  `Ref[Res]`, `Lazy[Res]` and `Phantom[Res]` of a declared value type,
+  wherever the type is written or inferred. An inferred one is reported
+  only when nothing else is reported at that expression, so `[p]` stays
+  E0661 alone. `Ext[Res]` and function types stay allowed.
+- A resource type takes a resource argument where its parameter is one:
+  `Guard[Res]` for `Guard[T: Closable]`. For an unmarked `T` it is E0676
+  (P3), also in a written type, where type arguments are not checked
+  today.
 - A union with a resource member follows the rules of a resource type
   everywhere. `resource_members` does this for most queries; the step goes
   through those that test the plain type only.
-- **Aliases** (ruling 23). `type Opened = File | OpenError` is neither
-  E0681 nor E0683, and neither is `type F = File`. E0681 asks for a
-  resource form in the `is` clause, and E0683 looks at parents, fields and
-  type arguments, not at the target of an alias. A generic alias is judged
+- **Aliases** (ruling 23). `type Opened = File | OpenError` is no error,
+  and neither is `type F = File`: E0683 looks at parents, fields and type
+  arguments, not at the target of an alias. A generic alias is judged
   by what it stands for: `type Or[T] = T | OpenError` given `File` is
   allowed, `type Many[T] = List[T]` given `File` is E0683.
 - **`Show`** (ruling 21). `show(h)`, `h.show()` and `"{h}"` on a borrow are
@@ -597,9 +632,9 @@ E0517, E0676, E0681.
   (`show(r: Res)`, or a generic one of kind `Resource`). A caller's own
   `fn show[U](x: U)` would get the borrow as a plain value, the hole that
   ruling 13 closed. It is E0676.
-- As for every opaque type, the derived `show` is not available outside
+- As for every `opaque` type, the derived `show` is not available outside
   the module of the resource (`derive.rs:288`). A resource that others
-  show defines its own `show`.
+  show defines its own `show`. A `distinct` one is shown everywhere.
 - **`Hash`** joins `Eq` and `Ordered` in `derive.rs:259` (ruling 21).
   `h.hash()` is E0303, as `==` is. A `hash(r: Res)` that the module
   defines itself is an ordinary borrowing function, but `[T: Hash]` takes
@@ -673,18 +708,22 @@ new edge. *Tests:* none are added; every existing one passes unchanged.
 - **One mistake, one error** (ruling 25). `release` (:1393) changes the
   state only for a release under a handler; after E0665 and E0670 the
   binding stays live, and E0663 follows. Now every refused release of a
-  binding changes it. The plan sets `State::Unknown`, which reports
-  nothing more about that binding: no E0663, no E0667 where paths join, no
-  E0664 for a later use or release. The text can also be read as setting
-  `Released`; that is N2.
+  binding sets `State::Unknown`, which reports nothing more about that
+  binding: no E0663, no E0667 where paths join, no E0664 for a later use
+  or release.
+- **`atomic` and update closures.** A release refused there is E0665
+  alone. The effect walk reports E0601 at the same call today; it is
+  dropped where the release walk refuses that call. Every other use there
+  stays E0601, and so does a release of a resource bound in the block
+  itself.
 - A refused release of a *borrow* (E0666) settles nothing: the call names
   the borrow and not the binding, and the owner still releases.
 - **Both arms** (ruling 26). `join` (:879) already lists the arms that
   release and those that do not; the test asserts both.
 - *Tests, one error:* each refused release below exactly once and without
-  a release by the owner, the program of the question among them, `for i
-  in 1..3 { r.close() }` [E0670]; a refused release in one arm of an `if`
-  [no E0667].
+  a release by the owner, and once with a correct one after it, the
+  program of the question among them, `for i in 1..3 { r.close() }`
+  [E0670]; a refused release in one arm of an `if` [no E0667].
 - *Tests, ruling 24:* a resource bound in a trap handler, with a `return`
   before its release [E0663], the program of the question; the same with
   the release [accepted].
@@ -763,58 +802,97 @@ new edge. *Tests:* none are added; every existing one passes unchanged.
 - *Files:* `crag-types/src/result.rs:1266-1483`,
   `crag-driver/src/diagnostics.rs`.
 
+### Step 10. Resource types in the language server (ruling 27, §20.8.6)
+
+*Today* (`crates/crag-driver/src/lsp/`; there is no crate of its own).
+`initialize` (`server.rs:287-301`) offers hover, definition, references,
+highlights, rename, completion, formatting and document symbols. **There
+are no inlay hints and no semantic tokens**, for anything. Hover
+(`analysis.rs:497`) shows a type's declaration and comment, but no
+markers.
+
+- *Hover.* On the name of a resource type: a line with the marker and the
+  consume functions, as "`Resource`, ended by `close`". The built-in
+  editor uses the same function (`ui/state/editor.rs:202`) and gets it
+  too.
+- *Hint.* `textDocument/inlayHint`, new: `Resource` after the name in the
+  declaration. The other hints of §20.8.6 are not part of this.
+- *Semantic tokens.* `textDocument/semanticTokens/full`, new, with the
+  token type `type` and the modifier `resource`, for type names only, in
+  declarations, signatures and bodies. `references` (`analysis.rs:286`,
+  the types at :382) shows how to find them. The editor colours the rest
+  as before.
+- *API.* `crag-types` exports `consume_functions` (`resource.rs:334`)
+  beside `resource_type`.
+- *Tests* in `crates/crag-driver/tests/lsp.rs`: the three requests on a
+  module with a resource and a value type, the resource also imported from
+  another module; the capabilities; no hint and no modifier for the value
+  type, nor for one that only defines `close`.
+
+*Milestone.* The language server is M5, and the codebase map calls M0 to
+M7 done, so the general hints and tokens of §20.8.6 are open there or
+later. The Implementation Plan was not readable for this update. The Store
+(M8) needs none of this step, so it should not hold up M8 (P5).
+
 ### Beside the steps: `spec.md`
 
-Done: `crates/crag-knowledge/knowledge/spec.md` was exported again on
-2026-12-25. If an answer to N1 to N8 changes the text, it is exported once
-more, as a commit of its own. `crag-driver/tests/mcp.rs`,
+`crates/crag-knowledge/knowledge/spec.md` is current. If an answer to P1
+to P6 changes the text, it is exported once more, as a commit of its own.
+`crag-driver/tests/mcp.rs`,
 `diagnostic_codes.rs` and the unit tests of `crag-knowledge` read it.
 
 ## Changed test expectations
 
-Rows are in `crates/crag-driver/tests/resources/refused/`. The migration
-to `resource` (step 2) is not repeated here; it changes programs, and of
-the codes only that of `declare_not_nominal` (E0669 to E0681).
+Rows are in `crates/crag-driver/tests/resources/refused/`. No program is
+migrated: all of them write `opaque type`, and `declare_not_nominal` keeps
+E0669.
+
+**Ruling 27**, step 2. A subtype names its own form.
+
+| Where | Today | Then |
+|---|---|---|
+| `bind_let_of_subtype` | E0660 | E0660; `Sub` gets `is Closable` and its `close`, else it is E0683 |
+| `generic_subtype` | E0676 | E0676; the same change |
+| `resources.rs:869`, a subtype under `let` | contains E0660 | the same change; the comment cites §23.1 item 2 in place of ruling 4 |
+| `resources.rs:1434`, parent cycles | any error | unchanged |
+| `of_chapter_23`, `OTHER_CODES` (:1661, :1669) | to E0680; five codes | to E0686; E0301 and E0507 join (step 2a) |
 
 **Ruling 25**, step 6. These rows release a second time in the owner's
-scope, which the old text asked for. Column A is the plan (`Unknown`),
-column B the other reading of N2 (`Released`).
+scope, which the old text asked for.
 
-| Row | Today | A | B, program unchanged |
-|---|---|---|---|
-| `release_in_closure` | E0665 | E0665 | E0665, E0664 |
-| `release_in_called_closure` | E0665 | E0665 | E0665, E0664 |
-| `release_in_group_task` | E0665 | E0665 | E0665, E0664 |
-| `release_in_loop` | E0670 | E0670 | E0670, E0664 |
-| `release_in_atomic_block` | E0665, E0601 | the same, or E0665 (N8) | with E0664 |
-| `release_in_update_closure` | E0665, E0601 | the same, or E0665 (N8) | with E0664 |
+| Row | Today | Then |
+|---|---|---|
+| `release_in_closure`, `release_in_called_closure`, `release_in_group_task` | E0665 | E0665 |
+| `release_in_loop` | E0670 | E0670 |
+| `release_in_atomic_block`, `release_in_update_closure` | E0665, E0601 | E0665 |
 
-In A no code changes. In both, the comments that say why the owner
-releases again are out of date, and each row gets a twin without that
-release. The twin gives E0663 as well today, and only the code of column A
-afterwards.
+The comments that say why the owner releases again are out of date, and
+each row gets a twin without that release. The twin gives E0663 as well
+today, and only the code of the last column afterwards.
+`effect_atomic_block` is a use, not a release, and keeps E0601.
 
 | Test in `resources.rs` | Change |
 |---|---|
 | :481, a release in a loop | reports E0670 and E0663 today, and asserts only that E0670 is there. Becomes "exactly E0670" |
-| :491, a release outside the owner's scope (four programs) | the same with E0665 and E0663. Becomes "exactly E0665", for `atomic` and `update` as N8 says |
+| :491, a release outside the owner's scope (four programs) | the same with E0665 and E0663, and E0601 for `atomic` and `update`. Becomes "exactly E0665" for all four |
 | :430, a release on one arm only | asserts `else`. Asserts both arms (ruling 26) |
 
 The rows and tests about handlers (`handler_*`, :1347) keep E0664: there
 the refused release counts already.
 
-**Ruling 20**, step 2a.
+**Rulings 20 and 28 to 30**, step 2a.
 
 | Where | Today | Then |
 |---|---|---|
-| `generic_cell_handed_out` | E0676 | E0676 with the recommendation of N1, else E0676 and E0507 |
+| `generic_cell_handed_out` | E0676 | E0676 alone: `T` is also the result, so it counts as `not Resource` and `use(c)` is fine (ruling 28) |
+| `bound_named_type`, `[T: Res]` without the marker | E0676 | E0676; the comment cites §23.1 item 2 in place of ruling 11 |
 | `resources.rs:736` | contains E0676 | unchanged, comment cites the new text |
 | E0676, failing example | reports E0676 | no longer an error, replaced |
 
 The other `generic_*` and `bound_*` rows keep E0676. Their `T` is the type
 of a value parameter, a result or a closure's parameter, or has an
-ordinary or named bound (for `bound_named_type` see N5). Comments that
-quote ruling 1 or 11 cite §23.1 item 2 instead.
+ordinary bound. Comments that quote ruling 1 or 11 cite §23.1 item 2
+instead.
 
 **Ruling 22**: no row binds or returns a subtype as its parent, so none
 changes. **Ruling 21**: none asks for `Hash`; `bound_form_as_parameter_type`
@@ -832,17 +910,15 @@ changes. **Ruling 21**: none asks for `Hash`; `bound_form_as_parameter_type`
 ## Files to touch
 
 Per step above. Crates: `crag-abi` (a doc comment), `crag-diag` (entries),
-`crag-runtime`, `crag-syntax`, `crag-fmt`, `crag-hir`, `crag-types`,
-`crag-driver`; `std/core.crag` (step 2a) and `std/resource.crag` (a
-comment). `crag-mir` and
+`crag-runtime`, `crag-hir` (the marker), `crag-types`, `crag-driver`;
+`std/core.crag` (step 2a). `crag-syntax`, `crag-fmt`, `crag-mir` and
 `crag-backend` are not expected to change. **No new crate and no new
 edge** in `xtask/layers.toml`.
 
 ## Existing code to reuse
 
-- `Parser::at_word` (`crag-syntax/src/parser.rs:161`), `form_fn`
-  (`grammar/mod.rs:355`), and the "last identifier is the name" rule of
-  `crag-hir/src/items.rs:349`.
+- `generic::bind` (`generic.rs:1275`) and `handler::fit` (`handler.rs:409`)
+  for generic consume functions; `handler::declaring` (:402).
 - `resource_members`, `contains_resource`, `consume_functions`,
   `declared_forms`, `fills_own` in `crag-types/src/resource.rs:73-552`.
 - `join`, `exit`, `leave`, `reached`, `rehearse` in the same file, and
@@ -857,13 +933,10 @@ edge** in `xtask/layers.toml`.
 
 ## New public APIs
 
-- `crag_syntax`: the node kind `ResourceDecl`.
-- `crag_hir::TypeDecl::resource: bool`: "Whether it is declared with
-  `resource` (§23.2); it is then opaque as well."
-- `crag_hir::LowerError::ResourceModifier { modifier, range }`.
 - `crag_hir::Marker::Resource`: "A resource type, or a union with one
   (§3.11). Inferred, never declared."
-- `crag_diag`: six constants, from the entries E0681 to E0686.
+- `crag_diag`: four constants, from the entries E0683 to E0686.
+- `crag_types::consume_functions`, public for step 10.
 - Inside `crag-types` only (`pub(crate)`): `ParamKind { Value, Resource,
   Either }` and `param_kind(db, program, owner, index)`, "What a type
   parameter stands for (§23.1 item 2)"; `Place`, the positions of §23.1
@@ -873,8 +946,8 @@ edge** in `xtask/layers.toml`.
 
 The implementer logs in `docs/agents/decisions.md`: the barrier model, the
 group rule, the codes, the ownership of inherited handlers, the three
-kinds of type parameter, E0661 for ruling 22 and E0681 for a written
-`is Resource`.
+kinds of type parameter, E0661 for ruling 22, and that a type has only its
+own forms (step 2 item 2).
 
 ## Tests to add
 
@@ -888,8 +961,31 @@ verify with your own `target/debug/crag`.
 
 - `using` (§23.4), and with it the third position in flight.
 - §23.5: containers, derived `close`, and resource fields as owned
-  bindings. A `resource` with a resource field can be declared, but not
-  constructed until moves exist.
+  bindings. A type with a resource field can be declared with a form and a
+  written `close`, but not constructed until moves exist. The `Logger` of
+  §23.5.4, which defines no `close`, stays E0668 until `close` is derived.
+- **Opacity (§3.9), a separate task.** It is enforced for no `opaque`
+  type: another module can construct one and read its fields (reported by
+  the test author; as read, no check in `infer` asks for the module).
+  §3.9: "`opaque` hides the whole type (its fields and constructor)
+  outside its module." It needs
+  - a code of its own; E0411 is free, beside E0401 NoField;
+  - a variant of `relate::fields_of` (`relate.rs:280`) that takes the
+    asking module and gives nothing for an `opaque` type of another one,
+    as `derive.rs:283-288` does for derived forms. MIR and backend keep
+    `fields_of`;
+  - that variant wherever source names fields: `construct`
+    (`infer/construct.rs:27`), `field_ty` (:752), spreads and updates
+    (:341-564), patterns (`infer/pattern.rs:65`, `case.rs:339`), a record
+    built from the last arguments (`infer/call.rs:757`), the fit to an
+    open record (`relate.rs:198`), and completion (`lsp/analysis.rs:614`).
+
+  Until then a caller could read the handle out of a resource such as
+  `Store` and build a second one on it.
+- **Bounds of a type declaration where the type is written.** For `type
+  R[T: Closable](n: Int)` a parameter of type `R[Int]` is accepted
+  (checked); only a construction is checked. A separate fault, for every
+  bound and marker.
 - Moves of an owned binding (Q8).
 - The I/O types of §15.7, and `Store`, which has its own plan.
 - `:resources`, `:close` and session bindings at the REPL.
@@ -914,78 +1010,72 @@ verify with your own `target/debug/crag`.
 | Q11 Which refused releases count | All: one mistake, one error | 25 | 6 |
 | Q12 Which arm the message names | Both | 26 | 6, 9 |
 | Q13 Showing the owned binding | An error [E0684]; the way out is `use` | as recommended, not separately confirmed | 5 |
+| N1 Access to an `ext` where `T` is a value type anyway | Counts as `not Resource` | 28 | 2a |
+| N2 The owner's release after a refused one | No further report | read from 25 | 6 |
+| N3 `Ext[Sub]` for `Ext[Res]` | Does not fit | 29 | 2a |
+| N4 The marker required by a generic type | A type with a resource field names a form; the rest is P3 | 27 | 2 |
+| N5 A resource type as a bound | Beside `where T is Resource` | 30 | 2a |
+| N7 Code for a written `is Resource` | Fell away with E0681; the rest is P2 | – | 2a |
+| N8 Release in `atomic` or an update closure | E0665 alone | read from 25 | 6 |
 
 ### New
 
 From the updated text. Each has a recommendation; none is decided here.
 Until an answer comes, the rows a question names are left out.
 
-**N1. Access to an `ext` in a function whose `T` is a value type anyway.**
-`fn f[T](x: T) -> T { ext n = x; n.use() }` says nothing about the marker.
-§23.1 item 2: such a `T` "stands for value types only". §4.2: "a marker
-they neither require nor exclude is not known, and a requirement on it is
-not met", and §9.6: "A generic function that says neither can therefore
-take the binding and pass it on, but not access it." By the first, `T is
-not Resource` holds; by the other two, `n.use()` is E0507. *Recommend:* it
-holds, because the signature already excludes resources; §4.2 would get
-half a sentence. Only an unmarked `T` that appears just in `Ext[T]` is
-"not known". Otherwise correct generic code that has no resource in sight
-must name the marker. Rows: `generic_cell_handed_out` [E0676, or E0676 and
-E0507], and the program above.
+**P1. The code for a type that holds a resource and names no form.**
+§23.1 item 2 opens with "A type is a resource type when it names a
+resource form […]; every other type is a value type", and later says "A
+type with a resource as a parent or field is itself a resource type and
+must name a form". So `opaque type Holder(r: Res)` is a value type by the
+first sentence and a resource type by the second, and §23.7 lists it
+twice, under "parent, field or type argument of a value type" and under "A
+type with a resource field or parent that names no resource form".
+*Recommend:* one code, E0683, as the plan has it, and drop "parent, field
+or" from the first bullet of §23.7. The alternative is a code of its own,
+E0687, for the second bullet; E0683 then keeps anonymous records and type
+arguments. Rows: the E0683 rows of step 2.
 
-**N2. A later release by the owner after a refused one.** §23.3.4 rule 4:
-"A refused consume call or move, whichever rule refuses it, still counts
-as the release for further checking, so one mistake gives one error." Rule
-2: "After a consume call the binding is dead, and any later use is a
-compile error." Taken literally, a correct `r.close()` after a refused one
-is E0664, a second error for one mistake. *Recommend:* after a refused
-release the compiler reports nothing more about that binding. Rows: the
-six in the first table of "Changed test expectations", with both results.
+**P2. A written `is Resource`.** §3.11: "Always inferred and never written
+in the `is` clause of a declaration". Its code went with E0681 (N7), but
+the sentence is still there, and today the compiler accepts `is Resource`
+and `is not Resource` silently, like any unknown name. The second reads
+like a promise that nothing keeps. *Recommend:* a new code, E0687 (E0688
+if P1 takes that one), for both, in step 2a. Rows: `type X(n: Int) is
+Resource`, the same with `is not Resource`, and `opaque type … is {
+Closable, Resource }`.
 
-**N3. `Ext[Sub]` for a parameter `Ext[Res]`.** §3.13.3: "Ref types are
-invariant." §23.2 rule 3: "A borrow of it may be given where a parent is
-expected, but an owned resource keeps its exact type". The binding itself
-is neither a borrow nor bound again. *Recommend:* no exception,
-`Ext[Sub]` does not fit. The way out is `[T: Closable]` or a borrowing
-parameter `Res`. Row: that call [E0301, as for `Ref`].
+**P3. Type parameters of a type declaration.** Two parts.
+- §23.1 item 2: "As a type argument only `Ext[T]`, function types and
+  other resource types take one", but an unmarked `T` "stands for value
+  types only". For `opaque type Holder[T](x: T) is Closable`, `Holder[Res]`
+  is allowed by the first and refused by the second. *Recommend:* the
+  second holds [E0676]; a resource type asks for its resource, as
+  `Pool[T: Closable]` does.
+- `type Phantom[T](n: Int) where T is Resource` has no field of type `T`,
+  so it need not name a form, and as a value type takes no resource
+  argument: nothing can be given for `T`. Ruling 27 answers N4 only where
+  a field holds the `T`. *Recommend:* no error at the declaration, since
+  no sentence refuses it; each use is E0683 or E0507.
 
-**N4. The marker required by a generic type.** §4.2 lets a type have
-`where` requirements, and §23.1 item 2 says that no value type has a
-resource type "as a parent, field or type argument". So nothing can be
-given for the `T` of `type Box[T](x: T) where T is Resource`. The item
-also speaks of a "signature", which a type declaration does not have.
-*Recommend:* `where T is Resource` and a resource form as a bound are
-allowed on a `resource` only, as `Pool[T: Closable]` (§23.5.3), and are
-E0683 on a `type`. An unmarked `T` of any type declaration stands for
-value types only, `Ext` itself excepted. Rows: one of each.
+Rows: `Holder[Res]`; `Phantom[Res]` and `Phantom[Int]`.
 
-**N5. A named resource type as a bound.** §4.2: "`[S: Shape]` admits
-`Shape` and every type that spreads it". §23.1 item 2 lets a parameter
-take a resource only "by `where T is Resource` or by a resource form as
-its bound". *Recommend:* `[T: Res]` alone stays E0676, and `[T: Res] where
-T is Resource` is allowed, which loosens ruling 11 ("resource forms
-only"). Rows: `bound_named_type` stays; the second form is new.
+**P4. `typeInfo[Res]`** (was N6). §18.4: "`typeInfo[T]` is a `Solid`
+descriptor of `T`: its name, […] markers, conditions". By §23.1 item 2 its
+`T` stands for value types only, so the marker `Resource` could never show
+in a descriptor. *Recommend:* allow it, as it receives no value of `T`,
+and say so in §18.4. `typeInfo` is not implemented, so this blocks
+nothing.
 
-**N6. `typeInfo[Res]`.** §18.4: "`typeInfo[T]` is a `Solid` descriptor of
-`T`: its name, […] markers, conditions". By §23.1 item 2 its `T` would
-stand for value types only, so the marker `Resource` could never show in a
-descriptor. *Recommend:* allow it, as it receives no value of `T`, and say
-so in §18.4. `typeInfo` is not implemented, so this blocks nothing.
+**P5. When step 10 is built.** It needs two requests that the language
+server lacks altogether. *Recommend:* the hover line with this plan, after
+step 2a; hint and tokens together with the general inlay hints and
+semantic tokens of §20.8.6, in whichever milestone holds them, so that the
+token types are chosen once.
 
-**N7. The code for a written `is Resource`.** §3.11: "Always inferred and
-never written in the `is` clause of a declaration". No code was approved
-for it. The plan puts it under E0681, whose approved meaning is narrower.
-*Recommend:* confirm. The alternative is a code of its own, E0687. Rows:
-the three with `is Resource` and `is not Resource` in step 2a.
-
-**N8. A release in `atomic` or an update closure.** §23.6: "A resource
-cannot be used in an `is Pure` function, an `atomic` block or an update
-closure" [E0601]; §23.3.4 rule 4 refuses the release there as well
-[E0665], and ends "so one mistake gives one error". Today both are
-reported. *Recommend:* only E0665 for a release; E0601 stays for every
-other use. Rows: `release_in_atomic_block`, `release_in_update_closure`,
-and two programs of `resources.rs:491`.
-
-Wording only, no question: §23.6 still says "the opaque type that wraps
-one declares the form, as `Db` above does". It should say "the resource
-type".
+**P6. An alias of a union with a resource member in the editor.** By
+§3.11 such a union carries `Resource`; §20.8.6 speaks of "A type that is a
+resource" and "the name of a resource type". *Recommend:* `type Opened =
+File | OpenError` gets the hint, the modifier and the hover line too,
+since a reader has to treat its values as resources. Rows: that alias in
+the tests of step 10.
