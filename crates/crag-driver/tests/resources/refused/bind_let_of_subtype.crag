@@ -1,13 +1,10 @@
-// §23.1 item 3: "So a let, var or ref binding of a resource type is a compile
-// error". §23.2 rule 3: "Its parents, if any, are resource types".
+// Ruling 4: "A type whose parent is a resource type is a resource type, with
+// its parent's resource forms." §23.1 item 1: "A let, var or ref binding of a
+// resource type is a compile error".
 // One statement, one error (decision "How resource forms are built", item 5:
 // "a let, var or ref of a resource type reports E0660 and no E0662 for its
 // value"). [E0660]
-resource Sub(..Res, m: Int) is Closable
-
-fn close(s: Sub) -> () | CloseError {
-  ()
-}
+resource Sub(..Res, m: Int)
 
 fn sub() -> Sub {
   Sub(n: 1, m: 2)

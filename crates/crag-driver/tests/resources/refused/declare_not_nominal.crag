@@ -1,0 +1,7 @@
+// §23.2 rule 3: "A type that declares a resource form ... must be opaque or
+// distinct". [E0669]
+type Loose(n: Int) is Closable
+
+fn close(l: Loose) -> () | CloseError {
+  ()
+}

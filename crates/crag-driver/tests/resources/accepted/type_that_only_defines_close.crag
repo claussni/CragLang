@@ -1,6 +1,6 @@
-// §23.2 rule 2: "Defining the functions of a form is not enough, so a type that
-// happens to have a function named close does not become a resource." §23.1
-// item 6: "Value types are unchanged."
+// §23.2 rule 2: "A type fits it only by declaring it with is; defining the
+// functions is not enough." §23.1 item 4: "Types that do not opt in are
+// unchanged."
 type Plain(n: Int)
 
 fn close(p: Plain) -> () | CloseError {

@@ -1,2 +1,3 @@
-// §23.2 rule 3: "Its module defines every function of its forms". [E0668]
+// §23.2 rule 3: "A type that declares a resource form must define every
+// function of the form in its own module". [E0668]
 resource Unclosed(n: Int) is Closable

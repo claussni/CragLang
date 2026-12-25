@@ -1,4 +1,0 @@
-// §23.2 rule 3: "Its module defines every function of its forms". The `close`
-// of the parent `Res` is not the one of `Sub`: it "would leave the rest
-// unreleased". [E0668]
-resource Sub(..Res, m: Int) is Closable
