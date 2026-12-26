@@ -28,8 +28,10 @@
 //!
 //! Not built yet: frame tables and typed virtual registers. Every value is
 //! one machine word; `LirFunction::tracked` names the registers that hold
-//! owned values and appear in stack maps.
+//! owned values and appear in stack maps. Those that live across a call
+//! have a slot of their own in the frame (see `homes`).
 
+mod homes;
 mod lir;
 mod lower;
 

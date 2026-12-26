@@ -249,14 +249,17 @@ impl Signals {
         self.hidden.truncate(hidden);
     }
 
-    /// How many handlers code no deeper than `depth` registered.
-    pub(crate) fn registered_by(&self, depth: usize) -> usize {
-        self.handlers.partition_point(|h| h.depth <= depth)
+    /// How many handlers there are up to those that code no deeper than
+    /// `depth` registered, at least `floor`: the first ones, which are not
+    /// those of the code that runs. The others are sorted by depth.
+    pub(crate) fn registered_by(&self, floor: usize, depth: usize) -> usize {
+        floor + self.handlers[floor..].partition_point(|h| h.depth <= depth)
     }
 
-    /// How many ranges code no deeper than `depth` hid.
-    pub(crate) fn hidden_by(&self, depth: usize) -> usize {
-        self.hidden.partition_point(|h| h.depth <= depth)
+    /// How many ranges there are up to those that code no deeper than
+    /// `depth` hid, at least `floor`, as in `registered_by`.
+    pub(crate) fn hidden_by(&self, floor: usize, depth: usize) -> usize {
+        floor + self.hidden[floor..].partition_point(|h| h.depth <= depth)
     }
 
     /// The environment of the handler at `k`, or null.

@@ -49,9 +49,13 @@ table! {
         ///
         /// Called where a check fails, after the frame has handed over what it
         /// holds (`Leave`); it never returns. It takes what the frames below
-        /// hold, as their stack maps list it, and ends the fiber
-        /// (Implementation Plan §11.4.14). The functions from here on have the C calling convention,
-        /// take the task context first, and run on the system stack.
+        /// hold, as their stack maps list it, up to the first whose call has a
+        /// trap handler, and goes on there, where `Unwound` gives up what was
+        /// taken; without such a frame it ends the fiber, and the worker gives
+        /// it up (Implementation Plan §11.4.14).
+        ///
+        /// The functions from here on have the C calling convention, take the
+        /// task context first, and run on the system stack.
         Trap = 2 => "rt_trap",
 
         /// `rt_alloc(ctx: *mut TaskContext, size: u64, type_index: u64) -> *mut u8`.
@@ -906,14 +910,16 @@ table! {
         /// it enforces, or 1, those it sends under.
         BudgetOp = 117 => "rt_budget_op",
 
-        /// `rt_leave(ctx, ptr)`.
+        /// `rt_leave(ctx)`.
         ///
         /// Hands over a reference to a box that the calling frame holds, right
         /// before the frame traps or where a trap or a transaction's rerun
-        /// landed in it. The runtime gives it up in its turn, of one frame's
-        /// the last first: signal handlers
+        /// landed in it. The runtime gives it up in its turn: signal handlers
         /// stay active until every value created under them is gone
-        /// (Specification §11.3), and so do their environments.
+        /// (Specification §11.3), and so do their environments. The stack map
+        /// of the call lists one slot, which holds the reference and, as
+        /// `StackMap::slots` says, tells its turn among the frame's values, in
+        /// whatever order they are handed over.
         Leave = 118 => "rt_leave",
 
         /// `rt_unwound(ctx, mark) -> (ptr, code)`.

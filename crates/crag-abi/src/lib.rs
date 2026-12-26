@@ -772,6 +772,11 @@ pub struct StackMap {
     /// is the return address found on the stack.
     pub return_offset: u32,
     /// Offsets of the slots from the frame's stack pointer at the call.
+    ///
+    /// Each holds a reference of its own, also when two hold the same box. A
+    /// frame's slots lie in the order in which its values were created, the
+    /// first one lowest, so that the runtime can give the values of a frame
+    /// that is left up in the reverse order (Specification §13.1).
     pub slots: Vec<u32>,
 }
 

@@ -25,12 +25,13 @@
 //! the record and its release move up to where they keep the most fields:
 //! within a block, past code that uses neither them nor the record, and
 //! from a block to the block that dominates it, when no code between uses
-//! them and the paths from there that leave release the record, which
-//! they then need not. An update of a part of a record whose old version
-//! dies, `Account(..a, items: a.items.append(x))` or with a call in place
-//! of `append`, therefore finds the part held once, after the record's
-//! other fields are read, and the runtime updates it in place
-//! (Specification §13.4).
+//! them and the paths from there that leave give up the record, by
+//! releasing it or leaving it to a trap, which they then need not. An
+//! update of a part of a record whose old version dies,
+//! `Account(..a, items: a.items.append(x))` or with a call in place of
+//! `append`, therefore finds the part held once, after the record's other
+//! fields are read, and the runtime updates it in place (Specification
+//! §13.4).
 //!
 //! Moved past code with effects, a release could run a dispose handler
 //! earlier than it would have. It moves only past code without effects,
@@ -40,8 +41,9 @@
 //! The box itself is kept for the record built later that every path from
 //! the reclaim reaches or leaves the code by, through blocks that only
 //! those paths enter, so that the record is built in its memory; the paths
-//! that leave free it. Code generation keeps a box only for a record of
-//! its size, and a trap between the two frees it, empty.
+//! that leave free it, or leave it to the trap they end in. Code
+//! generation keeps a box only for a record of its size, and a trap in a
+//! call between the two frees it, empty.
 
 use std::collections::HashSet;
 
@@ -335,7 +337,7 @@ fn lift<'db>(
         let block = &body.blocks[c];
         for st in &block.statements {
             match st {
-                Statement::Release(l) if *l == local => {}
+                Statement::Release(l) | Statement::Leave(l) if *l == local => {}
                 _ if watches(st) => return false,
                 _ => effects |= !pure(st),
             }
@@ -362,7 +364,8 @@ fn lift<'db>(
     strip(&mut body.blocks[s].statements, local);
     for &c in &region {
         let statements = &mut body.blocks[c].statements;
-        statements.retain(|st| *st != Statement::Release(local));
+        let given_up = [Statement::Release(local), Statement::Leave(local)];
+        statements.retain(|st| !given_up.contains(st));
         strip(statements, local);
     }
     true

@@ -35,9 +35,7 @@ use crag_hir::Program;
 
 use crate::borrow::borrowable;
 use crate::ir::{BlockId, Local, MirBody, Operand, Place, Rvalue, Statement, Terminator};
-use crate::liveness::{
-    Lent, Liveness, LocalSet, compute_liveness, statement_uses, terminator_uses,
-};
+use crate::liveness::{Lent, Liveness, LocalSet, compute_liveness, statement_uses};
 
 /// A part read out of a value: where it is read, the locals that hold it,
 /// the part first and then its copies, and the local it is read out of.
@@ -306,7 +304,7 @@ fn only_read<'db>(body: &MirBody<'db>, live: &Liveness<'db>, part: &Part) -> boo
                 return false;
             }
         }
-        let uses = terminator_uses(body, &live.holds, &live.lent, &block.terminator);
+        let uses = live.terminator_uses(body, b);
         if uses.consumed.iter().any(|l| part.locals.contains(l)) {
             return false;
         }
@@ -355,7 +353,7 @@ fn outlived<'db>(body: &MirBody<'db>, live: &Liveness<'db>, part: &Part) -> bool
         if alive.is_empty() {
             continue;
         }
-        let uses = terminator_uses(body, &live.holds, &live.lent, &block.terminator);
+        let uses = live.terminator_uses(body, b);
         let defines = matches!(
             &block.terminator,
             Terminator::Call { dst, .. } | Terminator::CallValue { dst, .. } if *dst == source

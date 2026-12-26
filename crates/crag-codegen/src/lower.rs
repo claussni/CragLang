@@ -31,17 +31,18 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::types::{F64, I64};
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, BlockArg, ExceptionTableData, ExceptionTableItem, ExceptionTag,
+    self, AbiParam, AtomicRmwOp, BlockArg, ExceptionTableData, ExceptionTableItem, ExceptionTag,
     ExtFuncData, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, InstBuilder,
-    MemFlagsData, Signature, SourceLoc, StackSlotData, StackSlotKind, TrapCode, UserExternalName,
-    UserFuncName, Value,
+    MemFlagsData, Signature, SourceLoc, StackSlot, StackSlotData, StackSlotKind, TrapCode,
+    UserExternalName, UserFuncName, UserStackMapEntry, Value,
 };
 use cranelift_codegen::isa::{self, CallConv, OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedMachExceptionHandler, FinalizedRelocTarget};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
-use crate::lir::{BinOp, CallTarget, Cond, Inst, LirFunction, OverflowOp, Term, UnOp};
+use crate::homes::Homes;
+use crate::lir::{BinOp, CallTarget, Cond, Inst, LirFunction, OverflowOp, Term, UnOp, VReg};
 use crate::{
     CallHandler, CodeObject, CodegenError, CodegenSettings, FuncId, OptLevel, Reloc, RelocKind,
     RelocTarget, SlotKey, StackCheck, StackMap,
@@ -725,23 +726,34 @@ fn build_body(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let ctx = b.block_params(entry)[0];
-    let vars: Vec<Variable> = (0..lir.vregs).map(|_| b.declare_var(I64)).collect();
-    // Before any definition: Cranelift then keeps these values in stack
-    // slots across every call and reports the slots in stack maps.
-    for reg in &lir.tracked {
-        b.declare_var_needs_stack_map(vars[reg.0 as usize]);
+    let homes = Homes::of(lir);
+    let regs = Regs::new(&mut b, lir, &homes);
+    for i in 0..lir.params {
+        let param = b.block_params(entry)[i as usize + 1];
+        regs.set(&mut b, VReg(i), param);
     }
-    for (i, &var) in vars.iter().enumerate().take(lir.params as usize) {
-        let param = b.block_params(entry)[i + 1];
-        b.def_var(var, param);
+    // What holds a value on some of the paths only holds none here.
+    let at_entry = homes.at_entry();
+    if let Some(first) = at_entry.iter().position(|r| r.0 >= lir.params) {
+        let zero = b.ins().iconst(I64, 0);
+        for &reg in &at_entry[first..] {
+            regs.set(&mut b, reg, zero);
+        }
     }
 
-    emit_stack_check(&mut b, &mut imports, ctx, 0);
-    if metered {
-        emit_fuel_check(&mut b, &mut imports, ctx);
-    }
-    if let Some(func) = profile {
-        emit_count(&mut b, &mut imports, func, PROFILE_CALLS_OFFSET);
+    let enter = |b: &mut FunctionBuilder, imports: &mut Imports| {
+        let checks = b.func.dfg.num_insts();
+        emit_stack_check(b, imports, ctx, 0);
+        if metered {
+            emit_fuel_check(b, imports, ctx);
+        }
+        if let Some(func) = profile {
+            emit_count(b, imports, func, PROFILE_CALLS_OFFSET);
+        }
+        regs.map_calls(b, checks, &homes.at_checks());
+    };
+    if homes.lead() == 0 {
+        enter(&mut b, &mut imports);
     }
 
     // The side-stack mark: both fields as they were on entry. Storing them
@@ -767,20 +779,26 @@ fn build_body(
     let blocks: Vec<_> = lir.blocks.iter().map(|_| b.create_block()).collect();
     b.ins().jump(blocks[0], &[]);
 
-    for (block, &clif_block) in lir.blocks.iter().zip(&blocks) {
+    for (n, (block, &clif_block)) in lir.blocks.iter().zip(&blocks).enumerate() {
         b.switch_to_block(clif_block);
-        for inst in &block.insts {
+        let across = homes.across(block);
+        let mut lead = match n {
+            0 => homes.lead(),
+            _ => 0,
+        };
+        for (inst, live) in block.insts.iter().zip(&across) {
+            let code = b.func.dfg.num_insts();
             match inst {
                 Inst::Const { dst, value } => {
                     let v = b.ins().iconst(I64, *value);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Move { dst, src } => {
-                    let v = b.use_var(vars[src.0 as usize]);
-                    b.def_var(vars[dst.0 as usize], v);
+                    let v = regs.get(&mut b, *src);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Un { op, dst, src } => {
-                    let x = b.use_var(vars[src.0 as usize]);
+                    let x = regs.get(&mut b, *src);
                     let float =
                         |b: &mut FunctionBuilder, x| b.ins().bitcast(F64, MemFlagsData::new(), x);
                     let bits =
@@ -826,11 +844,11 @@ fn build_body(
                             bits(&mut b, r)
                         }
                     };
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Bin { op, dst, a, b: rhs } => {
-                    let x = b.use_var(vars[a.0 as usize]);
-                    let y = b.use_var(vars[rhs.0 as usize]);
+                    let x = regs.get(&mut b, *a);
+                    let y = regs.get(&mut b, *rhs);
                     let float =
                         |b: &mut FunctionBuilder, x| b.ins().bitcast(F64, MemFlagsData::new(), x);
                     let v = match op {
@@ -857,11 +875,11 @@ fn build_body(
                             b.ins().bitcast(I64, MemFlagsData::new(), r)
                         }
                     };
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Overflow { op, dst, a, b: rhs } => {
-                    let x = b.use_var(vars[a.0 as usize]);
-                    let y = b.use_var(vars[rhs.0 as usize]);
+                    let x = regs.get(&mut b, *a);
+                    let y = regs.get(&mut b, *rhs);
                     let (_, flag) = match op {
                         OverflowOp::SAdd => b.ins().sadd_overflow(x, y),
                         OverflowOp::UAdd => b.ins().uadd_overflow(x, y),
@@ -871,7 +889,7 @@ fn build_body(
                         OverflowOp::UMul => b.ins().umul_overflow(x, y),
                     };
                     let v = b.ins().uextend(I64, flag);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Select {
                     dst,
@@ -879,22 +897,22 @@ fn build_body(
                     a,
                     b: rhs,
                 } => {
-                    let c = b.use_var(vars[cond.0 as usize]);
-                    let x = b.use_var(vars[a.0 as usize]);
-                    let y = b.use_var(vars[rhs.0 as usize]);
+                    let c = regs.get(&mut b, *cond);
+                    let x = regs.get(&mut b, *a);
+                    let y = regs.get(&mut b, *rhs);
                     let v = b.ins().select(c, x, y);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::CallRuntime { func, args, dsts } => {
                     let conv = isa.default_call_conv();
                     let (params, returns) = (args.len() as u32, dsts.len() as u32);
                     let callee = imports.runtime(&mut b, conv, *func, params, returns);
                     let mut values = vec![ctx];
-                    values.extend(args.iter().map(|r| b.use_var(vars[r.0 as usize])));
+                    values.extend(args.iter().map(|r| regs.get(&mut b, *r)));
                     let call = b.ins().call(callee, &values);
                     let results = b.inst_results(call).to_vec();
                     for (dst, v) in dsts.iter().zip(results) {
-                        b.def_var(vars[dst.0 as usize], v);
+                        regs.set(&mut b, *dst, v);
                     }
                 }
                 Inst::Cmp {
@@ -903,8 +921,8 @@ fn build_body(
                     a,
                     b: rhs,
                 } => {
-                    let x = b.use_var(vars[a.0 as usize]);
-                    let y = b.use_var(vars[rhs.0 as usize]);
+                    let x = regs.get(&mut b, *a);
+                    let y = regs.get(&mut b, *rhs);
                     let int = |cc| Ok::<IntCC, FloatCC>(cc);
                     let cc = match cond {
                         Cond::Eq => int(IntCC::Equal),
@@ -933,13 +951,13 @@ fn build_body(
                         }
                     };
                     let v = b.ins().uextend(I64, flag);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Call { func, args, dsts } => {
                     let (params, returns) = (args.len() as u32, dsts.len() as u32);
                     let callee = imports.target(&mut b, *func, params, returns);
                     let mut values = vec![ctx];
-                    values.extend(args.iter().map(|r| b.use_var(vars[r.0 as usize])));
+                    values.extend(args.iter().map(|r| regs.get(&mut b, *r)));
                     let call = match callee {
                         Reached::Direct(callee) => b.ins().call(callee, &values),
                         Reached::Loaded(entry) => {
@@ -949,7 +967,7 @@ fn build_body(
                     };
                     let results = b.inst_results(call).to_vec();
                     for (dst, v) in dsts.iter().zip(results) {
-                        b.def_var(vars[dst.0 as usize], v);
+                        regs.set(&mut b, *dst, v);
                     }
                 }
                 Inst::TryCall {
@@ -968,7 +986,7 @@ fn build_body(
                         .iter()
                         .map(|&(kind, h)| (kind, blocks[h.0 as usize]))
                         .collect();
-                    emit_try_call(&mut b, ctx, &vars, target, args, dsts, &handlers);
+                    emit_try_call(&mut b, ctx, &regs, target, args, dsts, &handlers);
                 }
                 Inst::TryCallIndirect {
                     callee,
@@ -976,12 +994,12 @@ fn build_body(
                     dsts,
                     handlers,
                 } => {
-                    let target = Err(b.use_var(vars[callee.0 as usize]));
+                    let target = Err(regs.get(&mut b, *callee));
                     let handlers: Vec<_> = handlers
                         .iter()
                         .map(|&(kind, h)| (kind, blocks[h.0 as usize]))
                         .collect();
-                    emit_try_call(&mut b, ctx, &vars, target, args, dsts, &handlers);
+                    emit_try_call(&mut b, ctx, &regs, target, args, dsts, &handlers);
                 }
                 Inst::FuncAddr {
                     dst,
@@ -993,25 +1011,25 @@ fn build_body(
                         Reached::Direct(callee) => b.ins().func_addr(I64, callee),
                         Reached::Loaded(entry) => entry,
                     };
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::CallIndirect { callee, args, dsts } => {
                     let sig =
                         b.import_signature(crag_signature(args.len() as u32, dsts.len() as u32));
-                    let target = b.use_var(vars[callee.0 as usize]);
+                    let target = regs.get(&mut b, *callee);
                     let mut values = vec![ctx];
-                    values.extend(args.iter().map(|r| b.use_var(vars[r.0 as usize])));
+                    values.extend(args.iter().map(|r| regs.get(&mut b, *r)));
                     let call = b.ins().call_indirect(sig, target, &values);
                     let results = b.inst_results(call).to_vec();
                     for (dst, v) in dsts.iter().zip(results) {
-                        b.def_var(vars[dst.0 as usize], v);
+                        regs.set(&mut b, *dst, v);
                     }
                 }
-                Inst::Context { dst } => b.def_var(vars[dst.0 as usize], ctx),
+                Inst::Context { dst } => regs.set(&mut b, *dst, ctx),
                 Inst::CellAddr { dst, cell } => {
                     let symbol = imports.symbol(&mut b, NS_CELL, *cell);
                     let v = b.ins().symbol_value(I64, symbol);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::NativeAddr {
                     dst,
@@ -1021,28 +1039,28 @@ fn build_body(
                     let index = native * 2 + u32::from(*library);
                     let symbol = imports.native(&mut b, index);
                     let addr = b.ins().symbol_value(I64, symbol);
-                    b.def_var(vars[dst.0 as usize], addr);
+                    regs.set(&mut b, *dst, addr);
                 }
                 Inst::DataAddr { dst, data } => {
                     let symbol = imports.data(&mut b, *data);
                     let v = b.ins().symbol_value(I64, symbol);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Load { dst, addr, offset } => {
-                    let p = b.use_var(vars[addr.0 as usize]);
+                    let p = regs.get(&mut b, *addr);
                     let v = b.ins().load(I64, MemFlagsData::trusted(), p, *offset);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::LoadUnaligned { dst, addr, offset } => {
-                    let p = b.use_var(vars[addr.0 as usize]);
+                    let p = regs.get(&mut b, *addr);
                     let v = b
                         .ins()
                         .load(I64, MemFlagsData::new().with_notrap(), p, *offset);
-                    b.def_var(vars[dst.0 as usize], v);
+                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Store { src, addr, offset } => {
-                    let p = b.use_var(vars[addr.0 as usize]);
-                    let v = b.use_var(vars[src.0 as usize]);
+                    let p = regs.get(&mut b, *addr);
+                    let v = regs.get(&mut b, *src);
                     b.ins().store(MemFlagsData::trusted(), v, p, *offset);
                 }
                 Inst::AtomicAdd {
@@ -1051,19 +1069,19 @@ fn build_body(
                     offset,
                     value,
                 } => {
-                    let mut p = b.use_var(vars[addr.0 as usize]);
+                    let mut p = regs.get(&mut b, *addr);
                     if *offset != 0 {
                         p = b.ins().iadd_imm_s(p, i64::from(*offset));
                     }
-                    let x = b.use_var(vars[value.0 as usize]);
+                    let x = regs.get(&mut b, *value);
                     let old =
                         b.ins()
                             .atomic_rmw(I64, MemFlagsData::trusted(), AtomicRmwOp::Add, p, x);
-                    b.def_var(vars[dst.0 as usize], old);
+                    regs.set(&mut b, *dst, old);
                 }
                 Inst::SidePush { dst, size, align } => {
                     let p = emit_side_push(&mut b, &mut imports, ctx, *size, *align);
-                    b.def_var(vars[dst.0 as usize], p);
+                    regs.set(&mut b, *dst, p);
                 }
                 Inst::Poll => {
                     emit_stack_check(&mut b, &mut imports, ctx, 0);
@@ -1074,6 +1092,15 @@ fn build_body(
                         emit_count(&mut b, &mut imports, func, PROFILE_LOOPS_OFFSET);
                     }
                 }
+                // The slot is told by the stack map: an address in the
+                // stack could be computed before a call that moves it.
+                Inst::Leave { reg } => {
+                    let conv = isa.default_call_conv();
+                    let leave = imports.runtime(&mut b, conv, RuntimeFn::Leave, 0, 0);
+                    b.ins().call(leave, &[ctx]);
+                    regs.map_calls(&mut b, code, &[*reg]);
+                }
+                Inst::Keep { .. } => {}
                 Inst::Inlined(k) => b.set_srcloc(SourceLoc::new(*k)),
                 Inst::Step { .. } if metered => {}
                 Inst::Step {
@@ -1082,10 +1109,7 @@ fn build_body(
                     values,
                     inlined,
                 } => {
-                    let values: Vec<Value> = values
-                        .iter()
-                        .map(|r| b.use_var(vars[r.0 as usize]))
-                        .collect();
+                    let values: Vec<Value> = values.iter().map(|r| regs.get(&mut b, *r)).collect();
                     emit_step(
                         &mut b,
                         &mut imports,
@@ -1096,7 +1120,15 @@ fn build_body(
                     );
                 }
             }
+            regs.map_calls(&mut b, code, live);
+            if lead > 0 {
+                lead -= 1;
+                if lead == 0 {
+                    enter(&mut b, &mut imports);
+                }
+            }
         }
+        let code = b.func.dfg.num_insts();
         match &block.term {
             Term::Jump(target) => {
                 b.ins().jump(blocks[target.0 as usize], &[]);
@@ -1106,7 +1138,7 @@ fn build_body(
                 then,
                 otherwise,
             } => {
-                let c = b.use_var(vars[cond.0 as usize]);
+                let c = regs.get(&mut b, *cond);
                 b.ins().brif(
                     c,
                     blocks[then.0 as usize],
@@ -1116,10 +1148,7 @@ fn build_body(
                 );
             }
             Term::Return(values) => {
-                let values: Vec<_> = values
-                    .iter()
-                    .map(|r| b.use_var(vars[r.0 as usize]))
-                    .collect();
+                let values: Vec<_> = values.iter().map(|r| regs.get(&mut b, *r)).collect();
                 side_pop(&mut b);
                 b.ins().return_(&values);
             }
@@ -1127,7 +1156,7 @@ fn build_body(
                 let params = args.len() as u32;
                 let callee = imports.target(&mut b, *func, params, lir.returns);
                 let mut values = vec![ctx];
-                values.extend(args.iter().map(|r| b.use_var(vars[r.0 as usize])));
+                values.extend(args.iter().map(|r| regs.get(&mut b, *r)));
                 side_pop(&mut b);
                 match callee {
                     Reached::Direct(callee) => b.ins().return_call(callee, &values),
@@ -1139,9 +1168,9 @@ fn build_body(
             }
             Term::TailCallIndirect { callee, args } => {
                 let sig = b.import_signature(crag_signature(args.len() as u32, lir.returns));
-                let target = b.use_var(vars[callee.0 as usize]);
+                let target = regs.get(&mut b, *callee);
                 let mut values = vec![ctx];
-                values.extend(args.iter().map(|r| b.use_var(vars[r.0 as usize])));
+                values.extend(args.iter().map(|r| regs.get(&mut b, *r)));
                 side_pop(&mut b);
                 b.ins().return_call_indirect(sig, target, &values);
             }
@@ -1182,11 +1211,74 @@ fn build_body(
                 b.ins().jump(blocks[handler.0 as usize], &[]);
             }
         }
+        regs.map_calls(&mut b, code, &across[block.insts.len()]);
     }
 
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
     (func, imports.keys)
+}
+
+/// Where the registers of the function being built are.
+struct Regs {
+    vars: Vec<Variable>,
+    /// The slot of each register that has a home (see `homes`), which it is
+    /// written to and read from.
+    slots: Vec<Option<StackSlot>>,
+}
+
+impl Regs {
+    fn new(b: &mut FunctionBuilder, lir: &LirFunction, homes: &Homes) -> Regs {
+        let mut slots = vec![None; lir.vregs as usize];
+        // Cranelift lays the slots out in the order in which they are made.
+        for reg in homes.regs() {
+            let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3);
+            slots[reg.0 as usize] = Some(b.create_sized_stack_slot(slot));
+        }
+        Regs {
+            vars: (0..lir.vregs).map(|_| b.declare_var(I64)).collect(),
+            slots,
+        }
+    }
+
+    fn get(&self, b: &mut FunctionBuilder, reg: VReg) -> Value {
+        match self.slots[reg.0 as usize] {
+            Some(slot) => b.ins().stack_load(I64, I64, slot, 0),
+            None => b.use_var(self.vars[reg.0 as usize]),
+        }
+    }
+
+    fn set(&self, b: &mut FunctionBuilder, reg: VReg, value: Value) {
+        match self.slots[reg.0 as usize] {
+            Some(slot) => {
+                b.ins().stack_store(I64, value, slot, 0);
+            }
+            None => b.def_var(self.vars[reg.0 as usize], value),
+        }
+    }
+
+    /// Lists the registers `live` in the stack maps of the calls among the
+    /// instructions made since there were `from`.
+    fn map_calls(&self, b: &mut FunctionBuilder, from: usize, live: &[VReg]) {
+        if live.is_empty() {
+            return;
+        }
+        let dfg = &mut b.func.dfg;
+        for inst in (from..dfg.num_insts()).map(|i| ir::Inst::from_u32(i as u32)) {
+            if !dfg.insts[inst].opcode().is_safepoint() {
+                continue;
+            }
+            for reg in live {
+                let slot = self.slots[reg.0 as usize].expect("what a stack map lists has a slot");
+                let entry = UserStackMapEntry {
+                    ty: I64,
+                    slot,
+                    offset: 0,
+                };
+                dfg.append_user_stack_map_entry(inst, entry);
+            }
+        }
+    }
 }
 
 /// The exception tag of a handler kind, which the code object's handlers
@@ -1207,15 +1299,15 @@ fn handler_tag(kind: HandlerKind) -> ExceptionTag {
 fn emit_try_call(
     b: &mut FunctionBuilder,
     ctx: Value,
-    vars: &[Variable],
+    regs: &Regs,
     callee: Result<FuncRef, Value>,
-    args: &[crate::lir::VReg],
-    dsts: &[crate::lir::VReg],
+    args: &[VReg],
+    dsts: &[VReg],
     handlers: &[(HandlerKind, cranelift_codegen::ir::Block)],
 ) {
     let (params, returns) = (args.len() as u32, dsts.len() as u32);
     let mut values = vec![ctx];
-    values.extend(args.iter().map(|r| b.use_var(vars[r.0 as usize])));
+    values.extend(args.iter().map(|r| regs.get(b, *r)));
     let next = b.create_block();
     for _ in 0..returns {
         b.append_block_param(next, I64);
@@ -1242,7 +1334,7 @@ fn emit_try_call(
     b.switch_to_block(next);
     let results = b.block_params(next).to_vec();
     for (dst, v) in dsts.iter().zip(results) {
-        b.def_var(vars[dst.0 as usize], v);
+        regs.set(b, *dst, v);
     }
 }
 

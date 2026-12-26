@@ -43,7 +43,7 @@ use crag_abi::Frame;
 
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
-use crate::leave::{Step, join, step};
+use crate::leave::{Floor, Step, join, step};
 use crate::rc::{Disposal, next_disposal, take_dispose_code};
 use crate::sentinel::{StopReason, request};
 use crate::system::worker_of;
@@ -57,6 +57,8 @@ pub(crate) struct Disposing {
     /// The boxes queued behind its own, and what is left to do after those.
     pub(crate) queue: VecDeque<*mut u8>,
     pub(crate) steps: VecDeque<Step>,
+    /// What was there before it (see `leave`).
+    pub(crate) floor: Floor,
     /// The side stack's pointer and end when it started.
     pub(crate) side: (usize, usize),
     /// The trap a handler of the code around took last, which one that the
@@ -71,12 +73,14 @@ pub(crate) struct Disposing {
 /// Records that the handler of a box just taken from the queue runs, for
 /// the call at `depth`.
 pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
+    let floor = Floor::now(fiber);
     let ctx = &fiber.ctx;
     ctx.disposes.fetch_add(1, Ordering::SeqCst);
     fiber.disposing.push(Disposing {
         depth,
         queue: heap.take_disposals(),
         steps: std::mem::take(&mut fiber.leaving.steps),
+        floor,
         side: (
             ctx.side_ptr.load(Ordering::Relaxed),
             ctx.side_end.load(Ordering::Relaxed),

@@ -30,6 +30,12 @@
 //! A call borrows the arguments of the parameters its callee borrows
 //! (Implementation Plan §11.10.1), and a borrowed parameter is not counted.
 //!
+//! A signal handler is needed wherever it is registered: the runtime calls
+//! it, and no statement shows that. So the function values of the handlers
+//! registered at the end of a block count as borrowed by its terminator,
+//! whatever that is (`registered`), and with them what they capture. No
+//! pass has to keep them alive, and none can end them early.
+//!
 //! What dies on the way to a trap, or to where a trap or a rerun landed, is
 //! not released but left (`Statement::Leave`): the runtime gives it up in
 //! its turn, with what the other frames held (`Leaving`).
@@ -37,6 +43,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::InstanceKey;
+use crate::handlers::{Handlers, registers};
 use crate::ir::{
     BlockId, ClosurePlacement, Intrinsic, Local, MirBody, Operand, Place, Rvalue, Statement,
     Terminator,
@@ -58,6 +65,9 @@ pub struct Liveness<'db> {
     /// The locals each local's value borrows: the captures of a closure on
     /// the side stack, for it and its copies.
     pub holds: Vec<LocalSet>,
+    /// The function values of the signal handlers registered at the end of
+    /// each block.
+    pub registered: Vec<LocalSet>,
     /// The parameters the callees borrow.
     pub lent: Lent<'db>,
 }
@@ -214,7 +224,6 @@ pub(crate) fn statement_uses(
         Statement::Retain(l) | Statement::Outlive(l) | Statement::Outlived(l) => {
             uses.borrowed.push(*l)
         }
-        Statement::Hold(locals) => uses.borrowed.extend(locals),
         Statement::Release(l) | Statement::Leave(l) => uses.consumed.push(*l),
         // What it keeps already lives on with references of its own.
         Statement::Reclaim { local, token, .. } => {
@@ -226,14 +235,18 @@ pub(crate) fn statement_uses(
     uses.counted(body, holds)
 }
 
-pub(crate) fn terminator_uses<'db>(
+/// How the terminator of block `b` uses locals, by the parts of `Liveness`
+/// that do not depend on it.
+fn terminator_uses<'db>(
     body: &MirBody<'db>,
     holds: &[LocalSet],
+    registered: &[LocalSet],
     lent: &Lent<'db>,
-    terminator: &Terminator<'db>,
+    b: usize,
 ) -> Uses {
     let mut uses = Uses::default();
-    match terminator {
+    uses.borrowed.extend(&registered[b]);
+    match &body.blocks[b].terminator {
         Terminator::Branch { cond, .. } => uses.operand(cond, false),
         Terminator::Switch { place, .. } => uses.place(place),
         Terminator::Call { func, args, .. } | Terminator::TailCall { func, args, .. } => {
@@ -283,14 +296,23 @@ fn needed(live_in: &[LocalSet], terminator: &Terminator<'_>, successor: BlockId)
     set
 }
 
+impl<'db> Liveness<'db> {
+    /// How the terminator of block `b` uses locals.
+    pub(crate) fn terminator_uses(&self, body: &MirBody<'db>, b: usize) -> Uses {
+        terminator_uses(body, &self.holds, &self.registered, &self.lent, b)
+    }
+}
+
 pub fn compute_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'db> {
     let n = body.blocks.len();
     let mut live = Liveness {
         live_in: vec![LocalSet::new(); n],
         live_out: vec![LocalSet::new(); n],
         holds: holds(body),
+        registered: Handlers::of(body).ends,
         lent,
     };
+    let terminators: Vec<Uses> = (0..n).map(|b| live.terminator_uses(body, b)).collect();
     let holds = live.holds.clone();
     loop {
         let mut changed = false;
@@ -301,7 +323,7 @@ pub fn compute_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'
                 out.extend(needed(&live.live_in, &block.terminator, s));
             }
             let mut set = out.clone();
-            set.extend(terminator_uses(body, &holds, &live.lent, &block.terminator).all());
+            set.extend(terminators[b].all());
             for statement in block.statements.iter().rev() {
                 let uses = statement_uses(body, &holds, statement);
                 if let Some(def) = uses.def {
@@ -327,19 +349,32 @@ pub fn compute_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'
 pub(crate) struct Leaving {
     /// Whether it is at the start of each block.
     pub(crate) start: Vec<bool>,
+    /// Whether releases count as code that runs nothing else, which they are
+    /// not.
+    releases: bool,
 }
 
 impl Leaving {
     pub(crate) fn of(body: &MirBody<'_>) -> Leaving {
+        Leaving::solve(body, false)
+    }
+
+    /// Where the code would be about to leave if it released nothing.
+    pub(crate) fn but_for_releases(body: &MirBody<'_>) -> Leaving {
+        Leaving::solve(body, true)
+    }
+
+    fn solve(body: &MirBody<'_>, releases: bool) -> Leaving {
         let mut leaving = Leaving {
             start: vec![false; body.blocks.len()],
+            releases,
         };
         loop {
             let mut changed = false;
             for (b, block) in body.blocks.iter().enumerate().rev() {
                 let mut at = leaving.end(&block.terminator);
                 for statement in block.statements.iter().rev() {
-                    at = Leaving::before(statement, at);
+                    at = leaving.before(statement, at);
                 }
                 changed |= at != std::mem::replace(&mut leaving.start[b], at);
             }
@@ -350,7 +385,7 @@ impl Leaving {
     }
 
     /// Whether the code is about to leave right before a terminator.
-    fn end(&self, terminator: &Terminator<'_>) -> bool {
+    pub(crate) fn end(&self, terminator: &Terminator<'_>) -> bool {
         match terminator {
             Terminator::Trap { .. } => true,
             Terminator::Jump(_)
@@ -360,13 +395,20 @@ impl Leaving {
                 let next = terminator.successors();
                 next.iter().all(|s| self.start[s.index()])
             }
-            _ => false,
+            // Other code runs, or the code leaves with nothing to give up in
+            // turn.
+            Terminator::Call { .. }
+            | Terminator::CallValue { .. }
+            | Terminator::Deliver { .. }
+            | Terminator::TailCall { .. }
+            | Terminator::TailCallValue { .. }
+            | Terminator::Return(_) => false,
         }
     }
 
     /// Whether the code is about to leave right before a statement, given
     /// whether it is right after.
-    fn before(statement: &Statement<'_>, after: bool) -> bool {
+    pub(crate) fn before(&self, statement: &Statement<'_>, after: bool) -> bool {
         match statement {
             Statement::Assign(_, Rvalue::Intrinsic(op, _)) => match op {
                 Intrinsic::Unwound | Intrinsic::TxThrow => true,
@@ -376,11 +418,11 @@ impl Leaving {
             Statement::Assign(..)
             | Statement::Retain(_)
             | Statement::Leave(_)
-            | Statement::Hold(_)
             | Statement::Outlive(_)
             | Statement::Outlived(_)
             | Statement::Step { .. } => after,
-            Statement::Release(_) | Statement::Reclaim { .. } | Statement::Poll => false,
+            Statement::Release(_) | Statement::Reclaim { .. } => after && self.releases,
+            Statement::Poll => false,
         }
     }
 }
@@ -411,7 +453,7 @@ fn noted(body: &MirBody<'_>, live: &Liveness<'_>, disposes: &dyn Fn(Local) -> bo
             continue;
         }
         let mut set = live.live_out[b].clone();
-        set.extend(terminator_uses(body, &live.holds, &live.lent, &block.terminator).all());
+        set.extend(live.terminator_uses(body, b).all());
         for statement in block.statements.iter().rev() {
             if registers(statement).is_some() {
                 noted.extend(
@@ -429,16 +471,12 @@ fn noted(body: &MirBody<'_>, live: &Liveness<'_>, disposes: &dyn Fn(Local) -> bo
     noted
 }
 
-/// The function value a statement registers as a signal handler, if it
-/// does.
-fn registers(statement: &Statement<'_>) -> Option<Local> {
-    match statement {
-        Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SignalOn, args)) => match args.first() {
-            Some(Operand::Local(l)) => Some(*l),
-            _ => None,
-        },
-        _ => None,
-    }
+/// Whether a statement throws a rerun, which leaves the code.
+fn throws(statement: &Statement<'_>) -> bool {
+    matches!(
+        statement,
+        Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::TxThrow, _))
+    )
 }
 
 /// Places the reference counts. `disposes` says of a local whether giving up
@@ -469,7 +507,7 @@ fn insert_rc_ops<'db>(
         let mut reversed = Vec::new();
         // A terminator consumes or borrows; those it borrows last die on
         // its edges, which `insert_drops` handles.
-        let uses = terminator_uses(body, &live.holds, &live.lent, &block.terminator);
+        let uses = live.terminator_uses(body, b);
         // What a successor needs after a call, the handler's path too.
         let kept = match &block.terminator {
             Terminator::Call { .. } | Terminator::CallValue { .. } => block
@@ -492,6 +530,19 @@ fn insert_rc_ops<'db>(
                 reversed.push(Statement::Outlived(x));
             }
             reversed.extend(std::iter::repeat_n(Statement::Retain(x), retains));
+        }
+        // Where the code ends, what the terminator only borrows, the signal
+        // handlers that are still registered, dies before it, and before the
+        // throw of a rerun, which does not return either.
+        let mut last: Vec<Statement<'db>> = Vec::new();
+        if ends {
+            let mut dying = distinct(&uses.borrowed);
+            dying.sort_unstable();
+            dying.retain(|l| !uses.consumed.contains(l));
+            last.extend(dying.into_iter().flat_map(|l| give_up(l, leaves, noted)));
+        }
+        if !block.statements.last().is_some_and(throws) {
+            reversed.extend(last.drain(..).rev());
         }
         set.extend(uses.all());
         for statement in block.statements.iter().rev() {
@@ -539,8 +590,11 @@ fn insert_rc_ops<'db>(
                 }),
                 _ => reversed.push(statement.clone()),
             }
+            if throws(statement) {
+                reversed.extend(last.drain(..).rev());
+            }
             reversed.extend(before.into_iter().rev());
-            leaves = Leaving::before(statement, leaves);
+            leaves = leaving.before(statement, leaves);
             if let Some(def) = uses.def {
                 set.remove(&def);
             }
@@ -570,7 +624,7 @@ fn insert_drops<'db>(
     let mut starts: Vec<Vec<Statement<'_>>> = vec![Vec::new(); n];
     for b in 0..n {
         let block = &body.blocks[b];
-        let term_uses = terminator_uses(body, &live.holds, &live.lent, &block.terminator);
+        let term_uses = live.terminator_uses(body, b);
         let mut set = live.live_out[b].clone();
         let held: LocalSet = set
             .iter()
@@ -589,7 +643,7 @@ fn insert_drops<'db>(
                 statements.extend(give_up(def, leaves, &LocalSet::new()));
             }
             statements.push(statement.clone());
-            leaves = Leaving::before(statement, leaves);
+            leaves = leaving.before(statement, leaves);
             if let Some(def) = uses.def {
                 set.remove(&def);
             }

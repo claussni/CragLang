@@ -390,7 +390,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// Hands a reference to a box over to be given up in its turn, once a
     /// trap or a rerun has left the code.
     pub(super) fn leave(&mut self, ptr: VReg) {
-        self.tell(RuntimeFn::Leave, ptr);
+        self.push(Inst::Leave { reg: ptr });
     }
 
     /// Calls a runtime function that takes a box and gives nothing.
