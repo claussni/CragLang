@@ -1,9 +1,8 @@
-// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
-// function doesn't serve as a type's function for a resource form if its own
-// requirements ask for that form of the type, neither directly (`look[U:
-// Looks]` for `Looks`) nor through another function of the type (E0668 at the
-// type)." Both types name `Looks` and have a `finish` of their own, and neither
-// has a `look`. [E0668]
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it, so a function that takes a type parameter there, however bounded,
+// is not one." The bound is the form whose slot is to be filled. Both types
+// name `Looks` and have a `finish` of their own, and neither has a `look`.
+// [E0668]
 form Looks[T] {
   consume finish(t: T) -> ()
   look(t: T) -> Int

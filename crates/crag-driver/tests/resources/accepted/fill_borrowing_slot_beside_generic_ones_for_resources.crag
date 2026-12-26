@@ -1,0 +1,55 @@
+// §23.2 rule 3: "A generic function never serves in place of one of them"
+// (ruling 47). §5.6.1: "A concrete type beats a type parameter." `Two` has a
+// `pa` of its own. The two generic ones beside it take a `Two` as well, one of
+// them through the other form of `Two`.
+form P[T] {
+  consume endP(t: T) -> ()
+  pa(t: T) -> Int
+}
+
+form Q[T] {
+  consume endQ(t: T) -> ()
+  qa(t: T) -> Int
+}
+
+opaque type Two(n: Int) is { P, Q }
+
+fn endP(t: Two) -> () {
+  ()
+}
+
+fn endQ(t: Two) -> () {
+  ()
+}
+
+fn qa(t: Two) -> Int {
+  t.n
+}
+
+fn pa(t: Two) -> Int {
+  t.n + 1
+}
+
+fn pa[U](x: U) -> Int where U is Resource {
+  1
+}
+
+fn pa[U: Q](x: U) -> Int {
+  x.qa()
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn peek[T: P](x: T) -> Int {
+  x.pa()
+}
+
+fn f() -> Int {
+  ext t = two()
+  let a = t.use { h -> h.pa() }
+  let b = t.use { h -> peek(h) }
+  t.endP()
+  a + b
+}

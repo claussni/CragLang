@@ -149,25 +149,57 @@ fn refused_with_res(name: &str, body: &str, code: &str) -> String {
 
 /// `crag run` on the shared resource type and `body`, which holds `main`.
 fn run(name: &str, body: &str) -> Output {
+    run_modules(name, &[("app.crag", &format!("{RES}{body}"))], &[])
+}
+
+/// `crag run` on the project `demo` with the module files given, `app.crag`
+/// with its `main` among them, and the variables of `set` set to 1.
+fn run_modules(name: &str, modules: &[(&str, &str)], set: &[&str]) -> Output {
     common::watchdog(900, "the resource checks hung");
-    let dir = common::project(
-        &format!("res-run-{name}"),
-        &[
-            (
-                "package.crag",
-                "package demo 0.1\nruntime 0.0\nmain demo.app\n",
-            ),
-            ("app.crag", &format!("{RES}{body}")),
-        ],
-    );
+    let manifest = format!("{MANIFEST}main demo.app\n");
+    let mut files = vec![("package.crag", manifest.as_str())];
+    files.extend_from_slice(modules);
+    let dir = common::project(&format!("res-run-{name}"), &files);
     let output = Command::new(env!("CARGO_BIN_EXE_crag"))
         .arg("run")
         .current_dir(&dir)
         .env("CRAG_HOME", dir.join("home"))
+        .envs(set.iter().map(|variable| (variable, "1")))
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     output
+}
+
+/// What goes wrong when the project runs in both tiers, each with torture and
+/// without: every run should succeed and print the lines of `expected`.
+fn wrong_runs(name: &str, modules: &[(&str, &str)], expected: &[String]) -> Vec<String> {
+    let modes: [&[&str]; 4] = [
+        &[],
+        &["CRAG_TORTURE"],
+        &["CRAG_OPT"],
+        &["CRAG_TORTURE", "CRAG_OPT"],
+    ];
+    let mut wrong = Vec::new();
+    for set in modes {
+        let output = run_modules(name, modules, set);
+        let found = stdout(&output);
+        if !output.status.success() || !found.lines().eq(expected) {
+            wrong.push(format!(
+                "{name} {set:?}: {}\n  expected {expected:?}\n  found    {}",
+                output.status,
+                all_of(&output)
+            ));
+        }
+    }
+    wrong
+}
+
+/// Asserts that the project prints `expected` in all four modes.
+fn prints(name: &str, modules: &[(&str, &str)], expected: &[&str]) {
+    let expected: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
+    let wrong = wrong_runs(name, modules, &expected);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 fn stdout(output: &Output) -> String {
@@ -1827,15 +1859,147 @@ fn the_types_own_close_runs_beside_a_generic_one_for_resources() {
 }
 
 #[test]
+fn a_direct_call_and_one_through_the_form_choose_the_same_function() {
+    // §23.2 rule 3: "Each of them is written for the type: its first parameter
+    // names it", and "A generic function never serves in place of one of them,
+    // but one of them can call it" (ruling 47). §5.6.1: "A concrete type beats a
+    // type parameter." So the function of the type runs, also where a generic
+    // one asks for the marker, for the form itself or for another form.
+    let app = r#"import std.io
+
+form P[T] {
+  consume endP(t: T) -> ()
+  pa(t: T) -> Str
+}
+
+form Q[T] {
+  consume endQ(t: T) -> ()
+  qa(t: T) -> Str
+}
+
+opaque type Two(n: Int) is { P, Q }
+
+fn endP(t: Two) -> () { printLine("own endP") }
+fn endQ(t: Two) -> () { printLine("own endQ") }
+fn endP[U](x: U) -> () where U is Resource { printLine("generic endP") }
+
+fn pa(t: Two) -> Str { "own pa, {pa(t, 3)}" }
+fn pa[U](x: U) -> Str where U is Resource { "generic pa" }
+fn pa[U: Q](x: U) -> Str { "generic pa with Q" }
+fn pa[U](x: U, n: Int) -> Str where U is Resource { "generic pa with {n}" }
+
+fn qa(t: Two) -> Str { "own qa, {twice(t)}" }
+fn qa[U: Q](x: U) -> Str { "generic qa with Q" }
+
+fn twice[U: P](x: U) -> Str { "{x.pa()} and {x.pa()}" }
+
+opaque type Box[T](n: Int) is P
+
+fn endP[T](b: Box[T]) -> () { printLine("own endP of a box") }
+fn pa[T](b: Box[T]) -> Str { "own pa of a box" }
+
+fn two() -> Two { Two(n: 2) }
+fn boxed() -> Box[Str] { Box(n: 2) }
+
+fn peek[T: P](x: T) -> Str { x.pa() }
+fn peekQ[T: Q](x: T) -> Str { x.qa() }
+
+fn hold[T: P](make: () -> T) -> () {
+  ext x = make()
+  printLine("form {x.use { h -> h.pa() }}")
+  x.endP()
+}
+
+fn main() -> () {
+  ext t = two()
+  printLine("direct {t.use { h -> h.pa() }}")
+  printLine("form {t.use { h -> peek(h) }}")
+  printLine("direct {t.use { h -> h.qa() }}")
+  printLine("form {t.use { h -> peekQ(h) }}")
+  t.endP()
+  hold(two)
+  ext b = boxed()
+  printLine("direct {b.use { h -> h.pa() }}")
+  b.endP()
+  hold(boxed)
+}
+"#;
+    let pa = "own pa, generic pa with 3";
+    let qa = format!("own qa, {pa} and {pa}");
+    prints(
+        "same-function",
+        &[("app.crag", app)],
+        &[
+            &format!("direct {pa}"),
+            &format!("form {pa}"),
+            &format!("direct {qa}"),
+            &format!("form {qa}"),
+            "own endP",
+            &format!("form {pa}"),
+            "own endP",
+            "direct own pa of a box",
+            "own endP of a box",
+            "form own pa of a box",
+            "own endP of a box",
+        ],
+    );
+}
+
+#[test]
+fn a_callers_show_fills_the_slot_of_a_resource_types_function() {
+    // §4.6: "A form's functions are looked up where the call that fixes the type
+    // argument is written, so a caller's own `show` for its type fills `Show[T]`
+    // in a library's generic code." The `look` of `Box[T]` asks for `Show` of T,
+    // and `demo.app` gives a `Point` for it, in a direct call and through
+    // `Looks`.
+    let lib = r#"pub form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Str
+}
+
+pub opaque type Box[T: Show](x: T) is Looks
+
+pub fn box[T: Show](x: T) -> Box[T] { Box(x: x) }
+pub fn finish[T: Show](b: Box[T]) -> () { () }
+pub fn look[T: Show](b: Box[T]) -> Str { b.x.show() }
+"#;
+    let app = r#"import std.io
+import demo.lib
+
+type Point(x: Int)
+
+fn show(p: Point) -> Str { "own show" }
+
+fn peek[B: Looks](b: B) -> Str { b.look() }
+
+fn main() -> () {
+  ext b = box(Point(x: 1))
+  let direct = b.use { h -> h.look() }
+  let slot = b.use { h -> peek(h) }
+  b.finish()
+  printLine("direct {direct}")
+  printLine("form {slot}")
+}
+"#;
+    prints(
+        "callers-show",
+        &[("lib.crag", lib), ("app.crag", app)],
+        &["direct own show", "form own show"],
+    );
+}
+
+#[test]
 fn a_requirement_that_asks_for_the_form_again_ends() {
-    // §23.2 rule 3: "Its module defines every function of its forms". The
-    // `look` of `Two` asks for `Names` of an Int, and the `tag` that serves
-    // it asks for `Looks` of `Two` again. Ruling 39 refuses a circle
-    // "through another function of the type" (E0668); nothing says whether
-    // `tag`, which is generic and fills a slot of an ordinary form, is one.
-    // So the program is accepted or refused with E0668, but it is checked:
-    // the compiler neither crashes nor hangs.
-    let source = format!(
+    // §23.2 rule 3: "Its module defines every function of its forms", and each
+    // names the type in its first parameter (ruling 47). In the first program
+    // the `look` of `Two` asks for `Names` of an Int, and the `tag` that serves
+    // it asks for `Looks` of `Two` again. In the second the functions of `Box`
+    // ask for `Key` of a list, and the `key` for lists asks for `Looks` of `Box`.
+    // Nothing says whether a function whose requirements come back to the type
+    // through an ordinary form is one of the form's. So the programs are
+    // accepted or refused with E0668, but they are checked: the compiler
+    // neither crashes nor hangs.
+    let named = format!(
         "{RES}form Names[T] {{\n  tag(t: T) -> Int\n}}\n\n\
          form Looks[T] {{\n  consume finish(t: T) -> ()\n  look(t: T, n: Int) -> Int\n}}\n\n\
          opaque type Two(n: Int) is Looks\n\n\
@@ -1844,10 +2008,19 @@ fn a_requirement_that_asks_for_the_form_again_ends() {
          fn look[V: Names](t: Two, v: V) -> Int {{\n  helper(t)\n}}\n\n\
          fn tag[W](w: W) -> Int where Looks[Two] {{\n  1\n}}\n"
     );
-    let found = diagnose_apart("asks-again", &[source]);
-    match &found[0] {
-        Ok(codes) => assert!(codes.iter().all(|code| code == "E0668"), "{codes:?}"),
-        Err(why) => panic!("{why}"),
+    let listed = format!(
+        "{RES}form Key[T] {{\n  key(x: T) -> Int\n}}\n\n{LOOKS}\
+         opaque type Box[T](n: Int) is Looks where Key[List[T]]\n\n\
+         fn finish[T](b: Box[T]) -> () where Key[List[T]] {{\n  ()\n}}\n\n\
+         fn look[T](b: Box[T]) -> Int where Key[List[T]] {{\n  b.n\n}}\n\n\
+         fn key(n: Int) -> Int {{\n  n\n}}\n\n\
+         fn key[U](xs: List[U]) -> Int where Looks[Box[U]] {{\n  1\n}}\n"
+    );
+    for found in diagnose_apart("asks-again", &[named, listed]) {
+        match found {
+            Ok(codes) => assert!(codes.iter().all(|code| code == "E0668"), "{codes:?}"),
+            Err(why) => panic!("{why}"),
+        }
     }
 }
 

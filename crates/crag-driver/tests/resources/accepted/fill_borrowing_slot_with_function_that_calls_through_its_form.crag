@@ -1,0 +1,27 @@
+// §23.2 rule 3: "A generic function never serves in place of one of them, but
+// one of them can call it" (ruling 47). Rule 2: "A type fits it only by naming
+// it with `is`". So the `look` of `Two` gives its borrow to `doubled`, which
+// asks for `Looks` itself.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+  size(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look(t: Two) -> Int {
+  doubled(t)
+}
+
+fn size(t: Two) -> Int {
+  t.n
+}
+
+fn doubled[U: Looks](x: U) -> Int {
+  x.size() * 2
+}

@@ -1,0 +1,13 @@
+// §23.2 rule 3: "A generic function never serves in place of one of them, but
+// one of them can call it" (ruling 47). The `close` of `Two` gives it as a
+// borrow to a generic function before it ends it.
+opaque type Two(n: Int) is Closable
+
+fn close(t: Two) -> () | CloseError {
+  let n = seen(t)
+  ()
+}
+
+fn seen[U](x: U) -> Int where U is Resource {
+  1
+}

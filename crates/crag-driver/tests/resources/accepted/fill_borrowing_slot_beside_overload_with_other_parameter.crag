@@ -1,0 +1,36 @@
+// §23.2 rule 3: "Its module defines every function of its forms" and "Each of
+// them is written for the type: its first parameter names it" (ruling 47).
+// `Two` has the `qa` that `Q` asks for, with an Int. The `qa` with a Str is
+// another function of the type (§5.6: several functions may share a name) and
+// takes nothing from it.
+form P[T] {
+  consume endP(t: T) -> ()
+  pa(t: T) -> Int
+}
+
+form Q[T] {
+  consume endQ(t: T) -> ()
+  qa(t: T, n: Int) -> Int
+}
+
+opaque type Two(n: Int) is { P, Q }
+
+fn endP(t: Two) -> () {
+  ()
+}
+
+fn endQ(t: Two) -> () {
+  ()
+}
+
+fn pa(t: Two) -> Int {
+  t.n
+}
+
+fn qa(t: Two, n: Int) -> Int {
+  t.pa() + n
+}
+
+fn qa(t: Two, n: Str) -> Int {
+  t.n
+}

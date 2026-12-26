@@ -1,0 +1,37 @@
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it, so a function that takes a type parameter there, however bounded,
+// is not one." `Two` names `Closable` and has its `close`, so the U of `look`
+// takes a `Two`; still `Two` has no `look` of its own. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is { Closable, Looks }
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn look[U: Closable](x: U) -> Int {
+  1
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn peek[T: Looks](x: T) -> Int {
+  x.look()
+}
+
+fn f() -> Int {
+  ext t = two()
+  let n = t.use { h -> peek(h) }
+  t.finish()
+  n
+}

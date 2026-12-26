@@ -1,11 +1,8 @@
-// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
-// function doesn't serve as a type's function for a resource form if its own
-// requirements ask for that form of the type, neither directly (`look[U:
-// Looks]` for `Looks`) nor through another function of the type (E0668 at the
-// type)." `Two` has no `look`. `Box` has one for every T, and one more specific
-// for a T that fits `Looks` (§5.6.1: "A strictly larger requirement set beats a
-// smaller one"); that asks for `Looks` of U, another type than its own. The
-// handler of `Box` calls it. [E0668]
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it" (ruling 47). `Two` has a `look` of its own. `Box` has one for every
+// T, and one more specific for a T that fits `Looks` (§5.6.1: "A strictly
+// larger requirement set beats a smaller one"). The dispose handler of `Box` is
+// a function for every type that fits `Looks`, and `Box` does.
 form Looks[T] {
   consume finish(t: T) -> ()
   look(t: T, n: Int) -> Int
@@ -15,6 +12,10 @@ opaque type Two(n: Int) is Looks
 
 fn finish(t: Two) -> () {
   ()
+}
+
+fn look(t: Two, n: Int) -> Int {
+  t.n + n
 }
 
 fn look[U: Looks](x: U, n: Int) -> Int {

@@ -1,7 +1,7 @@
-// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's own
-// functions". §5.6.1: "A concrete type beats a type parameter." `Two` has a `look`
-// of its own; the generic one beside it asks for `Looks`, so it serves no type
-// for `Looks` (ruling 39), and `Two` needs none.
+// §23.2 rule 3: "A generic function never serves in place of one of them, but
+// one of them can call it" (ruling 47). `Two` has a `look` of its own, so it
+// has every function of `Looks`, and the generic one beside it, which asks for
+// `Looks`, is none of them.
 form Looks[T] {
   consume finish(t: T) -> ()
   look(t: T) -> Int

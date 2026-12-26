@@ -1,0 +1,18 @@
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it, so a function that takes a type parameter there, however bounded,
+// is not one." A `look[T](b: Box[T])` would name `Box`; the first parameter of
+// this one is the type parameter alone. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Box[T](n: Int) is Looks
+
+fn finish[T](b: Box[T]) -> () {
+  ()
+}
+
+fn look[U](x: U) -> Int where U is Resource {
+  1
+}

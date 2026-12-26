@@ -1,0 +1,34 @@
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it, so a function that takes a type parameter there, however bounded,
+// is not one." The U of `look` takes a `Two`, but nothing written for `Two`
+// looks at it. The fault is that of the declaration; ruling 25: "one mistake
+// gives one error", so the call of `peek` gives no second one. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look[U](x: U) -> Int where U is Resource {
+  1
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn peek[T: Looks](x: T) -> Int {
+  x.look()
+}
+
+fn f() -> Int {
+  ext t = two()
+  let n = t.use { h -> peek(h) }
+  t.finish()
+  n
+}

@@ -1,0 +1,26 @@
+// §23.2 rule 3: "Its module defines every function of its forms" and "Each of
+// them is written for the type: its first parameter names it" (ruling 47).
+// `look[T]` takes every `Box[T]`. The one for `Box[Int]` alone and the one with
+// a type parameter there stand beside it.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Box[T](n: Int) is Looks
+
+fn finish[T](b: Box[T]) -> () {
+  ()
+}
+
+fn look[T](b: Box[T]) -> Int {
+  b.n
+}
+
+fn look(b: Box[Int]) -> Int {
+  0
+}
+
+fn look[U: Looks](x: U) -> Int {
+  1
+}

@@ -1,0 +1,21 @@
+// §23.2 rule 3: "A generic function never serves in place of one of them, but
+// one of them can call it" (ruling 47). The `look` of `Two` calls the generic
+// `look` that takes a number too.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look(t: Two) -> Int {
+  look(t, 1)
+}
+
+fn look[U](x: U, by: Int) -> Int where U is Resource {
+  by
+}

@@ -1,0 +1,21 @@
+// §23.2 rule 3: "Its module defines every function of its forms". `shut` asks
+// of its T what `Bag` asks, so it takes every `Bag`. `Key` is an ordinary form
+// (§23.2 rule 1), and the generic `key` for lists is one of its functions and
+// none of `Shuts`.
+form Key[T] {
+  key(x: T) -> Int
+}
+
+form Shuts[T] {
+  consume shut(r: T) -> ()
+}
+
+opaque type Bag[T: Key](x: T) is Shuts
+
+fn key[U: Key](xs: List[U]) -> Int {
+  xs.count()
+}
+
+fn shut[T: Key](b: Bag[T]) -> () {
+  printLine("key {b.x.key()}")
+}

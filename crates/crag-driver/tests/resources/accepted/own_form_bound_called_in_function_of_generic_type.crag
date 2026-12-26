@@ -1,9 +1,8 @@
-// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
-// function doesn't serve as a type's function for a resource form if its own
-// requirements ask for that form of the type, neither directly (`look[U:
-// Looks]` for `Looks`) nor through another function of the type (E0668 at the
-// type)." `Two` has no `look`. The `look` of `Box[U]` asks for `Looks` of U,
-// another type than its own, so `Box` has its functions. `f` calls it. [E0668]
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it" and "A generic function never serves in place of one of them, but
+// one of them can call it" (ruling 47). `Two` and `Box` each have a `look` of
+// their own. That of `Box` calls the one of its T through `Looks`, and the
+// generic `look[U: Looks]` beside them serves neither.
 form Looks[T] {
   consume finish(t: T) -> ()
   look(t: T, n: Int) -> Int
@@ -13,6 +12,10 @@ opaque type Two(n: Int) is Looks
 
 fn finish(t: Two) -> () {
   ()
+}
+
+fn look(t: Two, n: Int) -> Int {
+  t.n + n
 }
 
 fn look[U: Looks](x: U, n: Int) -> Int {

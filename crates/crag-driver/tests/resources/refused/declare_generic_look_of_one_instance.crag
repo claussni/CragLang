@@ -1,0 +1,16 @@
+// §23.2 rule 3: "Its module defines every function of its forms". `Box[Str]` is
+// a resource type too (§23.1 item 2), and no `look` takes it. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Box[T](n: Int) is Looks
+
+fn finish[T](b: Box[T]) -> () {
+  ()
+}
+
+fn look(b: Box[Int]) -> Int {
+  b.n
+}

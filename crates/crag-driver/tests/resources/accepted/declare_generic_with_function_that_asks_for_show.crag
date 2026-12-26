@@ -1,0 +1,32 @@
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it". Ruling 47 gives `fn look[T: Show](b: Box[T])` as the example.
+// `Box` asks the same of its T, so the function takes every `Box`.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Str
+}
+
+opaque type Box[T: Show](x: T) is Looks
+
+fn finish[T: Show](b: Box[T]) -> () {
+  ()
+}
+
+fn look[T: Show](b: Box[T]) -> Str {
+  b.x.show()
+}
+
+fn peek[B: Looks](b: B) -> Str {
+  b.look()
+}
+
+fn boxed() -> Box[Int] {
+  Box(x: 1)
+}
+
+fn f() -> Str {
+  ext b = boxed()
+  let s = b.use { h -> peek(h) }
+  b.finish()
+  s
+}

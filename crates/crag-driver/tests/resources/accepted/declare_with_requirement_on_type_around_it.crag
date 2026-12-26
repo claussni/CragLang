@@ -1,0 +1,41 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Rule 2: "A
+// type fits it only by naming it with `is`". The `qa` of `Box` asks for `Q` of
+// `Jar[Box[T]]`. `Box` names `P`, so there is a `Jar` of every `Box`, and `Jar`
+// names `Q`. So this `qa` takes every `Box`.
+form P[T] {
+  consume endP(t: T) -> ()
+  pa(t: T) -> Int
+}
+
+form Q[T] {
+  consume endQ(t: T) -> ()
+  qa(t: T) -> Int
+}
+
+opaque type Jar[J: P](mk: () -> J) is Q
+
+fn endQ[J: P](j: Jar[J]) -> () {
+  ()
+}
+
+fn qa[J: P](j: Jar[J]) -> Int {
+  1
+}
+
+opaque type Box[T](n: Int) is { P, Q }
+
+fn endP[T](b: Box[T]) -> () {
+  ()
+}
+
+fn endQ[T](b: Box[T]) -> () {
+  ()
+}
+
+fn pa[T](b: Box[T]) -> Int {
+  b.n
+}
+
+fn qa[T](b: Box[T]) -> Int where Q[Jar[Box[T]]] {
+  b.n
+}

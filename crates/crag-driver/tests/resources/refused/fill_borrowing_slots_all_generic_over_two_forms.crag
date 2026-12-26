@@ -1,10 +1,9 @@
-// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
-// function doesn't serve as a type's function for a resource form if its own
-// requirements ask for that form of the type, neither directly (`look[U:
-// Looks]` for `Looks`) nor through another function of the type". Each of these
-// functions asks for both forms, so `Two` has none of them. The review found
-// that the time to check this program grew with every function by a factor; the
-// table gives a program a minute. [E0668]
+// §23.2 rule 3: "Each of them is written for the type: its first parameter
+// names it, so a function that takes a type parameter there, however bounded,
+// is not one." So `Two` has none of the functions that borrow. Each of the
+// generic ones asks for both forms: the time to check this program once grew
+// with every function by a factor, and the table gives a program a minute.
+// [E0668]
 form P[T] {
   consume endP(t: T) -> ()
   pa(t: T) -> Int
