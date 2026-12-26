@@ -1677,3 +1677,17 @@ Format:
   converting at each place that calls (rejected: one more route to
   remember).
 - By: implementer, 2026-12-26
+
+## 2026-12-26: Ruling 42 applies before the move
+- Context: fifth review of steps 2 and 2a of the plan
+  `resource-declaration`: a requirement on a specific type (`where
+  Looks[Box[U]]`) chose another function than a direct call, and refused a
+  correct program; `form P[T] where P[List[T]]` overflowed the compiler's
+  stack.
+- Decision: such requirements are refused now, in the present syntax: what a
+  `where` requires, it requires of a type parameter, the first type of the
+  form. The code for them goes, and so do the tests listed for ruling 45
+  whose subject they are.
+- Known gaps, older than these steps: two functions of a type for one slot,
+  one of which calls through its own form, give E0311 at the call.
+- By: the session, applying rulings 42 and 45 of the maintainer early
