@@ -1409,3 +1409,47 @@ Format:
   such as the elements of a list or the fields of a record, is not fixed.
 - Alternatives: reverse order; first to last.
 - By: maintainer, 2026-12-26 (recorded by the session; §13.1)
+
+## 2026-12-26: Fitting a resource form, and errors left out (resource-declaration, steps 2 and 2a, round 3)
+- Context: plan `resource-declaration`, steps 2 and 2a, and the second
+  review of the markers; §3.2, §3.3, §4.2, §23.1 item 2, §23.2 rule 3,
+  §23.3.4 rule 7; rulings 25 and 37. Corrects the entry "One check for
+  resources as type arguments": point 1 claimed every route, and point 6
+  is replaced by point 2 here.
+- Decision:
+  1. Whether a type fits a resource form is known from its declaration
+     (`generic::nominal_fit`). Only the instance of a generic function
+     looks for the form's functions, and only among the type's own and the
+     slots of the caller (`Lookup::Own`).
+  2. A function that the type's module lacks leaves the slot open: the
+     type fits, and the instance has no fillings. So the call resolves, is
+     chosen among overloads and releases as if the function were there, and
+     E0668 at the type is the one error. `resource::lacks_function` asks
+     what `resource_errors` reports, with the same function. A function
+     that is there and doesn't fit for another reason, such as its result,
+     keeps its error at the call.
+  3. A function may have the form it belongs to as its bound (`look[U:
+     Looks]`). Its instance would hold itself without end, so the inner one
+     has no fillings. That is enough unless the body calls the form's
+     functions back in a circle, or through more than three such functions
+     in a row. The call is then refused as not supported yet (E0901,
+     `crate::circle`), since there is no code to call.
+  4. The routes by which a type parameter gets a type are listed at
+     `resource::refused_arguments`. New are the name of a tag or a unit
+     record, the target of a conversion `A[…](x)`, and the types inside the
+     target of a plain alias. They also check the bounds of the type's
+     parameters, as a construction does (§4.7).
+  5. One place doesn't ask: the check of a conditioned alias, `A[…](x)`,
+     and the alias written as a type. An alias of a resource type is
+     refused itself (E0683). What is missed is a value type that the
+     alias names with a wrong type inside, as `Few[Res]` for `type Few[T] =
+     Q[Token[T]] where …`.
+  6. `bounds_follow` asks the result left to inference too
+     (`refused_by_result`): such a function is missing at the type (E0668).
+- Alternatives: 2: leaving out the errors that follow, one by one, as
+  before (rejected: each new way to use the type is one more to remember,
+  and an error left out by mistake hides a fault). 3: fillings that refer
+  back to an outer instance (rejected for now: instances are trees that
+  `crag-mir` interns, and another task changes that crate); refusing the
+  bound (rejected: §23.2 rule 3 allows it).
+- By: implementer, 2026-12-26

@@ -256,12 +256,29 @@ pub(crate) fn param_kind<'db>(
 /// item 2). `owner` is a function or a type; a type that is no resource
 /// type takes none for holding one, which is asked of the type itself.
 ///
-/// Every route by which a type parameter gets a type comes here: through
-/// `generic::instantiate`, for a call, a function value, a construction
-/// and what fills a slot at any depth; through `generic::check_markers`,
-/// for the choice among overloads; through `generic::bounds_follow`, for
-/// a function of a form at the declaration of its type; and for a type
-/// written out, through `written_arguments`.
+/// The routes by which a type parameter gets a type come here:
+///
+/// - `generic::instantiate`, for a call, a function value, an `on` handler,
+///   what fills a slot at any depth, and a value built of a type
+///   (`Infer::fit_built`), by a construction, a conversion or the name of a
+///   tag or a unit record;
+/// - `generic::check_markers`, for the choice among overloads;
+/// - `generic::bounds_follow`, for a function of a form at the declaration
+///   of its type;
+/// - `generic::nominal_fit`, for the arguments of the type a resource form
+///   is asked of;
+/// - `refused_within`, for the arguments inside a type that is written out,
+///   where it stands as a type (`written_arguments`) or builds a value.
+///
+/// `A[…](x)`, the check of a conditioned alias (`Infer::refine_alias`),
+/// does not. An alias of a resource type is no resource type itself, and
+/// its declaration is refused (E0683), so there is nothing to ask of the
+/// alias. What the arguments make of a value type that the alias names, as
+/// `Few[Res]` for `type Few[T] = Q[Token[T]] where …`, is not seen there,
+/// nor is it where `Few[Res]` is written as a type.
+///
+/// The types that inference finds for a parameter the written signature
+/// leaves open are asked by `refused_by_result`.
 pub(crate) fn refused_arguments<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -530,6 +547,15 @@ fn defined_with<'db>(
         return None;
     }
     let sig = signature(db, program, function);
+    // A consume function is written for its type: one that takes a type
+    // parameter there, however bounded, is none (§23.2 rule 3; ruling 37
+    // of 2026-12-26).
+    let first = sig.params.first()?;
+    if consume_slot(db, program, form, slot).is_some()
+        && !matches!(first.ty.kind(db), TyKind::Named(..))
+    {
+        return None;
+    }
     let wanted: Vec<Ty<'db>> = signature(db, program, slot)
         .params
         .iter()
@@ -544,7 +570,6 @@ fn defined_with<'db>(
     }
     let args = args.into_iter().collect::<Option<Vec<_>>>()?;
     let at_args = |t: Ty<'db>| subst(db, program, t, function, &args);
-    let first = sig.params.first()?;
     let takes = at_args(first.ty) == ty
         && wanted
             .iter()
@@ -588,64 +613,41 @@ fn defined<'db>(
         .any(|other| defines_for_every(db, program, other.id, form, slot, ty))
 }
 
-/// Whether a form does not fit because the module of a resource type lacks
-/// the function: the declaration is refused for it (E0668), and a call
-/// that asks for the form is no second mistake (ruling 25 of 2026-12-25).
-pub(crate) fn reported_at_type<'db>(
+/// Whether the module of the resource type that `bound` is asked of lacks
+/// the function `slot` of the form. This is what `resource_errors` reports
+/// at the declaration of the type (E0668), of every type of every module,
+/// so an error that follows from it may be left out (ruling 25 of
+/// 2026-12-25). False for a type parameter, which no declaration defines.
+pub(crate) fn lacks_function<'db>(
     db: &'db dyn Db,
     program: Program,
-    fit: &FitError<'db>,
-) -> bool {
-    let FitError::Missing { bound, slot, .. } = fit else {
-        return false;
-    };
-    let Some(&ty) = bound.args.first() else {
-        return false;
-    };
-    matches!(ty.kind(db), TyKind::Named(item, _)
-    if form_functions(db, program, ty).iter().any(|f| {
-        f.form == bound.form
-            && f.name == *slot
-            && !defined(db, program, *item, f.form, f.slot)
-    }))
-}
-
-/// Whether a filling is one a slot of a resource form takes for the
-/// type `ty`: the type's own function, or the same slot of the same form
-/// of the generic caller. A resource form is nominal, so nothing else
-/// that happens to be visible where a call is written stands in for it,
-/// and no slot of another form does (§23.2 rules 2 and 3; rulings 12 and
-/// 14 in `docs/agents/decisions.md`).
-pub(crate) fn fills_own<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    caller: Option<ItemId<'db>>,
-    filling: &Filling<'db>,
-    form: ItemId<'db>,
+    bound: &FormBound<'db>,
     slot: ItemId<'db>,
-    ty: Ty<'db>,
 ) -> bool {
-    match filling {
-        Filling::Function(instance) => own_function(db, program, instance.function, form, slot, ty),
-        Filling::Slot(k) => caller
-            .and_then(|caller| slots(db, program, caller).get(*k as usize))
-            .is_some_and(|filler| filler.function == slot),
-    }
+    let Some(TyKind::Named(item, _)) = bound.args.first().map(|ty| ty.kind(db)) else {
+        return false;
+    };
+    resource_forms(db, program, *item).contains(&bound.form)
+        && !defined(db, program, *item, bound.form, slot)
 }
 
-/// Whether `function` is the function that the type `ty`, which names the
-/// resource form `form`, defines in its own module for `slot`. That of a
-/// parent is none (ruling 31 of 2026-12-25).
-fn own_function<'db>(
+/// Whether `function` is the function that the type a resource form is
+/// asked of defines in its own module for `slot`. A resource form is
+/// nominal, so nothing else that happens to be visible where a call is
+/// written stands in for it (§23.2 rules 2 and 3, §23.3.4 rule 7; ruling 12
+/// in `docs/agents/decisions.md`). That of a parent is none (ruling 31 of
+/// 2026-12-25), and a type parameter has none.
+pub(crate) fn own_function<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
-    form: ItemId<'db>,
+    bound: &FormBound<'db>,
     slot: ItemId<'db>,
-    ty: Ty<'db>,
 ) -> bool {
-    matches!(ty.kind(db), TyKind::Named(item, _) if item.module(db) == function.module(db))
-        && defines(db, program, function, form, slot, ty)
+    bound.args.first().is_some_and(|&ty| {
+        matches!(ty.kind(db), TyKind::Named(item, _) if item.module(db) == function.module(db))
+            && defines(db, program, function, bound.form, slot, ty)
+    })
 }
 
 /// The resource type a function is a consume function of, and the form
@@ -989,9 +991,7 @@ fn written_arguments<'db>(
         }
         let id = TypeRefId(i as u32);
         let ty = lower.lower(id);
-        let mut refused = Vec::new();
-        value_arguments(db, program, ty, &mut refused);
-        for fit in refused {
+        for fit in refused_within(db, program, ty) {
             let kind = ErrorKind::Unfit(fit);
             if !errors.iter().any(|e| e.kind == kind) {
                 let site = Site::Type(id);
@@ -1004,12 +1004,11 @@ fn written_arguments<'db>(
 
 /// The type arguments in a type, at any depth, that `refused_arguments`
 /// refuses.
-fn value_arguments<'db>(
+pub(crate) fn refused_within<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
-    refused: &mut Vec<FitError<'db>>,
-) {
+) -> Vec<FitError<'db>> {
     let parts: Vec<Ty<'db>> = match ty.kind(db) {
         TyKind::Error | TyKind::Param(..) => Vec::new(),
         TyKind::Builtin(_, args) | TyKind::Named(_, args) => args.clone(),
@@ -1017,13 +1016,15 @@ fn value_arguments<'db>(
         TyKind::Fn { params, result, .. } => params.iter().copied().chain([*result]).collect(),
         TyKind::Union(members) => members.clone(),
     };
+    let mut refused = Vec::new();
     if let TyKind::Named(item, args) = ty.kind(db) {
         let args: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
         refused.extend(refused_arguments(db, program, *item, &args));
     }
     for part in parts {
-        value_arguments(db, program, part, refused);
+        refused.extend(refused_within(db, program, part));
     }
+    refused
 }
 
 /// The false claims of an `is` clause: `is Resource` where the type is no

@@ -777,7 +777,7 @@ impl<'a, 'db> Walker<'a, 'db> {
         }
         let effects = own.substitute(
             &mut |i| args.get(i).copied().unwrap_or(EffectSet::NONE),
-            &mut |k| slots.get(k).copied().unwrap_or_else(EffectSet::all),
+            &mut |k| open_slot(slots.get(k)),
         );
         if !effects.is_empty()
             && hir_body(self.db, self.program, crag_hir::Owner::Item(function)).pure
@@ -812,9 +812,7 @@ impl<'a, 'db> Walker<'a, 'db> {
                 for f in fillings {
                     slots.push(self.filling(f));
                 }
-                own.substitute(&mut |_| EffectSet::all(), &mut |k| {
-                    slots.get(k).copied().unwrap_or_else(EffectSet::all)
-                })
+                own.substitute(&mut |_| EffectSet::all(), &mut |k| open_slot(slots.get(k)))
             }
         }
     }
@@ -1083,4 +1081,11 @@ fn admits_effects<'db>(db: &'db dyn Db, ty: Ty<'db>) -> bool {
         TyKind::Union(members) => members.iter().any(|&m| admits_effects(db, m)),
         _ => false,
     }
+}
+
+/// The effects of calling a slot, given those of its filling. A slot that
+/// was left open and is called was reported where it was (`Instance`), and
+/// what its function might do is no second mistake.
+fn open_slot(filling: Option<&EffectSet>) -> EffectSet {
+    filling.copied().unwrap_or(EffectSet::NONE)
 }

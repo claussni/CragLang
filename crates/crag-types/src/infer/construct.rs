@@ -19,6 +19,7 @@
 //! method calls and updates.
 
 use super::*;
+use crate::resource::refused_within;
 
 impl<'a, 'db> Infer<'a, 'db> {
     /// A call of a type: the construction of a record, or of an empty
@@ -39,6 +40,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         let program = self.program;
         let header = type_header(db, program, item);
         let arity = header.params.len();
+        let written = targs.is_some();
         let ty = match header.kind {
             HeaderKind::Builtin(builtin @ (Builtin::List | Builtin::Map | Builtin::Set))
                 if args.is_empty() && fields.is_none() =>
@@ -98,6 +100,12 @@ impl<'a, 'db> Infer<'a, 'db> {
                     return self.err_ty();
                 };
                 if let ([arg], None) = (args, fields) {
+                    // A type refused for its arguments is still the one meant.
+                    if !self.fit_built(id, ty, written) {
+                        self.synth_args(args, fields);
+                        self.exprs[callee.index()] = Some(ty);
+                        return ty;
+                    }
                     return self.conversion(id, callee, ty, *arg, expected);
                 }
                 if declared_fields(db, program, ty).is_none() {
@@ -138,17 +146,36 @@ impl<'a, 'db> Infer<'a, 'db> {
                 return self.err_ty();
             }
         };
-        // The type arguments must fit the type's bounds (§4.7).
-        if let TyKind::Named(identity, targs) = ty.kind(db)
-            && !targs.is_empty()
-            && !targs.iter().any(|t| t.is_error(db))
-            && let Err(fit) = instantiate(db, self.program, *identity, targs, self.call_site())
-        {
-            self.error(Site::Expr(id), ErrorKind::Unfit(fit));
-        }
+        self.fit_built(id, ty, written);
         self.exprs[callee.index()] = Some(ty);
         self.callees.push((id, Callee::Construct(ty)));
         ty
+    }
+
+    /// The type arguments of a type a value is built of must fit the type's
+    /// bounds (§4.7), and take no resource where they stand for value types
+    /// (§23.1 item 2). Reports it when they do not. Of a type that is
+    /// `written` here with its arguments, the types inside are asked too:
+    /// the target of an alias is written nowhere with them.
+    pub(super) fn fit_built(&mut self, id: ExprId, ty: Ty<'db>, written: bool) -> bool {
+        let db = self.db;
+        let fit = if let TyKind::Named(identity, targs) = ty.kind(db)
+            && !targs.is_empty()
+            && !targs.iter().any(|t| t.is_error(db))
+        {
+            instantiate(db, self.program, *identity, targs, self.call_site()).err()
+        } else {
+            None
+        };
+        let inside = || {
+            let refused = written.then(|| refused_within(db, self.program, ty));
+            refused.into_iter().flatten().next()
+        };
+        let Some(fit) = fit.or_else(inside) else {
+            return true;
+        };
+        self.error(Site::Expr(id), ErrorKind::Unfit(fit));
+        false
     }
 
     /// An interpolated value is written by the `show` its type has where

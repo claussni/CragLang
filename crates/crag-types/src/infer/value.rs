@@ -619,7 +619,9 @@ impl<'a, 'db> Infer<'a, 'db> {
                 self.error(Site::Expr(id), kind);
                 return self.err_ty();
             }
-            return Ty::new(db, TyKind::Named(identity, args));
+            let ty = Ty::new(db, TyKind::Named(identity, args));
+            self.fit_built(id, ty, true);
+            return ty;
         }
         let levels: Vec<Ty<'db>> = expected
             .map(|e| e.members(db))
@@ -628,7 +630,10 @@ impl<'a, 'db> Infer<'a, 'db> {
             .filter(|m| matches!(m.kind(db), TyKind::Named(i, _) if *i == identity))
             .collect();
         match levels.as_slice() {
-            [one] => *one,
+            [one] => {
+                self.fit_built(id, *one, false);
+                *one
+            }
             _ => {
                 self.error(Site::Expr(id), ErrorKind::CannotInfer);
                 self.err_ty()
