@@ -1,0 +1,18 @@
+// §4 item 3: "A function may return less than the form says" (ruling 48), and
+// this `look` returns more: the slot gives an Int. So `Two` has no `look` of
+// the form (§23.2 rule 3: "Its module defines every function of its forms").
+// [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look(t: Two) -> Int | Str {
+  t.n
+}
