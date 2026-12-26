@@ -1592,3 +1592,36 @@ Format:
   looking where the form is asked first (rejected: another module could
   change what the type's own functions call).
 - By: implementer, 2026-12-26
+
+## 2026-12-26: Every function of a resource form is written for its type (ruling 47)
+- Context: §23.2 rule 3; fourth review of steps 2 and 2a of the plan
+  `resource-declaration`: the check for circles of ruling 39 refused correct
+  programs and chose other functions.
+- Decision: a generic function never counts as a type's function for a
+  resource form, whether it consumes or borrows; its first parameter names
+  the type, as `fn look[T: Show](b: Box[T])`. A function of the type may
+  call a generic one. This replaces ruling 39 and the part of ruling 37 on
+  borrowing functions, and the check for circles goes with them, points 1
+  and 2 of the entry on `serving`.
+- Alternatives: rewriting the check so that it follows real circles only.
+- By: maintainer, 2026-12-26 (recorded by the session; §23.2)
+
+## 2026-12-26: A function may return less than the form it fills says (ruling 48)
+- Context: §4, §3.13.3, §23.2 rule 3. `fn close(c: Conn) -> ()` for a slot
+  that gives `() | CloseError` was accepted, and crashed when it was called
+  through the form.
+- Decision: it fits, for ordinary and resource forms. The call through the
+  form converts the result; a direct call has the narrower one.
+- Alternatives: exactly the form's result.
+- By: maintainer, 2026-12-26 (recorded by the session; §4.1 of the live
+  specification, revision 1218)
+
+## 2026-12-26: A cancellation that waited for a dispose handler (§10.4)
+- Context: §10.4 lets a cancellation wait for a dispose handler and says
+  that it "takes effect when that finishes". With `CRAG_OPT=1` a task ran
+  on until its next call.
+- Decision: read as written: the task stops at the drop, once the handler
+  has finished. So a drop can still leave the code, by a cancellation
+  though never by a trap (ruling 46), and no two live locals may share a
+  reference there either.
+- By: the session, from the text of §10.4
