@@ -28,17 +28,28 @@
 //! that has values waiting for a handler's end, and the worker once the
 //! fiber has stopped (`dispose::after_stop`).
 //!
-//! In one frame, the values go first, then handler by handler from the
-//! innermost: the handler ends, then what goes with it does. That is what
-//! was created before the handler and generated code named with
-//! `rt_outlive` until the handler was registered.
+//! In one frame, the values go first, the one created last before the
+//! others, then handler by handler from the innermost: the handler ends,
+//! then what goes with it does. That is what was created before the handler
+//! and generated code named with `rt_outlive` until the handler was
+//! registered. The order of creation is that of the slots the frame keeps
+//! the values in (`crag_abi::StackMap`), so it depends neither on the order
+//! in which the code hands values over nor on which of them it hands over
+//! and which the unwinder finds.
+//!
+//! What code registered is found by how deep on the stack it lay. That says
+//! whose it is only among code that is on the stack at the same time, and a
+//! dispose handler runs where frames lay that were left and still have
+//! signal handlers. So a dispose handler starts a [`Floor`]: what was there
+//! before it is none of its own code's, however deep that lies.
 //!
 //! The unwinder takes a reference of its own to all that the environments
 //! of a frame's handlers hold, before it gives up anything of the frame. An
 //! environment on the side stack borrows what the frame's locals hold, and
-//! stays in place, because nothing pops the side stack before the list is
-//! worked off. So no order of the frame's values can free what a handler
-//! still needs.
+//! stays in place: what a frame pushed on the side stack is popped where its
+//! trap or rerun lands, after the list is worked off, and a dispose handler
+//! that was left gives back only what it pushed itself (`Step::Side`). So no
+//! order of the frame's values can free what a handler still needs.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -62,19 +73,89 @@ pub(crate) enum Step {
     Handlers { count: usize, hidden: usize },
     /// Boxes whose dispose handlers were due when code was left.
     Queued(VecDeque<*mut u8>),
-    /// Pops the side stack to where it was before a dispose handler that
-    /// was left.
+    /// Pops the side stack to where it was before a dispose handler that a
+    /// trap or a rerun left.
     Side { ptr: usize, end: usize },
 }
 
 /// What a fiber's code was left with and has not given up yet.
 #[derive(Default)]
 pub(crate) struct Leaving {
-    /// References that code about to be left handed over (`rt_leave`), with
-    /// how far below the top of the stack its call lay.
-    held: Vec<(usize, *mut u8)>,
+    /// References that code about to be left handed over (`rt_leave`).
+    held: Vec<Held>,
     /// The steps still to take, the next one first.
     pub(crate) steps: VecDeque<Step>,
+}
+
+/// A reference that code about to be left handed over.
+struct Held {
+    /// How far below the top of the stack the call lay that handed it over.
+    depth: usize,
+    value: Kept,
+}
+
+/// A reference a frame holds, with how far below the top of the stack the
+/// frame's slot for it lies: the farther, the earlier it was created.
+#[derive(Clone, Copy)]
+pub(crate) struct Kept {
+    slot: usize,
+    ptr: *mut u8,
+}
+
+impl Kept {
+    /// The reference in the slot of a suspended frame, if it holds one.
+    ///
+    /// # Safety
+    ///
+    /// The slot is one a stack map lists for the frame.
+    pub(crate) unsafe fn read(fiber: &Fiber, slot: usize) -> Option<Kept> {
+        // SAFETY: as the caller promises. A function value's environment
+        // may be null, and the first word of an inline string no pointer.
+        let ptr = unsafe { (slot as *const *mut u8).read() };
+        holds_box(ptr).then(|| Kept {
+            slot: fiber.stack.top() - slot,
+            ptr,
+        })
+    }
+}
+
+/// How much of what the fiber keeps by depth was there when a dispose
+/// handler started: signal handlers, ranges of them hidden, and references
+/// handed over. It belongs to code that was left, or that the dispose
+/// handler runs on top of.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Floor {
+    handlers: usize,
+    hidden: usize,
+    held: usize,
+}
+
+impl Floor {
+    /// The floor of a dispose handler that starts now.
+    pub(crate) fn now(fiber: &Fiber) -> Floor {
+        let (handlers, hidden) = fiber.signals.state();
+        Floor {
+            handlers,
+            hidden,
+            held: fiber.leaving.held.len(),
+        }
+    }
+
+    /// That of the code the fiber runs: of the innermost dispose handler
+    /// that has not ended.
+    fn of(fiber: &Fiber) -> Floor {
+        fiber
+            .disposing
+            .last()
+            .map_or_else(Floor::default, |d| d.floor)
+    }
+}
+
+/// How many signal handlers there are up to those that code no deeper than
+/// `depth` registered, of the code that runs now.
+fn registered(fiber: &Fiber, depth: usize) -> usize {
+    let floor = Floor::of(fiber).handlers;
+    fiber.signals.registered_by(floor, depth)
 }
 
 /// Where a frame lies: how far below the top of the fiber's stack a runtime
@@ -200,8 +281,9 @@ impl<'a> Gather<'a> {
     /// signal handler has returned or was left, so what that hid shows
     /// again.
     fn enter(&mut self, at: Extent) {
-        let count = self.fiber.signals.registered_by(at.entry);
-        let hidden = self.fiber.signals.hidden_by(at.base);
+        let count = registered(self.fiber, at.entry);
+        let floor = Floor::of(self.fiber).hidden;
+        let hidden = self.fiber.signals.hidden_by(floor, at.base);
         self.state(count, hidden);
     }
 
@@ -227,23 +309,22 @@ impl<'a> Gather<'a> {
     }
 
     /// The values the frame handed over whose call lay in it, the last one
-    /// first: the bindings of a scope let go of their values in the reverse
-    /// order of their creation (Specification §13.1), and the code names them
-    /// in that of creation.
-    fn take_held(&mut self, at: Extent) -> Vec<*mut u8> {
+    /// first.
+    fn take_held(&mut self, at: Extent) -> Vec<Kept> {
+        let floor = Floor::of(self.fiber).held;
         let held = &mut self.fiber.leaving.held;
-        let from = held.partition_point(|&(depth, _)| depth <= at.base);
-        held.drain(from..).rev().map(|(_, ptr)| ptr).collect()
+        let own = held[floor..].partition_point(|h| h.depth <= at.base);
+        held.drain(floor + own..).rev().map(|h| h.value).collect()
     }
 
-    /// Takes what a frame that is left held: the boxes `slots`, its stack
-    /// pointer at the call it is suspended at, and its frame pointer.
+    /// Takes what a frame that is left held: the values in its slots, its
+    /// stack pointer at the call it is suspended at, and its frame pointer.
     ///
     /// # Safety
     ///
     /// The frame owns a reference to each of the boxes, and does not run
     /// again.
-    pub(crate) unsafe fn frame(&mut self, slots: Vec<*mut u8>, sp: usize, fp: usize) {
+    pub(crate) unsafe fn frame(&mut self, slots: Vec<Kept>, sp: usize, fp: usize) {
         let at = Extent::of(self.fiber, sp, fp);
         self.enter(at);
         // The dispose handlers it ran one after the other are left with it.
@@ -268,39 +349,51 @@ impl<'a> Gather<'a> {
     /// Orders what a frame gives up around the ends of its own signal
     /// handlers from the one at `mark` on. What goes with a handler below
     /// the mark stays handed over.
-    fn settle(&mut self, at: Extent, mark: usize, slots: Vec<*mut u8>) {
+    ///
+    /// The bindings of a scope let go of their values in the reverse order
+    /// of their creation (Specification §13.1).
+    fn settle(&mut self, at: Extent, mark: usize, slots: Vec<Kept>) {
         let mut values = self.take_held(at);
         values.extend(slots);
-        let first = self.fiber.signals.registered_by(at.base);
+        values.sort_by_key(|value| value.slot);
+        let first = registered(self.fiber, at.base);
         let mark = mark.max(first).min(self.count);
         // The values that go once the handler at an index has ended.
-        let mut after: Vec<(usize, *mut u8)> = Vec::new();
+        let mut after: Vec<(usize, Kept)> = Vec::new();
         if first < self.count {
-            values.retain(|&ptr| {
-                let k = self.fiber.signals.outlived(first, ptr);
+            values.retain(|&value| {
+                let k = self.fiber.signals.outlived(first, value.ptr);
                 let k = k.filter(|&k| k < self.count);
-                after.extend(k.map(|k| (k, ptr)));
+                after.extend(k.map(|k| (k, value)));
                 k.is_none()
             });
         }
+        // The references taken here go before those of the values that wait
+        // for the same handler, whose order counts.
+        let mut environments: Vec<(usize, *mut u8)> = Vec::new();
         for k in mark..self.count {
             let env = self.fiber.signals.env(k);
             // SAFETY: a handler registered has its environment.
-            unsafe { hold(self.types, env, &mut |ptr| after.push((k, ptr))) };
+            unsafe { hold(self.types, env, &mut |ptr| environments.push((k, ptr))) };
         }
-        for ptr in values {
-            self.release(ptr);
+        for value in values {
+            self.release(value.ptr);
         }
         for k in (mark..self.count).rev() {
             self.state(k, self.hidden);
-            after.retain(|&(with, ptr)| {
+            while let Some((_, ptr)) = environments.pop_if(|(with, _)| *with == k) {
+                self.release(ptr);
+            }
+            after.retain(|&(with, value)| {
                 if with == k {
-                    self.release(ptr);
+                    self.release(value.ptr);
                 }
                 with != k
             });
         }
-        let held = after.into_iter().rev().map(|(_, ptr)| (at.entry, ptr));
+        let depth = at.entry;
+        let held = after.into_iter().rev();
+        let held = held.map(|(_, value)| Held { depth, value });
         self.fiber.leaving.held.extend(held);
     }
 
@@ -346,20 +439,25 @@ unsafe fn hold(types: &Types, env: *mut u8, keep: &mut dyn FnMut(*mut u8)) {
 }
 
 framed_fn!(
-    /// `rt_leave(ctx, ptr)`: see `crag_abi::RuntimeFn::Leave`.
+    /// `rt_leave(ctx)`: see `crag_abi::RuntimeFn::Leave`.
     ///
     /// # Safety
     ///
-    /// The caller owns a reference to the box, and traps or gets to where a
-    /// trap or a rerun lands before it does anything else.
-    fn rt_leave(ctx: *const TaskContext, ptr: *mut u8) {
-        // SAFETY: a worker runs the fiber of `ctx`; for the box, as the
-        // caller promises.
+    /// The caller owns the reference in the slot that the stack map of the call
+    /// lists, and traps or gets to where a trap or a rerun lands before it does
+    /// anything else.
+    fn rt_leave(ctx: *const TaskContext) {
+        // SAFETY: a worker runs the fiber of `ctx`, whose return address lies
+        // at its stack pointer; for the slot, as the caller promises.
         unsafe {
             let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
-            if !is_static(ptr) {
-                let at = Extent::calling(fiber, &*ctx);
-                fiber.leaving.held.push((at.entry, ptr));
+            let sp = (*ctx).call_sp.load(Ordering::Relaxed);
+            let code = Worker::code((*ctx).worker.load(Ordering::Relaxed));
+            let depth = Extent::calling(fiber, &*ctx).entry;
+            for value in code.kept(fiber, (sp as *const usize).read(), sp + 8) {
+                if !is_static(value.ptr) {
+                    fiber.leaving.held.push(Held { depth, value });
+                }
             }
         }
     }
@@ -380,7 +478,7 @@ framed_fn!(
         // SAFETY: a worker runs the fiber of `ctx`.
         let (fiber, ctx) = unsafe { (&mut *(*ctx).fiber.load(Ordering::Relaxed), &*ctx) };
         let at = Extent::calling(fiber, ctx);
-        let first = fiber.signals.registered_by(at.base);
+        let first = registered(fiber, at.base);
         fiber.signals.forget(first, ptr);
     }
 );

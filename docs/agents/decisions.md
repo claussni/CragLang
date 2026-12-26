@@ -1402,3 +1402,44 @@ Format:
 - Alternatives: importing the export now (rejected: `std`, the parser and
   every test are written in the old syntax).
 - By: session, 2026-12-26, for the maintainer to confirm
+
+## 2026-12-26: What identifies the things a trap gives up (structure)
+- Context: plan `resource-declaration`, step 1, fourth round; §8.3.1,
+  §10.4, §11.3, §13.1, §13.3; rulings 34 to 36. Replaces in points 2, 3 and
+  4 of "How a trap gives up what the code held" what differs, and takes up
+  the alternative rejected there under 4.
+- Decision:
+  1. A depth on the stack names a frame only among code that is on the
+     stack at the same time. A dispose handler can run where frames lay that
+     were left and still have signal handlers. So it starts a floor
+     (`leave::Floor`), the counts of what was registered, hidden and handed
+     over before it, and nothing of its own code searches or cuts below it.
+  2. A registered signal handler is alive because liveness says so: every
+     terminator borrows the handlers registered before it (`Handlers`), so
+     one that inlining or another pass makes is covered. `Statement::Hold`
+     is gone.
+  3. The rules for exits are checked, not only followed: `check_exits` runs
+     on every body `mir` gives in builds with debug assertions. It refuses a
+     statement that runs something else before `Unwound`, a `Release` where
+     code is left, a `Leave` where it goes on, and the release of a
+     registered handler or of what it captured. `Leaving::end` names every
+     terminator. The text of MIR shows `leave`.
+  4. Code generation gives each tracked register that lives across a call a
+     slot of its own, in the order of the registers (`homes.rs`), instead of
+     Cranelift's spilling for stack maps, which goes by value. So a stack
+     map tells the order of creation, and two bindings of one box are two
+     references. `rt_leave` takes no pointer: the stack map of its call
+     lists the slot.
+  5. A word that holds a reference for some values only (a union with a
+     number as a member) has an owner, a tracked register that holds the
+     reference or zero (`lower/owners.rs`). Before, a trap lost such values.
+  6. The entry's stack check comes after the instructions that take the
+     parameters into tracked registers, since it may stop the task.
+- Alternatives: 1: numbering the frames (rejected: every call would pay).
+  4: an address computed for `rt_leave` (rejected: Cranelift may compute it
+  before a call that moves the stack). 5: a bitmap or a test in the stack
+  maps (rejected: their format would change).
+- Cost: larger frames, so unbounded recursion traps after fewer calls (in
+  a small function 11.1 instead of 13.3 million in the baseline tier). No
+  difference in run time was measured beyond the noise.
+- By: implementer, 2026-12-26

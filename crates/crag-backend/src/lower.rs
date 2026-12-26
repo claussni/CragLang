@@ -79,9 +79,12 @@ mod convert;
 mod count;
 mod form;
 mod intrinsic;
+mod owners;
 mod place;
 mod rvalue;
 mod terminator;
+
+use owners::{Owned, keep_owners};
 
 /// The LIR of a body, with what it could not lower.
 pub struct Lowered<'db> {
@@ -123,9 +126,16 @@ pub fn func_id(instance: InstanceKey<'_>) -> FuncId {
 
 type Unsupported = &'static str;
 
-/// A parameter that passes by value: the words of its storage form, its
-/// bytes and its slots.
-type Incoming = (Vec<VReg>, u32, Vec<Slot>);
+/// A parameter whose local gets registers of its own at the entry: the words
+/// it passes in, and of one that passes by value the bytes and the slots of
+/// its storage form.
+#[derive(Clone)]
+struct Incoming {
+    words: Vec<VReg>,
+    storage: Option<(u32, Vec<Slot>)>,
+    /// The registers of its form, where its local is a box.
+    unboxed: Vec<VReg>,
+}
 
 /// Lowers the MIR of an instance, whose owner's source map gives the
 /// positions of traps and steps. The code of a module-level value keeps
@@ -165,6 +175,7 @@ pub fn lower_to_lir<'db>(
         calls: Vec::new(),
         types: Vec::new(),
         tracked: Vec::new(),
+        owners: Vec::new(),
         outlives: mir.blocks.iter().any(|block| {
             let mut statements = block.statements.iter();
             statements.any(|s| matches!(s, Statement::Outlive(_)))
@@ -205,7 +216,9 @@ pub fn lower_to_lir<'db>(
         results: None,
     };
     // The parameters' words come first: a parameter that passes by value
-    // has its storage form's, and registers of its own besides.
+    // has its storage form's, and registers of its own besides. So have the
+    // parameters after one with registers that follow the words, so that the
+    // registers of all are in the order of the parameters.
     let n = mir.locals.len();
     l.locals = vec![Vec::new(); n];
     l.layouts = vec![None; n];
@@ -220,23 +233,38 @@ pub fn lower_to_lir<'db>(
         l.sret = Some(l.reg());
         params += 1;
     }
+    let mut moved = false;
     for (i, decl) in mir.locals.iter().enumerate().take(mir.params) {
-        match flat.get(i) == Some(&true) {
-            true => {
-                let (size, slots) = storage(db, program, decl.ty).expect("a flat parameter");
-                let words: Vec<VReg> = (0..size.div_ceil(8)).map(|_| l.reg()).collect();
-                params += words.len();
-                incoming[i] = Some((words, size, slots));
-            }
-            false => {
-                l.local(i, decl);
-                params += l.locals[i].len();
-            }
+        let flat = flat.get(i) == Some(&true);
+        moved |= flat || l.has_owner(decl);
+        if !moved {
+            l.local(i, decl);
+            params += l.locals[i].len();
+            continue;
         }
+        let storage = flat.then(|| storage(db, program, decl.ty).expect("a flat parameter"));
+        let words = match &storage {
+            Some((size, _)) => size.div_ceil(8) as usize,
+            None => l.words(i, decl),
+        };
+        let words: Vec<VReg> = (0..words).map(|_| l.reg()).collect();
+        params += words.len();
+        incoming[i] = Some(Incoming {
+            words,
+            storage,
+            unboxed: Vec::new(),
+        });
     }
     for (i, decl) in mir.locals.iter().enumerate() {
-        if i >= mir.params || incoming[i].is_some() {
-            l.local(i, decl);
+        match incoming.get_mut(i) {
+            Some(None) => {}
+            Some(Some(words)) => {
+                l.local(i, decl);
+                if words.storage.is_some() && l.forms[i].is_none() {
+                    words.unboxed = l.form_regs(decl);
+                }
+            }
+            None => l.local(i, decl),
         }
     }
     let returns = match result {
@@ -245,6 +273,7 @@ pub fn lower_to_lir<'db>(
         None => layout(db, program, mir.result).map_or(0, Layout::words),
     };
     let unknown_param = l.layouts[..mir.params].iter().any(Option::is_none);
+    let mut received = 0;
     for (b, block) in mir.blocks.iter().enumerate() {
         l.current = (b, Vec::new());
         l.fresh = None;
@@ -263,7 +292,7 @@ pub fn lower_to_lir<'db>(
             continue;
         }
         let entry = match b {
-            0 => l.receive(&incoming),
+            0 => l.receive(&incoming).map(|n| received = n),
             _ => Ok(()),
         };
         let lowered = entry
@@ -274,10 +303,11 @@ pub fn lower_to_lir<'db>(
         }
     }
     // MIR's entry block is no branch target, so the scratch words are
-    // pushed once.
+    // pushed once: after the parameters are in their registers, which comes
+    // before the entry's stack check.
     if let (Some(dst), Some(entry)) = (l.results, l.blocks[0].as_mut()) {
         entry.insts.insert(
-            0,
+            received,
             Inst::SidePush {
                 dst,
                 size: MAX_FLAT_SIZE,
@@ -287,7 +317,7 @@ pub fn lower_to_lir<'db>(
     }
     if let (Some(dst), Some(entry)) = (l.scratch, l.blocks[0].as_mut()) {
         entry.insts.insert(
-            0,
+            received,
             Inst::SidePush {
                 dst,
                 size: 32,
@@ -297,7 +327,7 @@ pub fn lower_to_lir<'db>(
     }
     if let (Some((dst, words)), Some(entry)) = (l.c_buffer, l.blocks[0].as_mut()) {
         entry.insts.insert(
-            0,
+            received,
             Inst::SidePush {
                 dst,
                 size: words * 8,
@@ -325,6 +355,7 @@ pub fn lower_to_lir<'db>(
             })
         })
         .collect();
+    keep_owners(&l.owners, &mut l.vregs, &mut blocks);
     // Each block of code with inlined calls tells whose code it is.
     if !mir.inlined.is_empty() {
         for (block, scope) in blocks.iter_mut().zip(&l.block_scopes) {
@@ -439,6 +470,8 @@ struct Lower<'a, 'db> {
     /// The types it allocates, with their descriptors.
     types: Vec<(u32, TypeDescriptor)>,
     tracked: Vec<VReg>,
+    /// The words of locals that hold references for some values only.
+    owners: Vec<Owned>,
     /// The static data of the code: the buffers of long literals.
     data: Vec<Vec<u8>>,
     true_index: i64,
@@ -495,24 +528,18 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn local(&mut self, i: usize, decl: &LocalDecl<'db>) {
         let (db, program) = (self.db, self.program);
         let layout = layout(db, program, decl.ty);
-        let mut words = layout.map_or(0, Layout::words);
-        // An environment is passed as a word even when it holds nothing.
-        if i == 0 && self.mir.env {
-            words = words.max(1);
-        }
+        let mut words = self.words(i, decl);
         let form = decl.split.then(|| form(db, program, decl.ty)).flatten();
-        let pointers = match &form {
-            Some(f) => {
-                words = f.words();
-                pointer_regs(f)
-            }
-            None => layout.map_or(Vec::new(), |l| pointer_regs(&Form::Words(l))),
-        };
+        if let Some(f) = &form {
+            words = f.words();
+        }
         let regs: Vec<VReg> = (0..words).map(|_| self.reg()).collect();
         // A borrowed parameter's references are its caller's to release.
         if !decl.borrowed {
-            for at in pointers {
-                self.tracked.push(regs[at]);
+            match (&form, layout) {
+                (Some(f), _) => self.track(f, decl.ty, &regs),
+                (None, Some(l)) => self.track(&Form::Words(l), decl.ty, &regs),
+                (None, None) => {}
             }
         }
         self.locals[i] = regs;
@@ -520,23 +547,67 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.forms[i] = form;
     }
 
-    /// Takes the parameters that pass by value from their storage form
-    /// into their registers, or into a box when they are not split.
-    fn receive(&mut self, incoming: &[Option<Incoming>]) -> Result<(), Unsupported> {
+    /// Registers for the form of a parameter that goes into a box.
+    fn form_regs(&mut self, decl: &LocalDecl<'db>) -> Vec<VReg> {
+        let Some(f) = form(self.db, self.program, decl.ty) else {
+            return Vec::new();
+        };
+        let regs: Vec<VReg> = (0..f.words()).map(|_| self.reg()).collect();
+        if !decl.borrowed {
+            self.track(&f, decl.ty, &regs);
+        }
+        regs
+    }
+
+    /// How many words local `i` has when it is not split.
+    fn words(&self, i: usize, decl: &LocalDecl<'db>) -> usize {
+        let words = layout(self.db, self.program, decl.ty).map_or(0, Layout::words);
+        // An environment is passed as a word even when it holds nothing.
+        match i == 0 && self.mir.env {
+            true => words.max(1),
+            false => words,
+        }
+    }
+
+    /// Takes the parameters whose locals have registers of their own into
+    /// them, those that pass by value from their storage form, and into a box
+    /// when they are not split. The boxes come last: allocating one may trap,
+    /// and then the other parameters must be in tracked registers. How many
+    /// instructions come before the boxes.
+    fn receive(&mut self, incoming: &[Option<Incoming>]) -> Result<usize, Unsupported> {
+        let mut boxes = Vec::new();
         for (i, words) in incoming.iter().enumerate() {
-            let Some((words, _, slots)) = words else {
+            let Some(Incoming {
+                words,
+                storage,
+                unboxed,
+            }) = words
+            else {
+                continue;
+            };
+            let Some((_, slots)) = storage else {
+                self.assign(Local(i as u32), words.clone())?;
                 continue;
             };
             let ty = self.local_ty(Local(i as u32));
             let f = form(self.db, self.program, ty).ok_or("records of this type")?;
             let regs = self.unpack(slots, words, f.words());
-            let values = match self.forms[i] {
-                Some(_) => regs,
-                None => self.boxed(ty, &f, &regs)?,
-            };
+            match self.forms[i] {
+                Some(_) => self.assign(Local(i as u32), regs)?,
+                None => {
+                    for (&dst, src) in unboxed.iter().zip(regs) {
+                        self.push(Inst::Move { dst, src });
+                    }
+                    boxes.push((i, ty, f, unboxed));
+                }
+            }
+        }
+        let received = self.current.1.len();
+        for (i, ty, f, unboxed) in boxes {
+            let values = self.boxed(ty, &f, unboxed)?;
             self.assign(Local(i as u32), values)?;
         }
-        Ok(())
+        Ok(received)
     }
 
     fn reg(&mut self) -> VReg {
@@ -821,8 +892,6 @@ impl<'a, 'db> Lower<'a, 'db> {
             Statement::Leave(local) => self.count(*local, Count::Leave),
             Statement::Outlive(local) => self.count(*local, Count::Outlive),
             Statement::Outlived(local) => self.count(*local, Count::Outlived),
-            // Only liveness asks for it.
-            Statement::Hold(_) => Ok(()),
             Statement::Reclaim { local, token, kept } => self.reclaim(*local, *token, kept),
             Statement::Poll => {
                 self.push(Inst::Poll);
@@ -903,49 +972,6 @@ fn words_form(f: &Form<'_>) -> bool {
                 Form::Words(Layout::Zero | Layout::Imm(_) | Layout::Tag | Layout::Box)
             )
         }),
-    }
-}
-
-/// The registers of a value in a form that hold a reference or nothing,
-/// which a trap releases: a box pointer, a string's first word and a
-/// function value's environment. A union's register is one when it is for
-/// each member that has it, and the others leave it zero; one that holds
-/// a number for some member is not.
-fn pointer_regs(f: &Form<'_>) -> Vec<usize> {
-    match f {
-        Form::Words(Layout::Box | Layout::Pair) => vec![0],
-        Form::Words(Layout::Closure) => vec![1],
-        Form::Words(_) => Vec::new(),
-        Form::Fields(fields) => {
-            let mut out = Vec::new();
-            let mut at = 0;
-            for (_, _, inner) in fields {
-                out.extend(pointer_regs(inner).into_iter().map(|r| at + r));
-                at += inner.words();
-            }
-            out
-        }
-        Form::Union(members) => {
-            let own: Vec<(usize, Vec<usize>)> = members
-                .iter()
-                .map(|(_, m)| (m.words(), pointer_regs(m)))
-                .collect();
-            (0..f.words() - 1)
-                .filter(|r| {
-                    let mut any = false;
-                    for (n, pointers) in &own {
-                        if r < n {
-                            if !pointers.contains(r) {
-                                return false;
-                            }
-                            any = true;
-                        }
-                    }
-                    any
-                })
-                .map(|r| r + 1)
-                .collect()
-        }
     }
 }
 

@@ -868,20 +868,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             }
             _ => {}
         }
-        // The signal handlers around a trap stay active while what was
-        // created under them is given up (§11.3).
-        if let Terminator::Trap { .. } = &terminator {
-            let handlers = self.handlers.iter().flat_map(|block| &block.closures);
-            let held: Vec<Local> = handlers
-                .filter_map(|closure| match closure {
-                    Operand::Local(l) => Some(*l),
-                    Operand::Const(_) => None,
-                })
-                .collect();
-            if !held.is_empty() {
-                self.push(Statement::Hold(held));
-            }
-        }
         self.block_catch[self.current.index()] = landing;
         let slot = &mut self.blocks[self.current.index()].1;
         assert!(slot.is_none(), "a block ends once");

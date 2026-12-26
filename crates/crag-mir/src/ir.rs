@@ -600,7 +600,8 @@ pub enum Intrinsic<'db> {
     /// mark (§11.3).
     SignalOn,
     /// Forgets the handlers since the mark; the function values after it,
-    /// those handlers, stay live until then.
+    /// those handlers, stay live until then. Liveness keeps every handler
+    /// live while it is registered, also where the code leaves otherwise.
     SignalReset,
     /// Gives up what a trap or a rerun left on its way here, `Leave`d
     /// values of this code included, runs the dispose handlers of it, and
@@ -897,13 +898,11 @@ pub enum Statement<'db> {
     /// trap or a rerun has left the code: only statements that run no other
     /// code come between this and the trap, or the `Unwound` where it
     /// landed. A `Release` there would run dispose handlers in the middle of
-    /// it, and could free what a signal handler still needs (§11.3). What
-    /// was left last goes first, so values are left in the order they were
-    /// made (§13.1).
+    /// it, and could free what a signal handler still needs (§11.3). Of what
+    /// a frame leaves, the local with the highest number goes first, in
+    /// whatever order they are left: locals are numbered in the order in
+    /// which their values are created (§13.1).
     Leave(Local),
-    /// Keeps the locals alive up to here: the function values of signal
-    /// handlers that are still registered where the code traps.
-    Hold(Vec<Local>),
     /// The value of the local, which may have dispose handlers to run, was
     /// there before the signal handler just registered and lives on: a trap
     /// gives it up after that handler (§13.1).
@@ -1215,7 +1214,6 @@ impl<'db> Statement<'db> {
             | Statement::Leave(l)
             | Statement::Outlive(l)
             | Statement::Outlived(l) => vec![l],
-            Statement::Hold(locals) => locals.iter_mut().collect(),
             Statement::Reclaim { local, token, kept } => std::iter::once(local)
                 .chain(token.iter_mut())
                 .chain(kept.iter_mut().map(|(_, l)| l))
@@ -1345,13 +1343,7 @@ fn statement_text<'db>(db: &'db dyn Db, statement: &Statement<'db>) -> String {
         }
         Statement::Retain(local) => format!("retain _{}", local.0),
         Statement::Release(local) => format!("release _{}", local.0),
-        // The code gives the reference up here as well; when it takes
-        // effect is not shown.
-        Statement::Leave(local) => format!("release _{}", local.0),
-        Statement::Hold(locals) => {
-            let locals: Vec<String> = locals.iter().map(|l| format!("_{}", l.0)).collect();
-            format!("hold [{}]", locals.join(", "))
-        }
+        Statement::Leave(local) => format!("leave _{}", local.0),
         Statement::Outlive(local) => format!("outlive _{}", local.0),
         Statement::Outlived(local) => format!("outlived _{}", local.0),
         Statement::Reclaim { local, token, kept } => {

@@ -273,6 +273,16 @@ pub enum Inst {
         size: u32,
         align: u32,
     },
+    /// Hands the reference in `reg` over to the runtime (`RuntimeFn::Leave`)
+    /// where the code is about to be left. The stack map of the call lists
+    /// the slot of `reg` alone.
+    Leave {
+        reg: VReg,
+    },
+    /// Reads `reg` and does nothing: a tracked register is alive up to here.
+    Keep {
+        reg: VReg,
+    },
     /// The stack check without a frame: a point where the runtime may stop
     /// the fiber. Producers place one on every loop back-edge.
     Poll,
@@ -292,6 +302,81 @@ pub enum Inst {
     /// function's own, with zero (Implementation Plan §11.10.1). The code
     /// object's `inlined_at` tells where it lies.
     Inlined(u32),
+}
+
+impl Inst {
+    /// The registers it reads.
+    pub fn reads(&self) -> Vec<VReg> {
+        match self {
+            Inst::Move { src, .. } | Inst::Un { src, .. } => vec![*src],
+            Inst::Bin { a, b, .. } | Inst::Cmp { a, b, .. } | Inst::Overflow { a, b, .. } => {
+                vec![*a, *b]
+            }
+            Inst::Select { cond, a, b, .. } => vec![*cond, *a, *b],
+            Inst::Call { args, .. }
+            | Inst::TryCall { args, .. }
+            | Inst::CallRuntime { args, .. } => args.clone(),
+            Inst::CallIndirect { callee, args, .. }
+            | Inst::TryCallIndirect { callee, args, .. } => {
+                args.iter().copied().chain([*callee]).collect()
+            }
+            Inst::Load { addr, .. } | Inst::LoadUnaligned { addr, .. } => vec![*addr],
+            Inst::Leave { reg } | Inst::Keep { reg } => vec![*reg],
+            Inst::Store { src, addr, .. } => vec![*src, *addr],
+            Inst::AtomicAdd { addr, value, .. } => vec![*addr, *value],
+            Inst::Step { values, .. } => values.clone(),
+            Inst::Const { .. }
+            | Inst::FuncAddr { .. }
+            | Inst::Context { .. }
+            | Inst::CellAddr { .. }
+            | Inst::DataAddr { .. }
+            | Inst::NativeAddr { .. }
+            | Inst::SidePush { .. }
+            | Inst::Poll
+            | Inst::Inlined(_) => Vec::new(),
+        }
+    }
+
+    /// The registers it assigns.
+    pub fn writes(&self) -> &[VReg] {
+        match self {
+            Inst::Un { dst, .. }
+            | Inst::Const { dst, .. }
+            | Inst::Move { dst, .. }
+            | Inst::Bin { dst, .. }
+            | Inst::Cmp { dst, .. }
+            | Inst::Overflow { dst, .. }
+            | Inst::Select { dst, .. }
+            | Inst::FuncAddr { dst, .. }
+            | Inst::Context { dst }
+            | Inst::CellAddr { dst, .. }
+            | Inst::DataAddr { dst, .. }
+            | Inst::NativeAddr { dst, .. }
+            | Inst::Load { dst, .. }
+            | Inst::LoadUnaligned { dst, .. }
+            | Inst::AtomicAdd { dst, .. }
+            | Inst::SidePush { dst, .. } => std::slice::from_ref(dst),
+            Inst::Call { dsts, .. }
+            | Inst::CallIndirect { dsts, .. }
+            | Inst::TryCall { dsts, .. }
+            | Inst::TryCallIndirect { dsts, .. }
+            | Inst::CallRuntime { dsts, .. } => dsts,
+            Inst::Store { .. }
+            | Inst::Leave { .. }
+            | Inst::Keep { .. }
+            | Inst::Poll
+            | Inst::Step { .. }
+            | Inst::Inlined(_) => &[],
+        }
+    }
+
+    /// Where the code goes on when the code it calls is left.
+    pub(crate) fn handlers(&self) -> &[(HandlerKind, BlockId)] {
+        match self {
+            Inst::TryCall { handlers, .. } | Inst::TryCallIndirect { handlers, .. } => handlers,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +424,41 @@ pub enum Term {
     },
 }
 
+impl Term {
+    /// The registers it reads.
+    pub fn reads(&self) -> Vec<VReg> {
+        match self {
+            Term::Branch { cond, .. } => vec![*cond],
+            Term::Return(values) => values.clone(),
+            Term::TailCall { args, .. } => args.clone(),
+            Term::TailCallIndirect { callee, args } => {
+                args.iter().copied().chain([*callee]).collect()
+            }
+            Term::Jump(_)
+            | Term::Trap { .. }
+            | Term::Rethrow
+            | Term::Raise { .. }
+            | Term::Caught { .. } => Vec::new(),
+        }
+    }
+
+    /// The blocks it may go on at.
+    pub(crate) fn targets(&self) -> Vec<BlockId> {
+        match self {
+            Term::Jump(b) | Term::Caught { handler: b, .. } => vec![*b],
+            Term::Branch {
+                then, otherwise, ..
+            } => vec![*then, *otherwise],
+            Term::Return(_)
+            | Term::TailCall { .. }
+            | Term::TailCallIndirect { .. }
+            | Term::Trap { .. }
+            | Term::Rethrow
+            | Term::Raise { .. } => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Block {
     pub insts: Vec<Inst>,
@@ -356,8 +476,11 @@ pub struct LirFunction {
     /// Registers holding owned values the runtime must be able to find while
     /// the function is suspended at a call: the unwinder drops them, the
     /// debugger shows them, hot reload checks them (Compiler Architecture
-    /// §10). At every call the live ones are in stack slots listed in the
-    /// code object's stack maps.
+    /// §10). Each owns a reference of its own while it is alive, also when
+    /// others hold the same box, and at every call the live ones are in
+    /// stack slots listed in the code object's stack maps. The slots lie in
+    /// the order of the registers' numbers, which producers give in the order
+    /// in which the values are created (Specification §13.1).
     pub tracked: Vec<VReg>,
     pub blocks: Vec<Block>,
     /// Bytes the code reads, such as the buffers of long string literals:
@@ -399,143 +522,49 @@ impl LirFunction {
         self.tracked.iter().try_for_each(reg)?;
         for b in &self.blocks {
             for inst in &b.insts {
+                inst.reads().iter().try_for_each(reg)?;
+                inst.writes().iter().try_for_each(reg)?;
+                inst.handlers().iter().try_for_each(|(_, h)| block(h))?;
                 match inst {
-                    Inst::Const { dst, .. }
-                    | Inst::Context { dst }
-                    | Inst::CellAddr { dst, .. } => reg(dst)?,
-                    Inst::NativeAddr { dst, native, .. } => {
-                        reg(dst)?;
-                        if *native as usize >= self.natives.len() {
-                            return Err(format!("C function {native} out of range"));
-                        }
+                    Inst::NativeAddr { native, .. } if *native as usize >= self.natives.len() => {
+                        return Err(format!("C function {native} out of range"));
                     }
-                    Inst::DataAddr { dst, data } => {
-                        reg(dst)?;
-                        if *data as usize >= self.data.len() {
-                            return Err(format!("static data {data} out of range"));
-                        }
+                    Inst::DataAddr { data, .. } if *data as usize >= self.data.len() => {
+                        return Err(format!("static data {data} out of range"));
                     }
-                    Inst::Move { dst, src } | Inst::Un { dst, src, .. } => {
-                        reg(dst)?;
-                        reg(src)?;
+                    Inst::Step { step, .. } if *step & crag_abi::STEP_CELL != 0 => {
+                        return Err(format!("step {step} out of range"));
                     }
-                    Inst::Bin { dst, a, b, .. }
-                    | Inst::Cmp { dst, a, b, .. }
-                    | Inst::Overflow { dst, a, b, .. } => {
-                        reg(dst)?;
-                        reg(a)?;
-                        reg(b)?;
+                    Inst::CallRuntime { dsts, .. } if dsts.len() > 2 => {
+                        return Err("a runtime call with more than 2 results".into());
                     }
-                    Inst::Select { dst, cond, a, b } => {
-                        [dst, cond, a, b].into_iter().try_for_each(reg)?;
+                    Inst::Call { dsts, .. }
+                    | Inst::CallIndirect { dsts, .. }
+                    | Inst::TryCall { dsts, .. }
+                    | Inst::TryCallIndirect { dsts, .. }
+                        if dsts.len() > 2 =>
+                    {
+                        return Err("a call with more than 2 results".into());
                     }
-                    Inst::Step { step, values, .. } => {
-                        if *step & crag_abi::STEP_CELL != 0 {
-                            return Err(format!("step {step} out of range"));
-                        }
-                        values.iter().try_for_each(reg)?;
+                    Inst::FuncAddr { returns, .. } if *returns > 2 => {
+                        return Err("a function with more than 2 results".into());
                     }
-                    Inst::CallRuntime { args, dsts, .. } => {
-                        if dsts.len() > 2 {
-                            return Err("a runtime call with more than 2 results".into());
-                        }
-                        args.iter().chain(dsts).try_for_each(reg)?;
+                    Inst::SidePush { align, .. } if !align.is_power_of_two() || *align > 4096 => {
+                        return Err(format!("side-stack alignment {align}"));
                     }
-                    Inst::Call { args, dsts, .. } => {
-                        if dsts.len() > 2 {
-                            return Err("a call with more than 2 results".into());
-                        }
-                        args.iter().chain(dsts).try_for_each(reg)?;
-                    }
-                    Inst::FuncAddr { dst, returns, .. } => {
-                        if *returns > 2 {
-                            return Err("a function with more than 2 results".into());
-                        }
-                        reg(dst)?;
-                    }
-                    Inst::CallIndirect { callee, args, dsts } => {
-                        if dsts.len() > 2 {
-                            return Err("a call with more than 2 results".into());
-                        }
-                        reg(callee)?;
-                        args.iter().chain(dsts).try_for_each(reg)?;
-                    }
-                    Inst::TryCall {
-                        args,
-                        dsts,
-                        handlers,
-                        ..
-                    } => {
-                        if dsts.len() > 2 {
-                            return Err("a call with more than 2 results".into());
-                        }
-                        args.iter().chain(dsts).try_for_each(reg)?;
-                        handlers.iter().try_for_each(|(_, h)| block(h))?;
-                    }
-                    Inst::TryCallIndirect {
-                        callee,
-                        args,
-                        dsts,
-                        handlers,
-                    } => {
-                        if dsts.len() > 2 {
-                            return Err("a call with more than 2 results".into());
-                        }
-                        reg(callee)?;
-                        args.iter().chain(dsts).try_for_each(reg)?;
-                        handlers.iter().try_for_each(|(_, h)| block(h))?;
-                    }
-                    Inst::Load { dst, addr, .. } | Inst::LoadUnaligned { dst, addr, .. } => {
-                        reg(dst)?;
-                        reg(addr)?;
-                    }
-                    Inst::Store { src, addr, .. } => {
-                        reg(src)?;
-                        reg(addr)?;
-                    }
-                    Inst::AtomicAdd {
-                        dst, addr, value, ..
-                    } => {
-                        [dst, addr, value].into_iter().try_for_each(reg)?;
-                    }
-                    Inst::SidePush { dst, align, .. } => {
-                        reg(dst)?;
-                        if !align.is_power_of_two() || *align > 4096 {
-                            return Err(format!("side-stack alignment {align}"));
-                        }
-                    }
-                    Inst::Poll | Inst::Inlined(_) => {}
+                    _ => {}
                 }
             }
-            match &b.term {
-                Term::Jump(target) => block(target)?,
-                Term::Branch {
-                    cond,
-                    then,
-                    otherwise,
-                } => {
-                    reg(cond)?;
-                    block(then)?;
-                    block(otherwise)?;
-                }
-                Term::Return(values) => {
-                    if values.len() != self.returns as usize {
-                        return Err(format!(
-                            "return of {} values in a function with {} results",
-                            values.len(),
-                            self.returns
-                        ));
-                    }
-                    values.iter().try_for_each(reg)?;
-                }
-                Term::TailCall { args, .. } => args.iter().try_for_each(reg)?,
-                Term::TailCallIndirect { callee, args } => {
-                    reg(callee)?;
-                    args.iter().try_for_each(reg)?;
-                }
-                Term::Trap { .. } => {}
-                Term::Caught { handler, .. } => block(handler)?,
-                Term::Raise { .. } | Term::Rethrow => {}
+            b.term.reads().iter().try_for_each(reg)?;
+            b.term.targets().iter().try_for_each(block)?;
+            if let Term::Return(values) = &b.term
+                && values.len() != self.returns as usize
+            {
+                return Err(format!(
+                    "return of {} values in a function with {} results",
+                    values.len(),
+                    self.returns
+                ));
             }
         }
         Ok(())

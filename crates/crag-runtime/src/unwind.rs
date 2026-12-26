@@ -48,8 +48,7 @@ use crag_abi::{
 
 use crate::die;
 use crate::fiber::{Fiber, STATUS_TRAPPED, TaskContext, Worker};
-use crate::leave::Gather;
-use crate::rc::holds_box;
+use crate::leave::{Gather, Kept};
 use crate::system::Words;
 use crate::text::make_text;
 
@@ -218,14 +217,23 @@ impl CodeMap {
         (code.0..code.1).contains(&pc).then(|| code.clone())
     }
 
-    /// The slots of the call returning to `ret`; none for a call that holds
-    /// no box across it, or for code not in the map.
-    fn slots(&self, ret: usize) -> Box<[u32]> {
+    /// The references in the slots that the stack map of the call returning to
+    /// `ret` lists, made with the stack pointer `sp`; none for code not in the
+    /// map.
+    ///
+    /// # Safety
+    ///
+    /// The frame that made the call is on the fiber's stack and waits for the
+    /// call to return.
+    pub(crate) unsafe fn kept(&self, fiber: &Fiber, ret: usize, sp: usize) -> Vec<Kept> {
         let map = self.pick(ret - 1);
-        match map.safepoints.binary_search_by_key(&ret, |s| s.0) {
-            Ok(i) => map.safepoints[i].1.clone(),
-            Err(_) => Box::default(),
-        }
+        let slots = match map.safepoints.binary_search_by_key(&ret, |s| s.0) {
+            Ok(i) => &map.safepoints[i].1[..],
+            Err(_) => &[],
+        };
+        // SAFETY: as the caller promises.
+        let kept = |&offset: &u32| unsafe { Kept::read(fiber, sp + offset as usize) };
+        slots.iter().filter_map(kept).collect()
     }
 }
 
@@ -433,13 +441,7 @@ unsafe fn unwind(
             if let Some(stack) = &mut stack {
                 code.frames_at(at, stack);
             }
-            let slots = code.slots(at);
-            let held = slots.iter().map(|&offset| {
-                // A function value's environment may be null, and the
-                // first word of an inline string no pointer.
-                ((sp + offset as usize) as *const *mut u8).read()
-            });
-            let held = held.filter(|&ptr| holds_box(ptr)).collect();
+            let held = code.kept(gather.fiber, at, sp);
             gather.frame(held, sp, fp);
             if fp == 0 {
                 return None;

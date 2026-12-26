@@ -36,6 +36,7 @@ mod borrow;
 mod build;
 mod checks;
 mod elide;
+mod handlers;
 mod inline;
 mod ir;
 mod liveness;
@@ -264,6 +265,11 @@ pub fn mir<'db>(
     if tier == Tier::Optimizing {
         insert_reuse(db, program, &mut body);
         elide_rc(db, program, &mut body, &lent);
+    }
+    if cfg!(debug_assertions)
+        && let Err(wrong) = handlers::check_exits(&body)
+    {
+        panic!("the MIR leaves wrongly: {wrong}\n{}", body.pretty(db));
     }
     Some(body)
 }
