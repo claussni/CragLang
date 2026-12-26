@@ -655,8 +655,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
     }
 
-    /// The signature of a concrete instance, its type arguments in place,
-    /// with the result inference gives when none is written.
     /// Whether a union has members that interpolation writes as they are.
     fn has_text_member(&self, ty: Ty<'db>) -> bool {
         let members = ty.members(self.db);
@@ -723,6 +721,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         result.is_some_and(|t| matches!(t.as_builtin(db), Some((Builtin::Str, _))))
     }
 
+    /// The signature of a concrete instance, its type arguments in place,
+    /// with all that its code gives: also a result, or errors, left to
+    /// inference.
     fn instance_signature(&self, instance: &Instance<'db>) -> Signature<'db> {
         let (db, program) = (self.db, self.program);
         let sig = signature(db, program, instance.function);
@@ -740,9 +741,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     ..p.clone()
                 })
                 .collect(),
-            result: sig
-                .result
-                .or_else(|| result_type(db, program, instance.function))
+            result: result_type(db, program, instance.function)
+                .or(sig.result)
                 .map(ty),
         }
     }

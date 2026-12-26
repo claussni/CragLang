@@ -340,12 +340,27 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
         match self.types.callee(expr).cloned() {
             Some(callee @ (Callee::Function(_) | Callee::Instance(_) | Callee::Slot(_))) => {
-                match self.callee_instance(&callee) {
-                    Some(instance) => {
-                        self.call_function(expr, &instance, &positional, fields, tail)
-                    }
-                    None => self.trap(TrapKind::Error, Some(expr)),
+                let Some(instance) = self.callee_instance(&callee) else {
+                    return self.trap(TrapKind::Error, Some(expr));
+                };
+                let ty = self.ty(expr);
+                let given = match callee {
+                    Callee::Slot(_) => self.instance_signature(&instance).result.unwrap_or(ty),
+                    _ => ty,
+                };
+                if given == ty {
+                    return self.call_function(expr, &instance, &positional, fields, tail);
                 }
+                // What fills a slot may give less than the form says (§4,
+                // §3.13.3; ruling 48 of 2026-12-26): the call has the type
+                // of the function, and its value is converted.
+                let outer = self.given.insert(expr, (None, given));
+                let op = self.call_function(expr, &instance, &positional, fields, false);
+                match outer {
+                    Some(outer) => self.given.insert(expr, outer),
+                    None => self.given.remove(&expr),
+                };
+                self.coerce(op, given, ty)
             }
             Some(Callee::Construct(ty)) => {
                 let ty = self.subst(ty);
@@ -580,8 +595,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             .zip(&dispatch.members)
             .fold(0, |n, (&i, members)| n * members.len() + i);
         let function = &functions[index];
-        let result = self.subst(dispatch.arms[index].result);
-        let params = self.instance_signature(function).params;
+        // What fills a slot may give less than the arm says.
+        let Signature { params, result, .. } = self.instance_signature(function);
+        let result = result.unwrap_or_else(|| self.subst(dispatch.arms[index].result));
         // The arguments go where a call puts them; the rest take their
         // defaults.
         let mut given: Vec<Option<Operand<'db>>> = vec![None; params.len()];

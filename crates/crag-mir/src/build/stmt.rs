@@ -471,11 +471,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             };
             self.assign(element, Rvalue::Read(place))
         });
-        let tag = |name: &str| {
-            prelude_item(db, self.program, name)
-                .map(|item| Ty::new(db, TyKind::Named(item, Vec::new())))
-        };
-        let (Some(greater), Some(equal)) = (tag("Greater"), tag("Equal")) else {
+        let [_, equal, greater] = self.ordering()[..] else {
             self.trap(TrapKind::Error, Some(iterable));
             return;
         };
@@ -487,9 +483,13 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 return true;
             };
             let args = vec![(Operand::Local(i), element), (last, element)];
-            let Some((order, _)) = this.call_filled(compare, args, iterable) else {
+            let Some((order, given)) = this.call_filled(compare, args, iterable) else {
                 return false;
             };
+            // It may give less than `Ordering` (§4).
+            let whole = this.form_result(crag_types::Derived::Compare);
+            let order = this.coerce(Operand::Local(order), given, whole);
+            let order = this.materialize(order, whole);
             this.terminate(Terminator::Switch {
                 place: Place::local(order),
                 cases: vec![(wanted, yes)],

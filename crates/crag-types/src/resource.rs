@@ -74,7 +74,6 @@ use crate::group::result_type;
 use crate::handler::{HandlerCode, declaring, dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
-use crate::serving::serving;
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// Whether a form is a resource form: one of its functions is marked
@@ -553,13 +552,10 @@ fn defined_with<'db>(
         return None;
     }
     let sig = signature(db, program, function);
-    // A consume function is written for its type: one that takes a type
-    // parameter there, however bounded, is none (§23.2 rule 3; ruling 37
-    // of 2026-12-26).
+    // It is written for its type: one that takes a type parameter there,
+    // however bounded, is none (§23.2 rule 3; ruling 47 of 2026-12-26).
     let first = sig.params.first()?;
-    if consume_slot(db, program, form, slot).is_some()
-        && !matches!(first.ty.kind(db), TyKind::Named(..))
-    {
+    if !matches!(first.ty.kind(db), TyKind::Named(..)) {
         return None;
     }
     let wanted: Vec<Ty<'db>> = signature(db, program, slot)
@@ -606,6 +602,23 @@ fn defines_for_every<'db>(
     })
 }
 
+/// The functions of the module of a declared type that have the name of
+/// `slot`.
+fn functions_of_module<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+    slot: ItemId<'db>,
+) -> impl Iterator<Item = ItemId<'db>> {
+    let module = *item.module(db);
+    let found = match module_scope(db, program, module).resolve(*slot.name(db)) {
+        Some(Resolution::Value { functions, .. }) => functions.as_slice(),
+        _ => &[],
+    };
+    let own = move |f: &ItemId<'db>| *f.module(db) == module;
+    found.iter().copied().filter(own)
+}
+
 /// Whether the module of a declared type defines what a resource form
 /// asks of it for `slot` (§23.2 rule 3).
 fn defined<'db>(
@@ -616,9 +629,8 @@ fn defined<'db>(
     slot: ItemId<'db>,
 ) -> bool {
     let ty = declaring(db, program, type_identity(db, program, item));
-    serving(db, program, item)
-        .iter()
-        .any(|&(s, f)| s == slot && defines_for_every(db, program, f, form, slot, ty))
+    functions_of_module(db, program, item, slot)
+        .any(|f| defines_for_every(db, program, f, form, slot, ty))
 }
 
 /// Whether the module of the resource type that `bound` is asked of lacks
@@ -662,10 +674,8 @@ pub(crate) fn own_functions<'db>(
         let written = signature(db, program, f).result;
         gives(db, program, (f, &args, written), (bound.form, slot), ty).then_some(f)
     };
-    serving(db, program, *item)
-        .iter()
-        .filter(|&&(s, _)| s == slot)
-        .filter_map(|&(_, f)| own(f))
+    functions_of_module(db, program, *item, slot)
+        .filter_map(own)
         .collect()
 }
 

@@ -142,10 +142,31 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     }
 
     /// The function of its own a part of a type has where the derived
-    /// function was called.
-    fn own_part(&self, ty: Ty<'db>) -> Option<Instance<'db>> {
-        let parts = self.instance.parts(self.db);
-        parts.iter().find(|(t, _)| *t == ty).map(|(_, f)| f.clone())
+    /// function was called. One that may give more than its form says, an
+    /// error, is none.
+    fn own_part(&self, op: Derived, ty: Ty<'db>) -> Option<Instance<'db>> {
+        let (db, program) = (self.db, self.program);
+        let (_, own) = self.instance.parts(db).iter().find(|(t, _)| *t == ty)?;
+        let given = self.instance_signature(own).result?;
+        crag_types::is_subtype(db, program, given, self.form_result(op)).then(|| own.clone())
+    }
+
+    /// What a type's own function gives by its form.
+    pub(super) fn form_result(&self, op: Derived) -> Ty<'db> {
+        match op {
+            Derived::Equals => self.bool_ty,
+            Derived::Compare => crag_types::normalize(self.db, self.program, self.ordering()).0,
+            Derived::Show | Derived::Hash => self.derived_result(op),
+        }
+    }
+
+    /// The members of `Ordering`, in their order.
+    pub(super) fn ordering(&self) -> Vec<Ty<'db>> {
+        ["Less", "Equal", "Greater"]
+            .iter()
+            .filter_map(|n| prelude_item(self.db, self.program, n))
+            .map(|item| Ty::new(self.db, TyKind::Named(item, Vec::new())))
+            .collect()
     }
 
     /// Whether the derived function of a form, for a type, meets one of
@@ -161,7 +182,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             if seen.contains(&part) {
                 continue;
             }
-            if self.own_part(part).is_some() {
+            if self.own_part(op, part).is_some() {
                 return true;
             }
             seen.push(part);
@@ -173,7 +194,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// What the walk gives for a part: by its type's own function, else as
     /// for the whole.
     fn part(&mut self, op: Derived, ty: Ty<'db>, values: Vec<Operand<'db>>) -> Operand<'db> {
-        match self.own_part(ty) {
+        match self.own_part(op, ty) {
             Some(own) => self.own(op, &own, ty, values),
             None => self.derived(op, ty, values),
         }
@@ -219,18 +240,18 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             .map(|(v, p)| self.coerce(v, ty, p.ty))
             .collect();
         let code = InstanceKey::of(self.db, own);
-        let value = self.call_code(code, args, result, SITE);
+        let value = Operand::Local(self.call_code(code, args, result, SITE));
+        // It may give less than its form says (§4).
+        let to = self.form_result(op);
+        let value = self.coerce(value, result, to);
         match op {
-            Derived::Show | Derived::Hash => {
-                let to = self.derived_result(op);
-                self.coerce(Operand::Local(value), result, to)
-            }
+            Derived::Show | Derived::Hash => value,
             Derived::Equals => {
                 let int_ty = self.int();
                 let out = self.temp(int_ty);
                 let (yes, no, join) = (self.new_block(), self.new_block(), self.new_block());
                 self.terminate(Terminator::Branch {
-                    cond: Operand::Local(value),
+                    cond: value,
                     then: yes,
                     otherwise: no,
                 });
@@ -243,11 +264,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 Operand::Local(out)
             }
             Derived::Compare => {
-                let cases: Vec<Ty<'db>> = ["Less", "Equal", "Greater"]
-                    .iter()
-                    .filter_map(|n| prelude_item(self.db, self.program, n))
-                    .map(|item| Ty::new(self.db, TyKind::Named(item, Vec::new())))
-                    .collect();
+                let value = self.materialize(value, to);
+                let cases = self.ordering();
                 let int_ty = self.int();
                 let out = self.temp(int_ty);
                 let join = self.new_block();
@@ -311,7 +329,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                         cases.sort_by_key(key);
                         cases.push(ty);
                         self.by_case(op, ty, &cases, values, |b, op, case, values| {
-                            match b.own_part(case).filter(|_| case != ty) {
+                            match b.own_part(op, case).filter(|_| case != ty) {
                                 Some(own) => b.own(op, &own, case, values),
                                 None => b.fields(op, case, values),
                             }
@@ -443,7 +461,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let db = self.db;
         if let TyKind::Named(item, _) = case.kind(db)
             && let TypeDefKind::Tag = type_def(db, self.program, *item).kind
-            && self.own_part(case).is_none()
+            && self.own_part(op, case).is_none()
         {
             return match op {
                 Derived::Show => Operand::Const(Constant::Str(item.name(db).text(db).clone())),

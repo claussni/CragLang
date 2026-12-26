@@ -62,6 +62,18 @@ impl<'db> FormBound<'db> {
         format!("{}[{}]", self.form.name(db).text(db), args.join(", "))
     }
 
+    /// Whether a requirement asks a resource form of a declared type, as
+    /// `where Looks[Two]`. The declaration of the type answers it for all
+    /// arguments, and its own functions are called as they are, so it brings
+    /// a function no slots and asks for none to be filled. So what fills a
+    /// slot never leads back to the type it is a function of.
+    fn of_declared(&self, db: &'db dyn Db, program: Program) -> bool {
+        matches!(
+            self.args.first().map(|t| t.kind(db)),
+            Some(TyKind::Named(..))
+        ) && resource_form(db, program, self.form)
+    }
+
     pub(crate) fn subst(
         &self,
         db: &'db dyn Db,
@@ -892,11 +904,15 @@ fn param_bound_cycle<'db>(
 }
 
 /// The slots of a generic function: for each form of its bounds, each of
-/// the form's functions with the bound's type arguments.
+/// the form's functions with the bound's type arguments. A requirement that
+/// a declaration answers has none (`FormBound::of_declared`).
 #[crag_db::tracked(returns(ref))]
 pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<Slot<'db>> {
     let mut slots = Vec::new();
     for (i, bound) in bounds(db, program, item).forms.iter().enumerate() {
+        if bound.of_declared(db, program) {
+            continue;
+        }
         for &function in &form_def(db, program, bound.form).slots {
             let sig = signature(db, program, function);
             let at = |t: Ty<'db>| subst(db, program, t, bound.form, &bound.args);
@@ -917,6 +933,28 @@ pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<S
         }
     }
     slots
+}
+
+/// The functions that stand for a slot in the body of `item` where a bound
+/// brings none (`FormBound::of_declared`): those of the declared type, each
+/// once, visible there or not.
+pub(crate) fn answered<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+    slot: ItemId<'db>,
+) -> Vec<ItemId<'db>> {
+    let asks = |b: &&FormBound<'db>| {
+        b.of_declared(db, program) && form_def(db, program, b.form).slots.contains(&slot)
+    };
+    let forms = bounds(db, program, item).forms.iter().filter(asks);
+    let mut found = Vec::new();
+    for own in forms.flat_map(|b| own_functions(db, program, b, slot)) {
+        if !found.contains(&own) {
+            found.push(own);
+        }
+    }
+    found
 }
 
 /// Where a call is written: the module whose functions fill slots, and the
@@ -943,12 +981,6 @@ struct Within {
     /// type then, and of its slots only those of resource forms are known
     /// there: what fills them, the type argument itself says.
     dying: bool,
-    /// The module of a resource type, when what its own function requires
-    /// is fitted. It is looked up there first, as at the declaration of the
-    /// type, so that the type fits its form everywhere by the same
-    /// functions. Only what the module can't know, such as the form of a
-    /// type argument, is looked up where the form is asked.
-    home: Option<ModuleId>,
 }
 
 /// The instance of a generic function with these type arguments, if they
@@ -986,8 +1018,8 @@ enum Lookup<'a, 'db> {
     /// For a call: a derived function the lookup chooses gets its parts.
     Call,
     /// For this function of a resource form, asked of this type: as for a
-    /// call, but only the type's own functions are candidates, and without
-    /// one the same slot of a generic caller (§23.3.4 rule 7).
+    /// call, but only a declared type's own functions are candidates, and for
+    /// a type parameter the same slot of the caller (§23.3.4 rule 7).
     Own(ItemId<'db>, &'a FormBound<'db>),
     /// For a function of a type's own: one that writes its parts through
     /// itself is looked up in its own body, before its errors are known,
@@ -1039,21 +1071,17 @@ fn instantiate_at<'db>(
     }
     let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
     check_written_markers(db, program, function, &known, true)?;
-    let somewhere = |fit: &dyn Fn(CallSite<'db>, Within) -> Result<_, FitError<'db>>| {
-        let inner = Within {
-            home: None,
-            ..within
-        };
-        let home = within.home.filter(|&home| home != at.module);
-        let declared = home.and_then(|module| fit(CallSite { module, ..at }, inner).ok());
-        declared.map_or_else(|| fit(at, inner), Ok)
-    };
     let mut fillings = Vec::new();
     // Without all of them, the instance has none (`Instance::fillings`).
     let mut lacks = false;
     for bound in &b.forms {
+        let answered = bound.of_declared(db, program);
         let bound = bound.subst(db, program, function, args);
-        match somewhere(&|at, within| fit_slots(db, program, &bound, at, within))? {
+        if answered {
+            fits(db, program, &bound, at, within)?;
+            continue;
+        }
+        match fit_slots(db, program, &bound, at, within)? {
             Some(more) => fillings.extend(more),
             None => lacks = true,
         }
@@ -1071,9 +1099,7 @@ fn instantiate_at<'db>(
         }) {
             return Err(refused);
         }
-        let holds = |f: &FormBound<'db>| {
-            somewhere(&|at, within| fits(db, program, f, at, within).map(|()| None)).is_ok()
-        };
+        let holds = |f: &FormBound<'db>| fits(db, program, f, at, within).is_ok();
         if !union.iter().any(holds) {
             return Err(FitError::NoneOf { forms: union });
         }
@@ -1469,7 +1495,6 @@ fn fill<'db>(
         }
         let inner = Within {
             depth: within.depth + 1,
-            home: matches!(lookup, Lookup::Own(..)).then_some(*f.module(db)),
             ..within
         };
         let sig = signature(db, program, f);
@@ -1528,9 +1553,8 @@ fn fill<'db>(
     }
     if let Some(caller) = at.caller {
         let forms = &bounds(db, program, caller).forms;
-        let none = found.is_empty();
         let candidate = |slot: &Slot<'db>| match lookup {
-            Lookup::Own(asked, _) => none && slot.function == asked,
+            Lookup::Own(asked, _) => slot.function == asked,
             _ => !within.dying || resource_form(db, program, forms[slot.bound as usize].form),
         };
         for (k, slot) in slots(db, program, caller).iter().enumerate() {

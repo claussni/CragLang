@@ -46,7 +46,6 @@ mod refine;
 mod relate;
 mod resource;
 mod result;
-mod serving;
 mod transport;
 mod ty;
 

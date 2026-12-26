@@ -820,8 +820,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let ops: Vec<Operand<'db>> = args.iter().map(|&(l, _)| Operand::Local(l)).collect();
         let result = self.result;
         if let Some(primitive) = self.primitive_of(instance) {
-            let op = self.primitive_ops(expr, primitive, result, ops);
-            return self.finish_dest(op, result, Dest::Return);
+            let ty = self.instance_signature(instance).result.unwrap_or(result);
+            let op = self.primitive_ops(expr, primitive, ty, ops);
+            return self.finish_dest(op, ty, Dest::Return);
         }
         let Some(func) = self.callable(expr, instance) else {
             return self.finish_dest(self.unit(), result, Dest::Return);

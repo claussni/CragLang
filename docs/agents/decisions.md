@@ -1635,3 +1635,45 @@ Format:
   the order in Plan §11.13.
 - Alternatives: the plan's steps 1a to 2e with both syntaxes side by side.
 - By: maintainer, 2026-12-26 (recorded by the session)
+
+## 2026-12-26: Functions written for a resource type, and narrower results (resource-declaration, steps 2 and 2a, round 5)
+- Context: plan `resource-declaration`, steps 2 and 2a; §3.13.3, §4, §4.6,
+  §5.6.1, §23.2 rule 3, §23.3.4 rule 7; rulings 47 and 48. Corrects the
+  entry "Which functions serve a resource type": points 1 and 2 are gone
+  with `crate::serving`, and point 5 is replaced by points 1 and 2 here.
+  Its points 3, 4, 6 and 7 remain.
+- Decision:
+  1. Whether a type has the functions of a form is read from the
+     declarations of its module: the functions with the slot's name whose
+     first parameter names the type (`resource::defined_with`), the same for
+     every slot. At the declaration one of them must take every instance
+     (`defines_for_every`).
+  2. What such a function requires is looked up where the call is written,
+     through the form as in a direct call, and nowhere else. So a call from
+     another module is refused if it doesn't see what fills the
+     requirement, though the type's module does.
+  3. A requirement of a resource form on a declared type (`where
+     Looks[Two]`, `FormBound::of_declared`) is answered by the declaration
+     of the type. It brings the function no slots and asks for none to be
+     filled, so filling a slot never comes back to a type this way, and no
+     limit is needed. In the body, the type's own functions stand for the
+     slots, visible there or not (`generic::answered`).
+  4. So such a function must require itself what the type's functions
+     require: `fn peek[U](b: Box[U]) where Looks[Box[U]]` can't call a
+     `look[T: Key](b: Box[T])` without `U: Key` (E0502). It was accepted
+     before. Ruling 42 removes these requirements altogether.
+  5. A call of a slot has the type of the function that fills it until its
+     value is converted to what the form says (`MirBuilder::call`), so every
+     kind of call converts, a consume call included. The same holds for an
+     arm of a lifted call, a built-in function used as a value, and
+     `compare` where the compiler calls it itself, in a `for` over a range
+     and in the derived functions. Such a call is no tail call, as for any
+     call whose result is converted.
+  6. A type's own `show`, `equals`, `compare` or `hash` that may also give
+     an error left to inference is not used by the derived functions: it
+     gives more than the form says.
+- Alternatives: 3: remembering which requirements are being asked (rejected:
+  one that grows, as `Looks[Box[List[U]]]`, needs a limit as well). 5:
+  converting at each place that calls (rejected: one more route to
+  remember).
+- By: implementer, 2026-12-26

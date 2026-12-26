@@ -584,11 +584,15 @@ impl<'a, 'db> Infer<'a, 'db> {
 
     /// The functions a name may call: declared functions, and the slots
     /// of the generic function being checked, one per bound that requires
-    /// the form's function.
+    /// the form's function, or the functions that stand for them.
     pub(super) fn candidates(&self, functions: &[ItemId<'db>]) -> Vec<Candidate<'db>> {
         let db = self.db;
+        let slot = |f: &&ItemId<'db>| *f.kind(db) == ItemKind::Slot;
+        let caller = |&f: &ItemId<'db>| Some(answered(db, self.program, self.generic?, f));
+        let own = functions.iter().filter(slot).filter_map(caller).flatten();
+        let own = own.filter(|f| !functions.contains(f));
         let mut candidates = Vec::new();
-        for &function in functions {
+        for function in functions.iter().copied().chain(own) {
             if *function.kind(db) == ItemKind::Slot {
                 for (k, slot) in self.slots().iter().enumerate() {
                     if slot.function == function {
