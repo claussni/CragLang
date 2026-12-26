@@ -44,7 +44,7 @@ use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
 use crate::resource::{
     consume_filler, consume_slot, contains_resource, declares, lacks_function, names_resource,
-    own_function, refused_arguments, refused_by_result, resource_form,
+    own_functions, refused_arguments, refused_by_result, resource_form,
 };
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -168,10 +168,8 @@ pub struct Instance<'db> {
     pub function: ItemId<'db>,
     pub args: Vec<Ty<'db>>,
     /// One per slot of the function, in the order of `slots`. None at all
-    /// where a slot of a resource form is left open: the module of the type
-    /// lacks the function, which its declaration is refused for (E0668), or
-    /// the instance fills a slot of the bound it asks itself
-    /// (`crate::circle`).
+    /// where the module of a resource type lacks a function that a slot
+    /// asks for, which the declaration of the type is refused for (E0668).
     pub fillings: Vec<Filling<'db>>,
     /// For one of the prelude's derived functions, the functions of their
     /// own that the parts of its type argument have where the call is
@@ -932,44 +930,25 @@ pub struct CallSite<'db> {
 /// How deep generic functions may fill each other's slots.
 const MAX_DEPTH: u32 = 8;
 
-/// How often one bound of a resource form may be fitted inside itself,
-/// each time for another function: what an instance holds grows by the
-/// number of the form's functions with each.
-const MAX_NESTED: usize = 3;
-
-/// What is being fitted around a lookup: how many generic functions, and
-/// the bounds their instances ask.
+/// What a lookup is made for.
 #[derive(Clone, Copy, Default)]
-struct Within<'a, 'db> {
+struct Within {
+    /// How many generic functions are being fitted around it.
     depth: u32,
-    bound: Option<&'a Fitting<'a, 'db>>,
-}
-
-/// A bound of a generic function that is being fitted, inside another.
-struct Fitting<'a, 'db> {
-    function: ItemId<'db>,
-    args: &'a [Ty<'db>],
-    bound: &'a FormBound<'db>,
-    outer: Option<&'a Fitting<'a, 'db>>,
-}
-
-impl<'db> Fitting<'_, 'db> {
-    /// Whether the same bound is being fitted around this one, for the
-    /// same function or too often to go on.
-    fn repeats(&self) -> bool {
-        let mut nested = 0;
-        let mut outer = self.outer;
-        while let Some(o) = outer {
-            if o.bound == self.bound {
-                nested += 1;
-                if nested == MAX_NESTED || (o.function == self.function && o.args == self.args) {
-                    return true;
-                }
-            }
-            outer = o.outer;
-        }
-        false
-    }
+    /// Only whether bounds hold is asked, for the declaration of a resource
+    /// type: that a type fits a resource form its own declaration says, so
+    /// no function of the form is looked up and nothing is asked twice.
+    declared: bool,
+    /// The function asked for runs where a value dies. The caller is the
+    /// type then, and of its slots only those of resource forms are known
+    /// there: what fills them, the type argument itself says.
+    dying: bool,
+    /// The module of a resource type, when what its own function requires
+    /// is fitted. It is looked up there first, as at the declaration of the
+    /// type, so that the type fits its form everywhere by the same
+    /// functions. Only what the module can't know, such as the form of a
+    /// type argument, is looked up where the form is asked.
+    home: Option<ModuleId>,
 }
 
 /// The instance of a generic function with these type arguments, if they
@@ -985,15 +964,30 @@ pub fn instantiate<'db>(
         .map(|i| with_parts(db, program, i, at))
 }
 
+/// As `instantiate`, for a function that a lifecycle handler names: `at` is
+/// where its type is declared.
+pub(crate) fn instantiate_handler<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    args: &[Ty<'db>],
+    at: CallSite<'db>,
+) -> Result<Instance<'db>, FitError<'db>> {
+    let within = Within {
+        dying: true,
+        ..Within::default()
+    };
+    instantiate_at(db, program, function, args, at, within).map(|i| with_parts(db, program, i, at))
+}
+
 /// How `fill` looks a function up.
 #[derive(Clone, Copy)]
 enum Lookup<'a, 'db> {
     /// For a call: a derived function the lookup chooses gets its parts.
     Call,
     /// For this function of a resource form, asked of this type: as for a
-    /// call, but only the type's own functions count, and the slots of a
-    /// generic caller. No other function stands in for them (§23.3.4 rule
-    /// 7), so none is looked into.
+    /// call, but only the type's own functions are candidates, and without
+    /// one the same slot of a generic caller (§23.3.4 rule 7).
     Own(ItemId<'db>, &'a FormBound<'db>),
     /// For a function of a type's own: one that writes its parts through
     /// itself is looked up in its own body, before its errors are known,
@@ -1023,7 +1017,7 @@ fn instantiate_at<'db>(
     function: ItemId<'db>,
     args: &[Ty<'db>],
     at: CallSite<'db>,
-    within: Within<'_, 'db>,
+    within: Within,
 ) -> Result<Instance<'db>, FitError<'db>> {
     if let Err((form, ty)) = derivable(db, program, function, args, at.module) {
         return Err(FitError::NotDerived {
@@ -1045,35 +1039,27 @@ fn instantiate_at<'db>(
     }
     let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
     check_written_markers(db, program, function, &known, true)?;
+    let somewhere = |fit: &dyn Fn(CallSite<'db>, Within) -> Result<_, FitError<'db>>| {
+        let inner = Within {
+            home: None,
+            ..within
+        };
+        let home = within.home.filter(|&home| home != at.module);
+        let declared = home.and_then(|module| fit(CallSite { module, ..at }, inner).ok());
+        declared.map_or_else(|| fit(at, inner), Ok)
+    };
+    let mut fillings = Vec::new();
     // Without all of them, the instance has none (`Instance::fillings`).
-    let mut fillings = Some(Vec::new());
+    let mut lacks = false;
     for bound in &b.forms {
         let bound = bound.subst(db, program, function, args);
-        let fitting = Fitting {
-            function,
-            args,
-            bound: &bound,
-            outer: within.bound,
-        };
-        // Whether a type fits a resource form is known without its
-        // functions, so one of them may ask for the form itself.
-        let filled = match nominal_fit(db, program, &bound) {
-            Some(fit) if fitting.repeats() => {
-                fit?;
-                None
-            }
-            _ => {
-                let within = Within {
-                    bound: Some(&fitting),
-                    ..within
-                };
-                fit_slots(db, program, &bound, at, within)?
-            }
-        };
-        fillings = fillings.zip(filled).map(|(mut all, more)| {
-            all.extend(more);
-            all
-        });
+        match somewhere(&|at, within| fit_slots(db, program, &bound, at, within))? {
+            Some(more) => fillings.extend(more),
+            None => lacks = true,
+        }
+    }
+    if lacks {
+        fillings.clear();
     }
     for union in &b.any_of {
         let union: Vec<FormBound<'db>> = union
@@ -1085,10 +1071,10 @@ fn instantiate_at<'db>(
         }) {
             return Err(refused);
         }
-        if !union
-            .iter()
-            .any(|f| fits(db, program, f, at, within).is_ok())
-        {
+        let holds = |f: &FormBound<'db>| {
+            somewhere(&|at, within| fits(db, program, f, at, within).map(|()| None)).is_ok()
+        };
+        if !union.iter().any(holds) {
             return Err(FitError::NoneOf { forms: union });
         }
     }
@@ -1097,7 +1083,7 @@ fn instantiate_at<'db>(
     Ok(Instance {
         function,
         args: args.to_vec(),
-        fillings: fillings.unwrap_or_default(),
+        fillings,
         parts: Vec::new(),
     })
 }
@@ -1123,9 +1109,13 @@ pub(crate) fn bounds_follow<'db>(
         module: *owner.module(db),
         caller: Some(owner),
     };
+    let within = Within {
+        declared: true,
+        ..Within::default()
+    };
     let fixed = |f: &FormBound<'db>| {
         (resource_form(db, program, f.form) || !f.args.iter().any(|&t| mentions_any(db, t)))
-            && fits(db, program, f, at, Within::default()).is_ok()
+            && fits(db, program, f, at, within).is_ok()
     };
     let names = type_param_names(db, program, function);
     let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
@@ -1159,7 +1149,7 @@ fn fits<'db>(
     program: Program,
     bound: &FormBound<'db>,
     at: CallSite<'db>,
-    within: Within<'_, 'db>,
+    within: Within,
 ) -> Result<(), FitError<'db>> {
     let mut forms = Vec::new();
     let mut any_of = Vec::new();
@@ -1169,12 +1159,11 @@ fn fits<'db>(
         for (arg, marker) in form_markers(db, program, form) {
             check_marker(db, program, names[marker.param as usize], arg, marker)?;
         }
-        match nominal_fit(db, program, form) {
-            Some(fit) => fit?,
-            None => {
-                fit_slots(db, program, form, at, within)?;
-            }
-        }
+        let within = Within {
+            declared: true,
+            ..within
+        };
+        fit_slots(db, program, form, at, within)?;
     }
     for union in &any_of {
         if let Some(refused) = union.iter().find_map(|f| {
@@ -1252,7 +1241,7 @@ fn refuse_ordinary<'db>(
 /// declaration alone (§23.2 rule 2); none for an ordinary form. A type that
 /// is itself given a resource wrongly has no functions, and that is what is
 /// wrong with it.
-fn nominal_fit<'db>(
+pub(crate) fn nominal_fit<'db>(
     db: &'db dyn Db,
     program: Program,
     bound: &FormBound<'db>,
@@ -1277,8 +1266,9 @@ fn nominal_fit<'db>(
 /// resource form asks that its type declares it, and a consume function
 /// fills only a consume slot.
 ///
-/// None when the type's module lacks a function that the form asks for.
-/// The declaration of the type is refused for it (E0668), and the type fits
+/// None when the functions of a resource form are not looked up
+/// (`Within::declared`), and when the type's module lacks one of them. The
+/// declaration of the type is refused for that (E0668), and the type fits
 /// the form all the same: whatever asks for the form is no second mistake
 /// (ruling 25 of 2026-12-25).
 fn fit_slots<'db>(
@@ -1286,7 +1276,7 @@ fn fit_slots<'db>(
     program: Program,
     bound: &FormBound<'db>,
     at: CallSite<'db>,
-    within: Within<'_, 'db>,
+    within: Within,
 ) -> Result<Option<Vec<Filling<'db>>>, FitError<'db>> {
     let holds = |ty: Ty<'db>| contains_resource(db, program, ty);
     if let Some(refused) = ordinary_of_resource(db, program, bound, &holds) {
@@ -1296,16 +1286,9 @@ fn fit_slots<'db>(
     // and the type's own functions fill its slots, or the same slots of
     // a generic caller that the form bounds.
     let nominal = nominal_fit(db, program, bound).transpose()?.is_some();
-    // Of the slots of a generic caller, only the same slot of the same form
-    // fills one of a resource form (§23.2 rules 2 and 3; rulings 12 and 14
-    // in `docs/agents/decisions.md`).
-    let own = |filling: &Filling<'db>, slot: ItemId<'db>| match filling {
-        Filling::Slot(k) if nominal => at
-            .caller
-            .and_then(|caller| slots(db, program, caller).get(*k as usize))
-            .is_some_and(|filler| filler.function == slot),
-        _ => true,
-    };
+    if nominal && within.declared {
+        return Ok(None);
+    }
     let lookup = |slot| match nominal {
         true => Lookup::Own(slot, bound),
         false => Lookup::Call,
@@ -1332,9 +1315,7 @@ fn fit_slots<'db>(
             wanted,
         };
         let filled = fill(db, program, name, &params, result, at, within, lookup(slot));
-        if !matches!(&filled, Ok(filling) if own(filling, slot))
-            && lacks_function(db, program, bound, slot)
-        {
+        if filled.is_err() && lacks_function(db, program, bound, slot) {
             lacks = true;
             continue;
         }
@@ -1351,11 +1332,6 @@ fn fit_slots<'db>(
                         slot: name,
                         consume,
                     });
-                }
-                // Without the type's own function visible, nothing fills
-                // the slot of a resource form.
-                if !own(&filling, slot) {
-                    return Err(missing());
                 }
                 fillings.push(filling);
             }
@@ -1460,7 +1436,7 @@ fn fill<'db>(
     params: &[Ty<'db>],
     result: Ty<'db>,
     at: CallSite<'db>,
-    within: Within<'_, 'db>,
+    within: Within,
     lookup: Lookup<'_, 'db>,
 ) -> Result<Filling<'db>, Vec<ItemId<'db>>> {
     let fits = |s: Ty<'db>, t: Ty<'db>| is_subtype(db, program, s, t);
@@ -1471,25 +1447,31 @@ fn fill<'db>(
         _ => result_type(db, program, f),
     };
     let mut found: Vec<(Filling<'db>, Ranked<'db>)> = Vec::new();
-    let inner = Within {
-        depth: within.depth + 1,
-        ..within
-    };
     let ranked = |function: ItemId<'db>, module: ModuleId, params: &[SigParam<'db>]| Ranked {
         function,
         module,
         params: params.iter().map(|p| Some(p.ty)).collect(),
     };
-    let functions = match module_scope(db, program, at.module).resolve(name) {
-        Some(Resolution::Value { functions, .. }) => functions.clone(),
-        _ => Vec::new(),
+    let functions = match lookup {
+        Lookup::Own(slot, bound) => own_functions(db, program, bound, slot),
+        _ => match module_scope(db, program, at.module).resolve(name) {
+            Some(Resolution::Value { functions, .. }) => functions.clone(),
+            _ => Vec::new(),
+        },
     };
+    // Whether the only function a type has for a slot gives what it should,
+    // the declaration of the type answers (E0668). Asking here would make
+    // the result of one that calls through the form depend on itself.
+    let answered = matches!(lookup, Lookup::Own(..)) && functions.len() == 1;
     for f in functions {
-        if *f.kind(db) != ItemKind::Function
-            || matches!(lookup, Lookup::Own(slot, bound) if !own_function(db, program, f, bound, slot))
-        {
+        if *f.kind(db) != ItemKind::Function {
             continue;
         }
+        let inner = Within {
+            depth: within.depth + 1,
+            home: matches!(lookup, Lookup::Own(..)).then_some(*f.module(db)),
+            ..within
+        };
         let sig = signature(db, program, f);
         if sig.params.len() != params.len() {
             continue;
@@ -1499,7 +1481,8 @@ fn fill<'db>(
         // look for a function of the name.
         if sig.type_params == 0 {
             if params.iter().zip(&sig.params).all(|(&p, q)| fits(p, q.ty))
-                && result_type(db, program, f).is_some_and(|given| fits(given, result))
+                && (answered
+                    || result_type(db, program, f).is_some_and(|given| fits(given, result)))
             {
                 let instance = Instance {
                     function: f,
@@ -1530,10 +1513,11 @@ fn fill<'db>(
             .zip(&sig.params)
             .all(|(&p, q)| fits(p, at_args(q.ty)));
         if accepts
-            && result_type(db, program, f).is_some_and(|given| {
-                fits(at_args(given), result)
-                    && refused_by_result(db, program, f, &args, given).is_none()
-            })
+            && (answered
+                || result_type(db, program, f).is_some_and(|given| {
+                    fits(at_args(given), result)
+                        && refused_by_result(db, program, f, &args, given).is_none()
+                }))
             && let Ok(instance) = instantiate_at(db, program, f, &args, at, inner)
         {
             found.push((
@@ -1543,8 +1527,15 @@ fn fill<'db>(
         }
     }
     if let Some(caller) = at.caller {
+        let forms = &bounds(db, program, caller).forms;
+        let none = found.is_empty();
+        let candidate = |slot: &Slot<'db>| match lookup {
+            Lookup::Own(asked, _) => none && slot.function == asked,
+            _ => !within.dying || resource_form(db, program, forms[slot.bound as usize].form),
+        };
         for (k, slot) in slots(db, program, caller).iter().enumerate() {
-            if *slot.function.name(db) == name
+            if candidate(slot)
+                && *slot.function.name(db) == name
                 && slot.params.len() == params.len()
                 && params.iter().zip(&slot.params).all(|(&p, q)| fits(p, q.ty))
                 && fits(slot.result, result)

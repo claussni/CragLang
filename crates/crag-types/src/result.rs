@@ -1387,7 +1387,8 @@ impl<'db> ErrorKind<'db> {
                 live.join(" and ")
             ),
             ErrorKind::ResourceFormFunctions { ty, form, missing } => format!(
-                "{} declares the resource form `{}`, so its module must define {} for it",
+                "{} declares the resource form `{}`, so its module must define {} for it; a \
+                 function that gives another result, or that requires the form itself, is none",
                 ty.display(db),
                 name(form),
                 calls(db, missing)

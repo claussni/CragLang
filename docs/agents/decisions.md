@@ -1526,3 +1526,55 @@ Format:
     subject is gone (open records, an anonymous parent, E0211, a
     requirement on a specific type) are removed, not rewritten.
 - By: maintainer, 2026-12-26 (recorded by the session)
+
+## 2026-12-26: Which functions serve a resource type (resource-declaration, steps 2 and 2a, round 4)
+- Context: plan `resource-declaration`, steps 2 and 2a, third review; §4.2,
+  §13.3, §23.1 item 2, §23.2 rule 3, §23.3.4 rule 7; rulings 25, 37 and 39.
+  Corrects the entry "Fitting a resource form, and errors left out": its
+  point 3 (instances without fillings that end a circle, the limit of three
+  and E0901) is gone with `crate::circle`, and so is the last sentence of
+  its point 2.
+- Decision:
+  1. `serving::serving` says once for each type which functions of its
+     module serve it for its forms, from declarations alone. The forms are
+     taken in the order in which they can be fitted, and a function serves if
+     all it asks for comes before its own form. So `qa(t: Two)` lets `pa[U:
+     Q]` serve `Two`, and not `qa[U: P]` beside it. A slot without any
+     function is refused for that alone. A function that asks for a form
+     whose own functions go in a circle is reported with them (E0668). One
+     beside a function that asks for less may be left out without a circle;
+     that changes the choice only where it would win by a further parameter.
+  2. This also follows the forms of other types, and ordinary forms
+     through the functions visible in the type's module. A circle through
+     two types is refused at both (E0668), though ruling 39 speaks of
+     functions of one type: no instance could be made either way. For a
+     type inside another, as in `Looks[Jar[Box[T]]]`, all its forms count.
+  3. The declaration of a type asks only whether the types fit resource
+     forms by their declarations (`Within::declared`) and looks up none of
+     their functions, so asking it doesn't come back to itself.
+  4. A function with the wrong result is not the form's function, so it is
+     reported at the type (E0668) and calls stay silent. Where a type has
+     one function for a slot, a call doesn't ask its inferred errors: the
+     declaration does. So a function may call through its own form.
+  5. The candidates for a slot of a resource form are the type's own
+     functions, whether they are visible where the form is asked or not,
+     and only without one the same slot of the generic caller. What an own
+     function requires is looked up in its module first, then where the
+     form is asked, so a type fits its form everywhere by the same
+     functions.
+  6. In a type's `on Dispose` handler, the resource forms that bound the
+     type's parameters count as given. Ordinary forms don't (E0654 as
+     before): the handler runs where the value dies, and the module of the
+     type may not see the functions of the type argument.
+  7. MIR lowering stops with an internal error when nothing fills a slot
+     and no module has a type error. With one, the call traps as before.
+- What remains of the last round: `nominal_fit`, the open slot of a type
+  whose module lacks a function (ruling 25), and `MAX_DEPTH`, which is older
+  and limits how deep generic functions fill each other's slots.
+- Alternatives: 1: refusing each function in a circle (rejected: two types
+  that each define one of two forms by the other would be refused); the
+  strongly connected components of the forms first (rejected: more code for
+  the last two sentences of 1). 5:
+  looking where the form is asked first (rejected: another module could
+  change what the type's own functions call).
+- By: implementer, 2026-12-26
