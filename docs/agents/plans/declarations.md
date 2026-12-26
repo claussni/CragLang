@@ -1,8 +1,10 @@
 # Plan: declarations
 
-Status: **BLOCKED** on the open questions. Q1 to Q4 hold up step 1, Q5 and
-Q6 step 2. The others name the step they hold up, so work can start before
-all are answered.
+Status: open for approval. Q1 to Q6 are answered (`decisions.md`, rulings 40
+to 45): requirements only before the body; braces around requirements;
+only type parameters in them; `Done()` and `type Done {}` are errors; the
+rewriter lives in `xtask`; the tests listed for Q6 are removed. The other
+questions name the step they hold up.
 
 Written from reading and `grep`. Nothing was built or run for this plan, and
 the `crag` server was not used, since it runs an old build. The bundled

@@ -1493,3 +1493,36 @@ Format:
   a small function 11.1 instead of 13.3 million in the baseline tier). No
   difference in run time was measured beyond the noise.
 - By: implementer, 2026-12-26
+
+## 2026-12-26: No function of a form is generic over that form (ruling 39)
+- Context: §23.2 rule 3, ruling 37; third review of steps 2 and 2a of the
+  plan `resource-declaration`, which found a missing function at run time,
+  an endless recursion and very slow compilation in the mechanism for it.
+- Decision: a function doesn't serve as a type's function for a resource
+  form if its own requirements ask for that form of the type, neither
+  directly (`look[U: Looks]` for `Looks`) nor through another function of
+  the type (E0668 at the type). `look[U](x: U) where U is Resource`, or
+  another form without such a circle, stays allowed. Replaces the reading
+  behind the row `fill_borrowing_slot_with_own_form_bound`, and the limit
+  recorded with the mechanism goes with it.
+- Alternatives: keeping and repairing the mechanism.
+- By: maintainer, 2026-12-26 (recorded by the session; §23.2)
+
+## 2026-12-26: The new declarations, first answers (rulings 40 to 45)
+- Context: the questions Q1 to Q6 of the plan `declarations`; §3.2, §3.10,
+  §4.4, Appendix D.2 of the live specification, revision 1211.
+- Decision:
+  - 40: a `where` before the body holds only requirements, never a
+    condition (session's reading of §3.10, not asked).
+  - 41: requirements may be grouped in braces like conditions.
+  - 42: a requirement names a type parameter of the declaration, never a
+    specific type.
+  - 43: a type without fields is written only by its name. `Done()` and
+    `type Done {}` are errors with a fix.
+  - 44: `has` of a form may start a new line, and `is { }` may hold line
+    breaks, as `has { }` does.
+  - 45: the rewriter lives in `xtask`, as Plan §11.13.2 says. The
+    maintainer adds the dependencies and the exception. Tests whose
+    subject is gone (open records, an anonymous parent, E0211, a
+    requirement on a specific type) are removed, not rewritten.
+- By: maintainer, 2026-12-26 (recorded by the session)
