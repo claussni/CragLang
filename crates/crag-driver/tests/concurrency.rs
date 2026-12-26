@@ -3048,30 +3048,8 @@ const READS: [(&str, &str, &str); 9] = [
     ),
 ];
 
-/// What traps between the reads. The first only reads a value whose dispose
-/// handler traps when the function drops it.
-const BETWEEN: [(&str, &str); 4] = [
-    ("Dispose", "x.name"),
-    ("Call", "number(check(by))"),
-    ("Signal", "rung(by)"),
-    ("Divide", "number(100 / by)"),
-];
-
-#[test]
-fn a_trap_between_two_reads_of_a_value_gives_up_each_reference_once() {
-    // §13.3: "When the last reference to a value goes away, the runtime runs the
-    // type's `on Dispose` handler", and rule 4: "A trap unwinding to its handler
-    // (§8.3.1) still runs the `Immediate` handlers of the values it drops."
-    // §13.1: "a binding holds its reference until the end of its scope".
-    // So the function's own values are disposed of once, and those of the caller
-    // are as they were, also when an optimizer lets the first part read take over
-    // the reference that the value still holds.
-    //
-    // Where a dispose handler traps, "the code that dropped the value goes on as
-    // if the handler had ended, and no trap handler around the drop takes the
-    // trap" (§13.3 rule 5), so the function gives what it read.
-    let mut app = String::from(
-        r#"type Ping(..Signal, name: Str)
+/// The types and functions that the code of `READS` names.
+const READING: &str = r#"type Ping(..Signal, name: Str)
 
 pub opaque type Loud(name: Str, traps: Bool) is Immediate on Dispose loud
 
@@ -3102,7 +3080,32 @@ fn latter(a: Str, b: Str) -> Str { if a == "" { a } else { b } }
 fn orGone(t: Two, by: Int) -> Two | Gone { if by > 0 { Gone } else { t } }
 
 fn number(n: Int) -> Str { "{n}" }
+"#;
 
+/// What traps between the reads. The first only reads a value whose dispose
+/// handler traps when the function drops it.
+const BETWEEN: [(&str, &str); 4] = [
+    ("Dispose", "x.name"),
+    ("Call", "number(check(by))"),
+    ("Signal", "rung(by)"),
+    ("Divide", "number(100 / by)"),
+];
+
+#[test]
+fn a_trap_between_two_reads_of_a_value_gives_up_each_reference_once() {
+    // §13.3: "When the last reference to a value goes away, the runtime runs the
+    // type's `on Dispose` handler", and rule 4: "A trap unwinding to its handler
+    // (§8.3.1) still runs the `Immediate` handlers of the values it drops."
+    // §13.1: "a binding holds its reference until the end of its scope".
+    // So the function's own values are disposed of once, and those of the caller
+    // are as they were, also when an optimizer lets the first part read take over
+    // the reference that the value still holds.
+    //
+    // Where a dispose handler traps, "the code that dropped the value goes on as
+    // if the handler had ended, and no trap handler around the drop takes the
+    // trap" (§13.3 rule 5), so the function gives what it read.
+    let mut app = String::from(READING);
+    app += r#"
 fn check(n: Int) -> Int { if n == 0 { ??? } else { n } }
 
 fn rung(by: Int) -> Str {
@@ -3134,8 +3137,7 @@ fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, by: Int) -> () {
   if us.byteCount() + ys[0] == 0 { printLine("not reached") }
   printLine("{p.name}, {t}, {xs[0]} {xs[1]} {xs[2]}")
 }
-"#,
-    );
+"#;
     let mut calls = String::new();
     let mut expected = Vec::new();
     for (shape, code, text) in READS {
@@ -3691,17 +3693,20 @@ fn ended_program(cases: &[Ended], name: &str, marker: &str) -> String {
     app.replace("$T", name).replace("$Marker", marker)
 }
 
+/// The lines, neighbours that start with `part` or `disposed part` sorted:
+/// their order is not compared.
+fn parts_sorted(lines: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
+    let mut lines: Vec<String> = lines.into_iter().map(Into::into).collect();
+    let part = |l: &str| l.trim_start_matches("disposed ").starts_with("part ");
+    for run in lines.chunk_by_mut(|a, b| part(a) && part(b)) {
+        run.sort_unstable();
+    }
+    lines
+}
+
 /// Runs the cases in all four modes, with `Immediate` handlers, and
 /// compares what each prints, in order but for names that start with `part`.
 fn ends_only_the_handler(name: &str, cases: &[Ended]) {
-    let sorted = |lines: Vec<&str>| -> Vec<String> {
-        let mut lines: Vec<String> = lines.into_iter().map(String::from).collect();
-        let part = |line: &str| line.starts_with("disposed part ");
-        for run in lines.chunk_by_mut(|a, b| part(a) && part(b)) {
-            run.sort_unstable();
-        }
-        lines
-    };
     let app = ended_program(cases, "Loud", "Immediate");
     let mut wrong = Vec::new();
     for mode in ALL_MODES {
@@ -3715,7 +3720,7 @@ fn ends_only_the_handler(name: &str, cases: &[Ended]) {
         let mut found = out.split("case ").skip(1);
         for (case, _, expected) in cases {
             let found: Vec<&str> = found.next().unwrap_or("").lines().skip(1).collect();
-            let (found, expected) = (sorted(found), sorted(expected.to_vec()));
+            let (found, expected) = (parts_sorted(found), parts_sorted(expected.to_vec()));
             if found != expected {
                 wrong.push(format!(
                     "{case} ({mode:?})\n  expected {expected:?}\n  found    {found:?}"
@@ -4008,4 +4013,365 @@ fn main() {{ printLine("gave {{work(1)}}") }}
             assert_eq!(out, expected, "{run}");
         },
     );
+}
+
+// ---- A cancellation that waited for a dispose handler (§10.4) ----
+
+/// A name, the function of that name, whose task is cancelled while the dispose
+/// handler of a `Slow` runs, and what is printed for it. `seen` counts what
+/// the function did.
+const STOPPED: [Ended; 13] = [
+    (
+        "block",
+        r#"fn block(seen: Ref[Int]) -> Int {
+  let kept = Loud(name: "block: kept")
+  if kept.name != "" {
+    let s = Slow(name: "block: slow")
+    if s.name == "" { return 0 }
+  }
+  seen.update { n -> n + 1 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+    ),
+    (
+        "swapped",
+        r#"fn swapped(seen: Ref[Int]) -> Int {
+  let kept = Loud(name: "swapped: kept")
+  if kept.name != "" {
+    let s = Slow(name: "swapped: slow")
+    if s.name == "" { return 0 }
+  }
+  let old = seen.swap(5)
+  kept.name.byteCount() + old
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+    ),
+    (
+        "assigned",
+        r#"fn assigned(seen: Ref[Int]) -> Int {
+  var v: Slow | Loud = Slow(name: "assigned: slow")
+  if v is Slow { v = Loud(name: "assigned: next") }
+  seen.update { n -> n + 1 }
+  if v is Loud { v.name.byteCount() } else { 0 }
+}"#,
+        &["slow disposed", "next disposed", "gave 7, seen 0"],
+    ),
+    // The function that drops the value may be copied into its caller.
+    (
+        "called",
+        r#"fn called(seen: Ref[Int]) -> Int {
+  let kept = Loud(name: "called: kept")
+  let n = slowly("called: slow")
+  seen.update { m -> m + n }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+    ),
+    // The first argument is made before the drop, and the call is not.
+    (
+        "argument",
+        r#"fn both(l: Loud, n: Int, seen: Ref[Int]) -> Int {
+  seen.update { m -> m + 1 }
+  l.name.byteCount() + n
+}
+
+fn argument(seen: Ref[Int]) -> Int {
+  both(Loud(name: "argument: first"), slowly("argument: slow"), seen)
+}"#,
+        &["slow disposed", "first disposed", "gave 7, seen 0"],
+    ),
+    // The result was on its way to the caller.
+    (
+        "result",
+        r#"fn made() -> Loud {
+  let l = Loud(name: "result: made")
+  let s = Slow(name: "result: slow")
+  if s.name == "" { Loud(name: "result: other") } else { l }
+}
+
+fn result(seen: Ref[Int]) -> Int {
+  let l = made()
+  seen.update { n -> n + 1 }
+  l.name.byteCount()
+}"#,
+        &["slow disposed", "made disposed", "gave 7, seen 0"],
+    ),
+    // Only the first round runs.
+    (
+        "loop",
+        r#"fn loop(seen: Ref[Int]) -> Int {
+  let kept = Loud(name: "loop: kept")
+  for i in 1..3 {
+    seen.update { n -> n + 1 }
+    let s = Slow(name: "loop: slow {i}")
+    if s.name == "" { return 0 }
+  }
+  kept.name.byteCount()
+}"#,
+        &["slow 1 disposed", "kept disposed", "gave 7, seen 1"],
+    ),
+    // "No `on` handler sees it" (§10.4).
+    (
+        "signals",
+        r#"fn signals(seen: Ref[Int]) -> Int {
+  on Ping { p -> seen.update { n -> n + 1 } }
+  if seen.use() == 0 {
+    let s = Slow(name: "signals: slow")
+    if s.name == "" { return 0 }
+  }
+  emit Ping(name: "ping")
+  1
+}"#,
+        &["slow disposed", "gave 7, seen 0"],
+    ),
+    // The trap after the drop is never reached, nor its handler.
+    (
+        "traps",
+        r#"fn traps(seen: Ref[Int]) -> Int {
+  let zero = seen.use()
+  on Trap { t ->
+    seen.update { n -> n + 1 }
+    0
+  }
+  if zero == 0 {
+    let s = Slow(name: "traps: slow")
+    if s.name == "" { return 0 }
+  }
+  100 / zero + 1
+}"#,
+        &["slow disposed", "gave 7, seen 0"],
+    ),
+    // The block still holds `b`, or `c` where its values are dropped from the
+    // first to the last. Their order has tests of its own.
+    (
+        "several",
+        r#"fn several(seen: Ref[Int]) -> Int {
+  let a = Loud(name: "several: a")
+  if a.name != "" {
+    let b = Loud(name: "several: part b")
+    let s = Slow(name: "several: part slow")
+    let c = Loud(name: "several: part c")
+    if "{b.name}{s.name}{c.name}" == "" { return 0 }
+  }
+  seen.update { n -> n + 1 }
+  a.name.byteCount()
+}"#,
+        &[
+            "part b disposed",
+            "part c disposed",
+            "part slow disposed",
+            "a disposed",
+            "gave 7, seen 0",
+        ],
+    ),
+    (
+        "field",
+        r#"fn field(seen: Ref[Int]) -> Int {
+  let kept = Loud(name: "field: kept")
+  if kept.name != "" {
+    let h = Held(n: 1, d: Slow(name: "field: slow"))
+    if h.d.name == "" { return 0 }
+  }
+  seen.update { n -> n + 1 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+    ),
+    // The inner handler ends inside the outer one, which goes on to its end first.
+    (
+        "nested",
+        r#"fn nested(seen: Ref[Int]) -> Int {
+  let kept = Loud(name: "nested: kept")
+  if kept.name != "" {
+    let s = Shell(name: "nested: shell")
+    if s.name == "" { return 0 }
+  }
+  seen.update { n -> n + 1 }
+  kept.name.byteCount()
+}"#,
+        &[
+            "shell inside disposed",
+            "shell goes on",
+            "kept disposed",
+            "gave 7, seen 0",
+        ],
+    ),
+    // It also waits while the task is inside "an `ext` closure" (§10.4).
+    (
+        "access",
+        r#"fn access(seen: Ref[Int]) -> Int {
+  ext cell = 1
+  cell.use { c ->
+    if c == 1 {
+      let s = Slow(name: "access: slow")
+      if s.name == "" { printLine("lost a name") }
+    }
+    seen.update { n -> n + 10 }
+  }
+  seen.update { n -> n + 1 }
+  1
+}"#,
+        &["slow disposed", "gave 7, seen 10"],
+    ),
+];
+
+/// `Slow`, whose dispose handler tells by `Begun` that it runs and goes on long
+/// enough for a cancellation to come before its end.
+const SLOW: &str = r#"
+type Begun(..Signal, name: Str)
+
+pub opaque type Slow(name: Str) is Immediate on Dispose slow
+
+fn slow(s: Slow) -> () {
+  emit Begun(name: s.name)
+  sleep(millis(400))
+  printLine("{s.name} disposed")
+}
+
+fn slowly(name: Str) -> Int {
+  let s = Slow(name: name)
+  s.name.byteCount()
+}
+"#;
+
+/// Statements that run `$call` in a task, cancel that while a dispose handler
+/// of a `Slow` runs, and bind the 7 of the other task to `won`.
+const CANCELS: &str = r#"  ref begun: Bool = False
+  on Begun { b -> begun.update { x -> True } }
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      let gave = $call
+      printLine("$name: ran on with {gave}")
+      Empty
+    }
+    g.start { ->
+      for i in 1..5000 { if not begun.use() { sleep(millis(1)) } }
+      7
+    }
+  }
+"#;
+
+/// The other types of the cases.
+const STOPPING: &str = r#"type Ping(..Signal, name: Str)
+
+pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () { printLine("{l.name} disposed") }
+
+pub opaque type Shell(name: Str) is Immediate on Dispose shell
+
+fn shell(s: Shell) -> () {
+  if s.name != "" {
+    let inner = Slow(name: "{s.name} inside")
+    if inner.name == "" { printLine("lost a name") }
+  }
+  printLine("{s.name} goes on")
+}
+
+type Held(n: Int, d: Slow)
+"#;
+
+#[test]
+fn a_task_cancelled_in_a_dispose_handler_stops_at_the_drop() {
+    // §10.4: "A cancelled task never runs on. [...] It waits while the task is
+    // inside an atomic block or update closure, an `ext` closure, a foreign call,
+    // or a dispose handler, and takes effect when that finishes." "Cancellation
+    // unwinds the task as a trap does, running dispose handlers".
+    // So once the handler has ended, nothing after the drop runs, and what the
+    // task still holds is disposed of once.
+    let mut app = format!("{STOPPING}{SLOW}");
+    let mut starts = String::new();
+    for (name, code, _) in &STOPPED {
+        let cancels = CANCELS.replace("$call", &format!("{name}(seen)"));
+        app += &format!(
+            "\n{code}\n\nfn {name}Cancelled() -> () {{\n  ref seen = 0\n{}  \
+             if won is Int {{ printLine(\"{name}: gave {{won}}, seen {{seen.use()}}\") }}\n}}\n",
+            cancels.replace("$name", name)
+        );
+        starts += &format!("    g.start {{ -> {name}Cancelled() }}\n");
+    }
+    app += &format!("\nfn main() {{\n  all {{ g ->\n{starts}  }}\n}}\n");
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        let (out, err) = match child("stopped", &app, mode) {
+            Ok(printed) => printed,
+            Err(message) => {
+                wrong.push(message);
+                continue;
+            }
+        };
+        for (name, _, expected) in &STOPPED {
+            let start = format!("{name}: ");
+            let found = parts_sorted(out.lines().filter_map(|l| l.strip_prefix(&start)));
+            if found != *expected {
+                wrong.push(format!(
+                    "{name} ({mode:?})\n  expected {expected:?}\n  found    {found:?}\n{err}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_cancellation_between_two_reads_of_a_value_gives_up_each_reference_once() {
+    // §10.4 as above; §13.3: "When the last reference to a value goes away, the
+    // runtime runs the type's `on Dispose` handler".
+    // The task stops at a drop between the two reads. So the function's own values
+    // are disposed of once, and those of the caller are as they were, also when an
+    // optimizer lets the first part read take over the reference that the value
+    // still holds.
+    let mut app = format!("{READING}{SLOW}");
+    let mut starts = String::new();
+    let mut expected = Vec::new();
+    for (shape, code, _) in READS {
+        for (between, drops) in [
+            ("Called", "number(slowly(\"x of $name\"))"),
+            (
+                "Block",
+                "(if by == 0 { let x = Slow(name: \"x of $name\")\n  x.name } else { t })",
+            ),
+        ] {
+            let name = format!("{shape}{between}");
+            let code = code.replace("$trap", drops).replace("$name", &name);
+            let cancels = CANCELS.replace("$call", &format!("{name}(p, t, xs, by)"));
+            app += &format!(
+                r#"
+fn {name}(p: Loud, t: Str, xs: List[Int], by: Int) -> Str {{
+  let own = Loud(name: "own of {name}", traps: False)
+  {code}
+}}
+
+fn {name}Cancelled(by: Int) -> () {{
+  let p = Loud(name: "the value of {name}", traps: False)
+  let t = "the text of {name}"
+  let xs = [by + 1, by + 2, by + 3]
+{}  // They take the memory of what was freed too early.
+  let us = "not a text of {name}"
+  let ys = [by + 1001, by + 1002, by + 1003]
+  if won is Int {{ printLine("{name} {{won}}") }}
+  if us.byteCount() + ys[0] == 0 {{ printLine("not reached") }}
+  printLine("{{p.name}}, {{t}}, {{xs[0]}} {{xs[1]}} {{xs[2]}}")
+}}
+"#,
+                cancels.replace("$name", &name)
+            );
+            starts += &format!("    g.start {{ -> {name}Cancelled(0) }}\n");
+            expected.push(format!("x of {name} disposed"));
+            expected.push(format!("disposed own of {name}"));
+            expected.push(format!("{name} 7"));
+            expected.push(format!("the value of {name}, the text of {name}, 1 2 3"));
+            expected.push(format!("disposed the value of {name}"));
+        }
+    }
+    app += &format!("\nfn main() {{\n  all {{ g ->\n{starts}  }}\n}}\n");
+    in_children("two-reads-cancelled", &app, &ALL_MODES, |out, run| {
+        same_lines(out, &expected, run);
+    });
 }

@@ -2228,10 +2228,11 @@ fn step_back(statement: &Statement<'_>, set: &mut Locals) {
 }
 
 /// How many points a body has where it can be left, and where two of its
-/// locals that a trap gives up share one reference there. A release is no such
-/// point, also when it runs a dispose handler: a trap ends only that handler
-/// (§13.3 rule 5).
-fn shared_references(body: &MirBody<'_>) -> (usize, Vec<String>) {
+/// locals that are given up there share one reference. `runs` says of a local
+/// whether its release can run a dispose handler. No trap leaves the code
+/// there (§13.3 rule 5), but a cancellation that waited for the handler
+/// "takes effect when that finishes" (§10.4).
+fn shared_references(body: &MirBody<'_>, runs: &dyn Fn(Local) -> bool) -> (usize, Vec<String>) {
     let needed = needed(body);
     let counted = |l: &Local| body.locals[l.0 as usize].counted;
     // The locals without a reference of their own at the start of each block.
@@ -2257,10 +2258,12 @@ fn shared_references(body: &MirBody<'_>) -> (usize, Vec<String>) {
                     false => counted(&l) && set.insert(l),
                 };
             }
-            let stops = matches!(
-                statement,
-                Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Sleep, _)) | Statement::Poll
-            );
+            let stops = match statement {
+                Statement::Release(l) | Statement::Reclaim { local: l, .. } => runs(*l),
+                Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Sleep, _)) => true,
+                Statement::Poll => true,
+                _ => false,
+            };
             if stops {
                 points += 1;
                 for l in set.intersection(&later[k]) {
@@ -2303,10 +2306,11 @@ pub distinct type Dispose[T](..LifecycleHandler) where HandlerForm[(T) -> ()]
 /// 4). A trap gives up one reference for each counted local that is alive
 /// where the code is left, so there each has one of its own. An optimizer may
 /// let a part that was read out of a value take over the reference the value
-/// holds (§13.4), but only where nothing that can trap comes between: a
-/// called function or a signal handler. A dispose handler that a release runs
-/// may come between: "The code that dropped the value goes on as if the handler
-/// had ended" (rule 5).
+/// holds (§13.4), but only where nothing comes between that can leave the
+/// code: a called function, a signal handler, or a release that runs a dispose
+/// handler. A cancellation waits for that one and "takes effect when that
+/// finishes" (§10.4), and it gives up the same references: it "unwinds the task
+/// as a trap does".
 #[test]
 fn locals_that_a_trap_gives_up_share_no_reference() {
     let text = r#"type Ping(..Signal, name: Str)
@@ -2385,6 +2389,18 @@ fn block(p: Loud, t: Str, n: Int) -> Int {
   joined(a, m, v.b)
 }
 
+// Nothing but the end of `x` between the reads.
+fn drops(p: Loud, t: Str, n: Int) -> Int {
+  let v = Two(a: p, b: "{t} {n}")
+  let a = v.a
+  if n > 0 {
+    let x = Loud(name: "x {n}", n: n)
+    if size(x.name) == 0 { return 0 }
+  }
+  let b = v.b
+  joined(a, t, b)
+}
+
 fn told(p: Loud, t: Str, n: Int) -> Int {
   on Ping { s -> if size(s.name) == n { ??? } }
   let v = Wide(a: p, b: "{t} {n}", c: p, d: t)
@@ -2413,7 +2429,9 @@ fn told(p: Loud, t: Str, n: Int) -> Int {
                 for (_, what) in &body.unsupported {
                     wrong += &format!("unsupported: {what}\n");
                 }
-                let (more, found) = shared_references(body);
+                let runs =
+                    |l: Local| crag_types::may_dispose(&db, program, body.locals[l.0 as usize].ty);
+                let (more, found) = shared_references(body, &runs);
                 points += more;
                 for at in found {
                     let name = key_name(&db, key);
@@ -2424,7 +2442,10 @@ fn told(p: Loud, t: Str, n: Int) -> Int {
                 }
             }
         }
-        assert!(points > 20, "{tier:?}: only {points} points that can trap");
+        assert!(
+            points > 20,
+            "{tier:?}: only {points} points that can leave the code"
+        );
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
