@@ -1,0 +1,13 @@
+// §13.3: "When the last reference to a value goes away, the runtime runs the
+// type's `on Dispose` handler". §23.2 rule 3: "It should also declare an `on
+// Dispose` handler (§23.6)". `Guard[T]` exists only for a T that fits
+// `Closable`, and `abandonGuard` takes a `Guard[T]` of every such T.
+opaque type Guard[T: Closable](mk: () -> T) is { Closable, Immediate } on Dispose abandonGuard
+
+fn close[T: Closable](g: Guard[T]) -> () | CloseError {
+  ()
+}
+
+fn abandonGuard[T: Closable](g: Guard[T]) -> () {
+  ()
+}

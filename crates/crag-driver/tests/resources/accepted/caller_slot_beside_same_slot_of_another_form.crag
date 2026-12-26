@@ -1,0 +1,17 @@
+// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's own
+// functions, or by the same slot of a generic caller." `hold` asks for
+// `Closable`, so its slot `close` is filled by the `close` of `Closable` that
+// `both` has for T. The `close` of `Shuts` is a slot of another form and no
+// candidate.
+form Shuts[T] {
+  consume close(t: T) -> () | CloseError
+}
+
+fn hold[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  x.close()
+}
+
+fn both[T: Closable](mk: () -> T) -> () | CloseError where Shuts[T] {
+  hold(mk)
+}
