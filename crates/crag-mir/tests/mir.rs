@@ -2227,10 +2227,11 @@ fn step_back(statement: &Statement<'_>, set: &mut Locals) {
     set.extend(used.filter(|l| Some(*l) != defined));
 }
 
-/// Where a body can be left while two of its locals that a trap gives up
-/// share one reference: `runs` says of a local whether its release can run
-/// other code.
-fn shared_references(body: &MirBody<'_>, runs: &dyn Fn(Local) -> bool) -> (usize, Vec<String>) {
+/// How many points a body has where it can be left, and where two of its
+/// locals that a trap gives up share one reference there. A release is no such
+/// point, also when it runs a dispose handler: a trap ends only that handler
+/// (§13.3 rule 5).
+fn shared_references(body: &MirBody<'_>) -> (usize, Vec<String>) {
     let needed = needed(body);
     let counted = |l: &Local| body.locals[l.0 as usize].counted;
     // The locals without a reference of their own at the start of each block.
@@ -2256,12 +2257,10 @@ fn shared_references(body: &MirBody<'_>, runs: &dyn Fn(Local) -> bool) -> (usize
                     false => counted(&l) && set.insert(l),
                 };
             }
-            let stops = match statement {
-                Statement::Release(l) | Statement::Reclaim { local: l, .. } => runs(*l),
-                Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Sleep, _)) => true,
-                Statement::Poll => true,
-                _ => false,
-            };
+            let stops = matches!(
+                statement,
+                Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Sleep, _)) | Statement::Poll
+            );
             if stops {
                 points += 1;
                 for l in set.intersection(&later[k]) {
@@ -2305,8 +2304,9 @@ pub distinct type Dispose[T](..LifecycleHandler) where HandlerForm[(T) -> ()]
 /// where the code is left, so there each has one of its own. An optimizer may
 /// let a part that was read out of a value take over the reference the value
 /// holds (§13.4), but only where nothing that can trap comes between: a
-/// called function, a signal handler or a dispose handler, which a release
-/// may run.
+/// called function or a signal handler. A dispose handler that a release runs
+/// may come between: "The code that dropped the value goes on as if the handler
+/// had ended" (rule 5).
 #[test]
 fn locals_that_a_trap_gives_up_share_no_reference() {
     let text = r#"type Ping(..Signal, name: Str)
@@ -2324,40 +2324,65 @@ fn known(l: Loud | Gone, m: Str, n: Int) -> Int { if l is Gone { n } else { l.n 
 fn tally(l: List[Int] | Gone, m: Str, n: Int) -> Int { if l is Gone { n } else { size(m) } }
 fn latter(a: Str, b: Str) -> Str { if size(a) == 0 { a } else { b } }
 
+// It calls itself, so it stays a call that may trap in both tiers.
+fn check(s: Str, n: Int) -> Str { if n == 0 { ??? } else { check(s, n - 1) } }
+
 fn split(p: Loud, t: Str, n: Int) -> Int {
   let v = Two(a: p, b: "{t} {n}")
   let x = Loud(name: "x {n}", n: n)
-  joined(v.a, x.name, v.b)
+  joined(v.a, check(x.name, n), v.b)
 }
 
 fn boxed(p: Loud, t: Str, n: Int) -> Int {
   let v = Wide(a: p, b: "{t} {n}", c: p, d: t)
   let x = Loud(name: "x {n}", n: n)
-  joined(v.a, x.name, v.b)
+  joined(v.a, check(x.name, n), v.b)
 }
 
 fn nested(p: Loud, t: Str, n: Int) -> Int {
   let v = (t: Two(a: p, b: t), u: Two(a: p, b: "{t} {n}"))
   let x = Loud(name: "x {n}", n: n)
-  joined(v.t.a, x.name, v.u.b)
+  joined(v.t.a, check(x.name, n), v.u.b)
 }
 
 fn half(p: Loud, n: Int) -> Int {
   let v = Half(l: p, n: n)
   let x = Loud(name: "x {n}", n: n)
-  known(v.l, x.name, v.n)
+  known(v.l, check(x.name, n), v.n)
 }
 
 fn parts(xs: List[Int], n: Int) -> Int {
   let v = Parts(items: xs, n: n)
   let x = Loud(name: "x {n}", n: n)
-  tally(v.items, x.name, v.n)
+  tally(v.items, check(x.name, n), v.n)
 }
 
 fn updated(p: Loud, t: Str, n: Int) -> Wide {
   let v = Wide(a: p, b: "{t} {n}", c: p, d: t)
   let x = Loud(name: "x {n}", n: n)
-  Wide(..v, b: latter(x.name, v.b))
+  Wide(..v, b: latter(check(x.name, n), v.b))
+}
+
+// Parts of split records with nothing but calls between their reads, one after
+// the other, and a value that dies in a block between them.
+fn steps(p: Loud, t: Str, n: Int) -> Int {
+  let v = (t: Two(a: p, b: t), u: Two(a: p, b: "{t} {n}"))
+  let a = v.t.a
+  let m = check(t, n)
+  let b = v.u.b
+  let o = check(b, n)
+  joined(a, "{m}{o}", v.t.b) + v.u.a.n
+}
+
+fn block(p: Loud, t: Str, n: Int) -> Int {
+  let v = Two(a: p, b: "{t} {n}")
+  let a = v.a
+  if n > 0 {
+    let x = Loud(name: "x {n}", n: n)
+    if size(x.name) == 0 { return check(t, n).size() }
+  }
+  let m = check(t, n)
+  joined(a, m, v.b)
 }
 
 fn told(p: Loud, t: Str, n: Int) -> Int {
@@ -2388,9 +2413,7 @@ fn told(p: Loud, t: Str, n: Int) -> Int {
                 for (_, what) in &body.unsupported {
                     wrong += &format!("unsupported: {what}\n");
                 }
-                let runs =
-                    |l: Local| crag_types::may_dispose(&db, program, body.locals[l.0 as usize].ty);
-                let (more, found) = shared_references(body, &runs);
+                let (more, found) = shared_references(body);
                 points += more;
                 for at in found {
                     let name = key_name(&db, key);

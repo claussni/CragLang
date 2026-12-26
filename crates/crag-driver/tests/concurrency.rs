@@ -2998,47 +2998,58 @@ fn same_lines(out: &str, expected: &[String], run: &str) {
 
 /// Functions that read two parts of a value `v` that dies there, with what
 /// may trap, `$trap`, between the two reads. `p`, `t` and `xs` belong to the
-/// caller, `own` is the function's.
-const READS: [(&str, &str); 9] = [
+/// caller, `own` is the function's. The third text is what the function
+/// gives when nothing traps there, `$m` being the text of `$trap`.
+const READS: [(&str, &str, &str); 9] = [
     (
         "split",
         "let v = Two(a: p, b: \"{t} {own.name}\")\n  joined(v.a, $trap, v.b)",
+        "$p$m$t $own",
     ),
     (
         "splitInSteps",
         "let v = Two(a: p, b: \"{t} {own.name}\")\n  let a = v.a\n  let m = $trap\n  let b = v.b\n  joined(a, m, b)",
+        "$p$m$t $own",
     ),
     (
         "boxed",
         "let v = Wide(a: p, b: t, c: own, xs: xs)\n  joined(v.a, $trap, v.b)",
+        "$p$m$t",
     ),
     (
         "nested",
         "let v = (t: Two(a: p, b: t), u: Two(a: own, b: t))\n  joined(v.t.a, $trap, v.u.b)",
+        "$p$m$t",
     ),
     (
         "unionField",
         "let v = Half(l: p, b: \"{t} {own.name}\")\n  joined(v.l, $trap, v.b)",
+        "$p$m$t $own",
     ),
     (
         "listField",
         "let v = Parts(items: xs, b: \"{t} {own.name}\")\n  joined(v.items, $trap, v.b)",
+        "1$m$t $own",
     ),
     (
         "elements",
         "let v = [p, own]\n  joined(v[0], $trap, v[1].name)",
+        "$p$m$own",
     ),
     (
         "bound",
         "let v = orGone(Two(a: p, b: \"{t} {own.name}\"), by)\n  case v {\n    Two(a:, b:) -> joined(a, $trap, b)\n    Gone -> \"gone\"\n  }",
+        "$p$m$t $own",
     ),
     (
         "updated",
         "let v = Wide(a: p, b: t, c: own, xs: xs)\n  let w = Wide(..v, b: latter($trap, v.b))\n  joined(w.a, w.b, w.c.name)",
+        "$p$t$own",
     ),
 ];
 
-/// What traps between the reads.
+/// What traps between the reads. The first only reads a value whose dispose
+/// handler traps when the function drops it.
 const BETWEEN: [(&str, &str); 4] = [
     ("Dispose", "x.name"),
     ("Call", "number(check(by))"),
@@ -3056,8 +3067,9 @@ fn a_trap_between_two_reads_of_a_value_gives_up_each_reference_once() {
     // are as they were, also when an optimizer lets the first part read take over
     // the reference that the value still holds.
     //
-    // What a function gives whose dispose handler traps is not printed: whether
-    // the code goes on then (§13.3 rule 5) is not the subject.
+    // Where a dispose handler traps, "the code that dropped the value goes on as
+    // if the handler had ended, and no trap handler around the drop takes the
+    // trap" (§13.3 rule 5), so the function gives what it read.
     let mut app = String::from(
         r#"type Ping(..Signal, name: Str)
 
@@ -3107,10 +3119,10 @@ fn guarded(
   by: Int,
 ) -> Str {
   on Trap { trap -> "trapped" }
-  "{f(p, t, xs, by)}, not reached"
+  "gave {f(p, t, xs, by)}"
 }
 
-fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, shows: Bool, by: Int) -> () {
+fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, by: Int) -> () {
   let p = Loud(name: "the value of {name}", traps: False)
   let t = "the text of {name}"
   let xs = [by + 1, by + 2, by + 3]
@@ -3118,7 +3130,7 @@ fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, shows: Bool, by: Int)
   // They take the memory of what was freed too early.
   let us = "not a text of {name}"
   let ys = [by + 1001, by + 1002, by + 1003]
-  if shows { printLine("{name} {gave}") }
+  printLine("{name} {gave}")
   if us.byteCount() + ys[0] == 0 { printLine("not reached") }
   printLine("{p.name}, {t}, {xs[0]} {xs[1]} {xs[2]}")
 }
@@ -3126,7 +3138,7 @@ fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, shows: Bool, by: Int)
     );
     let mut calls = String::new();
     let mut expected = Vec::new();
-    for (shape, code) in READS {
+    for (shape, code, text) in READS {
         for (between, trap) in BETWEEN {
             let name = format!("{shape}{between}");
             let disposes = between == "Dispose";
@@ -3139,10 +3151,17 @@ fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, shows: Bool, by: Int)
                  let own = Loud(name: \"own of {name}\", traps: by > 0)\n{x}  {}\n}}\n",
                 code.replace("$trap", trap)
             );
-            let shows = if disposes { "False" } else { "True" };
-            calls += &format!("  place(\"{name}\", {name}, {shows}, 0)\n");
+            calls += &format!("  place(\"{name}\", {name}, 0)\n");
             match disposes {
-                true => expected.push(format!("disposed x of {name}")),
+                true => {
+                    let text = text
+                        .replace("$p", &format!("the value of {name}"))
+                        .replace("$m", &format!("x of {name}"))
+                        .replace("$t", &format!("the text of {name}"))
+                        .replace("$own", &format!("own of {name}"));
+                    expected.push(format!("{name} gave {text}"));
+                    expected.push(format!("disposed x of {name}"));
+                }
                 false => expected.push(format!("{name} trapped")),
             }
             expected.push(format!("disposed own of {name}"));
@@ -3157,12 +3176,11 @@ fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, shows: Bool, by: Int)
 }
 
 #[test]
-fn a_trap_in_a_dispose_handler_goes_to_the_handler_of_its_block() {
-    // §8.3.1: `on Trap` "covers the rest of its block, including everything called
-    // from there, up to the nearest inner trap handler." "The handler's value
-    // becomes the value of the block". So it takes the trap of the dispose handler
-    // of a value that its block drops, and no handler further out does.
-    let expected = ["disposed x", "the block's handler", "gave 1"].map(String::from);
+fn a_trap_in_a_dispose_handler_runs_no_handler_of_its_block() {
+    // §13.3 rule 5: "The code that dropped the value goes on as if the handler had
+    // ended, and no trap handler around the drop takes the trap (§8.3.1)." That
+    // is so for the trap handler of the value's own block and for one further out.
+    let expected = ["disposed x", "gave 1"].map(String::from);
     prints_values(
         "dispose-trap-block",
         r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
@@ -3198,12 +3216,14 @@ fn main() {
 #[test]
 fn a_trap_of_an_inlined_function_leaves_what_the_caller_holds() {
     // §8.3.1, §13.1 and §13.3 as above, where the function is small enough to be
-    // copied into the one whose handler takes the trap. That `shared` is disposed
-    // of only after its last use here is ruling 35, which has tests of its own.
+    // copied into the one with the trap handler. The trap in the dispose handler
+    // of `x` reaches neither: "The code that dropped the value goes on as if the
+    // handler had ended" (§13.3 rule 5). That `shared` is disposed of only after
+    // its last use here is ruling 35, which has tests of its own.
     let mut expected: Vec<String> = Vec::new();
     for n in 1..=3 {
         expected.push(format!("dispose x {n}"));
-        expected.push(format!("result {n} -1"));
+        expected.push(format!("result {n} 1"));
     }
     expected.push("dispose shared".into());
     expected.push("still here: shared".into());
@@ -3242,5 +3262,750 @@ fn main() {
 "#,
         &ALL_MODES,
         |out, run| same_lines(out, &expected, run),
+    );
+}
+
+// ---- A trap in a dispose handler ends only the handler (ruling 46) ----
+
+/// The types of the cases below: `$T`, whose dispose handler ends as the
+/// value says, `Shell`, which holds one and has a handler of its own that
+/// traps, and `Quiet`, whose handler only traps. `$Marker` says when the
+/// handlers run.
+const ENDING: &str = r#"pub opaque type $T(name: Str, end: Str) is $Marker on Dispose dispose
+
+fn dispose(l: $T) -> () {
+  printLine("disposed {l.name}")
+  if l.end == "traps" { printLine("lost {100 / zero(l.name)}") }
+  if l.end == "calls" { printLine("lost {deep(2, l.name)}") }
+  if l.end == "catches" {
+    if l.name != "" {
+      on Trap { t -> printLine("{l.name} caught it") }
+      printLine("lost {100 / zero(l.name)}")
+    }
+    printLine("{l.name} goes on")
+  }
+  if l.end == "nests" {
+    let held = $T(name: "held by {l.name}", end: "returns")
+    if l.name != "" {
+      let inner = $T(name: "inside {l.name}", end: "traps")
+      if inner.name == "" { printLine("lost a name") }
+    }
+    printLine("{l.name} goes on")
+    printLine("lost {100 / zero(held.name)}")
+  }
+}
+
+fn zero(s: Str) -> Int { s.byteCount() - s.byteCount() }
+
+fn deep(n: Int, name: Str) -> Int {
+  let own = $T(name: "{name} at {n}", end: "returns")
+  let r = if n == 0 { 100 / zero(name) } else { deep(n - 1, name) }
+  r + own.name.byteCount()
+}
+
+pub opaque type Shell(name: Str, held: $T) is $Marker on Dispose crack
+
+fn crack(s: Shell) -> () {
+  printLine("disposed {s.name}")
+  printLine("lost {100 / zero(s.name)}")
+}
+
+pub opaque type Quiet(n: Int) is $Marker on Dispose quiet
+
+fn quiet(q: Quiet) -> () { if q.n == 0 { ??? } }
+
+type Three(a: $T, b: $T, c: $T)
+
+fn guarded(f: (Int) -> Int) -> Int {
+  on Trap { t -> -1 }
+  f(1) + 0
+}
+"#;
+
+/// A function of this name from `Int`, called with 1, with what it needs,
+/// and the lines that it prints.
+type Ended = (&'static str, &'static str, &'static [&'static str]);
+
+/// Where the last reference goes away in code that goes on. The order of
+/// neighbours whose names start with `part` is not compared: that of the parts
+/// of one value is not fixed (§13.1), and that of bindings (rulings 35 and 36)
+/// is not the subject here.
+const DROPS: [Ended; 17] = [
+    (
+        "block",
+        r#"fn block(k: Int) -> Int {
+  on Trap { t -> -2 }
+  if k > 0 {
+    let x = $T(name: "x", end: "traps")
+    if x.name == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &["disposed x", "after the block", "gave 7"],
+    ),
+    (
+        "function",
+        r#"fn text(k: Int) -> Str {
+  let x = $T(name: "x", end: "traps")
+  "the text of {x.name}, number {k}"
+}
+
+fn function(k: Int) -> Int {
+  let s = text(k)
+  printLine(s)
+  s.byteCount()
+}"#,
+        &["disposed x", "the text of x, number 1", "gave 23"],
+    ),
+    (
+        "returned",
+        r#"fn early(k: Int) -> Str {
+  let x = $T(name: "part x", end: "traps")
+  if k > 0 {
+    let y = $T(name: "part y", end: "traps")
+    return "early, {x.name}, {y.name}"
+  }
+  "late"
+}
+
+fn returned(k: Int) -> Int {
+  printLine(early(k))
+  7
+}"#,
+        &[
+            "disposed part x",
+            "disposed part y",
+            "early, part x, part y",
+            "gave 7",
+        ],
+    ),
+    (
+        "turns",
+        r#"fn turns(k: Int) -> Int {
+  var sum = 0
+  for i in 1..3 {
+    let x = $T(name: "x{i}", end: "traps")
+    if x.name != "" { sum = sum + i }
+  }
+  printLine("after the loop")
+  sum
+}"#,
+        &[
+            "disposed x1",
+            "disposed x2",
+            "disposed x3",
+            "after the loop",
+            "gave 6",
+        ],
+    ),
+    (
+        "several",
+        r#"fn several(k: Int) -> Int {
+  if k > 0 {
+    let a = $T(name: "part a", end: "returns")
+    let b = $T(name: "part b", end: "traps")
+    let c = $T(name: "part c", end: "traps")
+    let d = $T(name: "part d", end: "returns")
+    if "{a.name}{b.name}{c.name}{d.name}" == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed part a",
+            "disposed part b",
+            "disposed part c",
+            "disposed part d",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    (
+        "overwritten",
+        r#"fn overwritten(k: Int) -> Int {
+  ref r = $T(name: "part one", end: "traps")
+  r.update { old -> if old.name == "" { old } else { $T(name: "part two", end: "traps") } }
+  let n = r.use { x -> x.name.byteCount() }
+  if k > 0 {
+    let old = r.swap($T(name: "part three", end: "traps"))
+    if old.name != "part two" { return 0 }
+  }
+  r.use { x -> x.name.byteCount() } * 100 + n
+}"#,
+        &[
+            "disposed part one",
+            "disposed part two",
+            "disposed part three",
+            "gave 1008",
+        ],
+    ),
+    (
+        "assigned",
+        r#"fn assigned(k: Int) -> Int {
+  var v = $T(name: "part one", end: "traps")
+  if k > 0 { v = $T(name: "part two", end: "traps") }
+  v = $T(name: "part three", end: "traps")
+  v.name.byteCount()
+}"#,
+        &[
+            "disposed part one",
+            "disposed part two",
+            "disposed part three",
+            "gave 10",
+        ],
+    ),
+    (
+        "listed",
+        r#"fn listed(k: Int) -> Int {
+  if k > 0 {
+    let l = [
+      $T(name: "part a", end: "returns"),
+      $T(name: "part b", end: "traps"),
+      $T(name: "part c", end: "returns"),
+      $T(name: "part d", end: "traps"),
+      $T(name: "part e", end: "returns"),
+    ]
+    if l.count() == 0 { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed part a",
+            "disposed part b",
+            "disposed part c",
+            "disposed part d",
+            "disposed part e",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    (
+        "recorded",
+        r#"fn recorded(k: Int) -> Int {
+  if k > 0 {
+    let t = Three(
+      a: $T(name: "part a", end: "traps"),
+      b: $T(name: "part b", end: "returns"),
+      c: $T(name: "part c", end: "traps"),
+    )
+    if t.b.name == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed part a",
+            "disposed part b",
+            "disposed part c",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    (
+        "mapped",
+        r#"fn mapped(k: Int) -> Int {
+  if k > 0 {
+    let m = [
+      "a": $T(name: "part a", end: "returns"),
+      "b": $T(name: "part b", end: "traps"),
+      "c": $T(name: "part c", end: "returns"),
+    ]
+    if m.count() == 0 { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed part a",
+            "disposed part b",
+            "disposed part c",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    // "What the value held is still given up" (ruling 46).
+    (
+        "held",
+        r#"fn held(k: Int) -> Int {
+  if k > 0 {
+    let s = Shell(name: "part shell", held: $T(name: "part inner", end: "traps"))
+    if s.name == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed part shell",
+            "disposed part inner",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    (
+        "calls",
+        r#"fn calls(k: Int) -> Int {
+  if k > 0 {
+    let x = $T(name: "x", end: "calls")
+    if x.name == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed x",
+            "disposed x at 0",
+            "disposed x at 1",
+            "disposed x at 2",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    // The handler goes on after the drop of `inside x`, whose handler traps.
+    (
+        "nests",
+        r#"fn nests(k: Int) -> Int {
+  if k > 0 {
+    let x = $T(name: "x", end: "nests")
+    if x.name == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed x",
+            "disposed inside x",
+            "x goes on",
+            "disposed held by x",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    // The `on Trap` inside the handler covers the trap (§8.3.1).
+    (
+        "catches",
+        r#"fn catches(k: Int) -> Int {
+  if k > 0 {
+    let x = $T(name: "x", end: "catches")
+    if x.name == "" { return 0 }
+  }
+  printLine("after the block")
+  7
+}"#,
+        &[
+            "disposed x",
+            "x caught it",
+            "x goes on",
+            "after the block",
+            "gave 7",
+        ],
+    ),
+    (
+        "task",
+        r#"fn task(k: Int) -> Int {
+  all { g ->
+    g.start { ->
+      if k > 0 {
+        let x = $T(name: "x", end: "traps")
+        if x.name == "" { printLine("lost a name") }
+      }
+      printLine("the task goes on")
+      let y = $T(name: "y", end: "traps")
+      if y.name == "" { printLine("lost a name") }
+    }
+  }
+  printLine("after the group")
+  7
+}"#,
+        &[
+            "disposed x",
+            "the task goes on",
+            "disposed y",
+            "after the group",
+            "gave 7",
+        ],
+    ),
+    // No trap leaves the first task, so nothing cancels the second (§10.4).
+    (
+        "beside",
+        r#"fn beside(k: Int) -> Int {
+  ref done = 0
+  all { g ->
+    g.start { ->
+      if k > 0 {
+        let x = $T(name: "x", end: "traps")
+        if x.name == "" { printLine("lost a name") }
+      }
+      done.update { n -> n + 1 }
+    }
+    g.start { ->
+      for i in 1..5000 { if done.use() == 0 { sleep(millis(1)) } }
+      printLine("the other task goes on")
+    }
+  }
+  7
+}"#,
+        &["disposed x", "the other task goes on", "gave 7"],
+    ),
+    // "A trap aborts it" (§9.5.1), but none reaches the `atomic` block or the
+    // update closure.
+    (
+        "atomically",
+        r#"fn atomically(k: Int) -> Int {
+  ref n = 0
+  let r = atomic {
+    n.update { v -> v + 1 }
+    if k > 0 {
+      let q = Quiet(n: 0)
+      if q.n == 1 { n.update { v -> v + 100 } }
+    }
+    n.update { v -> v + 1 }
+    5
+  }
+  n.update { v ->
+    if k > 0 {
+      let q = Quiet(n: 0)
+      if q.n == 1 { ??? }
+    }
+    v + 40
+  }
+  printLine("committed {n.use()}")
+  r
+}"#,
+        &["committed 42", "gave 5"],
+    ),
+];
+
+/// The program that runs the cases one after the other, with the type
+/// `name` marked `marker` for `$T`.
+fn ended_program(cases: &[Ended], name: &str, marker: &str) -> String {
+    let mut app = String::from(ENDING);
+    let mut calls = String::new();
+    for (case, code, _) in cases {
+        app += &format!("\n{code}\n");
+        calls +=
+            &format!("  printLine(\"case {case}\")\n  printLine(\"gave {{guarded({case})}}\")\n");
+    }
+    app += &format!("\nfn main() {{\n{calls}  sleep(millis(20))\n}}\n");
+    app.replace("$T", name).replace("$Marker", marker)
+}
+
+/// Runs the cases in all four modes, with `Immediate` handlers, and
+/// compares what each prints, in order but for names that start with `part`.
+fn ends_only_the_handler(name: &str, cases: &[Ended]) {
+    let sorted = |lines: Vec<&str>| -> Vec<String> {
+        let mut lines: Vec<String> = lines.into_iter().map(String::from).collect();
+        let part = |line: &str| line.starts_with("disposed part ");
+        for run in lines.chunk_by_mut(|a, b| part(a) && part(b)) {
+            run.sort_unstable();
+        }
+        lines
+    };
+    let app = ended_program(cases, "Loud", "Immediate");
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        let out = match child(name, &app, mode) {
+            Ok((out, _)) => out,
+            Err(message) => {
+                wrong.push(message);
+                continue;
+            }
+        };
+        let mut found = out.split("case ").skip(1);
+        for (case, _, expected) in cases {
+            let found: Vec<&str> = found.next().unwrap_or("").lines().skip(1).collect();
+            let (found, expected) = (sorted(found), sorted(expected.to_vec()));
+            if found != expected {
+                wrong.push(format!(
+                    "{case} ({mode:?})\n  expected {expected:?}\n  found    {found:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_code_that_drops_a_value_goes_on_after_a_trap_in_its_dispose_handler() {
+    // §13.3 rule 5: "A trap inside a dispose handler emits a trap signal (§8.3),
+    // and teardown continues. The code that dropped the value goes on as if the
+    // handler had ended, and no trap handler around the drop takes the trap
+    // (§8.3.1)." An `Immediate` handler runs "At the drop", so its lines come
+    // before those of the code that goes on.
+    ends_only_the_handler("ended-immediate", &DROPS);
+}
+
+#[test]
+fn a_trap_in_a_deferred_dispose_handler_ends_only_the_handler() {
+    // §8.3: "Nothing waits (a dispose handler, whether `Immediate` or `Deferred`,
+    // and deferred teardown): the trap becomes a signal only, and execution
+    // continues." A `Deferred` handler runs "Later, during deferred teardown"
+    // (§13.3), so the order of the lines is open.
+    let app = ended_program(&DROPS, "Late", "Deferred");
+    let mut expected = Vec::new();
+    for (case, _, lines) in &DROPS {
+        expected.push(format!("case {case}"));
+        expected.extend(lines.iter().map(|line| line.to_string()));
+    }
+    in_children("ended-deferred", &app, &ALL_MODES, |out, run| {
+        same_lines(out, &expected, run);
+    });
+}
+
+/// Who hears the signal of a trap in an `Immediate` handler. `TrapSignal`
+/// spreads `Signal`, and "A parent signal type catches its subtypes" (§11.3).
+const HEARD: [Ended; 6] = [
+    // "To the nearest enclosing handler for its type" (§11.3).
+    (
+        "nearest",
+        r#"fn nearest(k: Int) -> Int {
+  on Signal { s -> printLine("heard by the function") }
+  if k > 0 {
+    on Signal { s -> printLine("heard by the block") }
+    let x = $T(name: "x", end: "traps")
+    if x.name == "" { return 0 }
+  }
+  if k > 0 {
+    let y = $T(name: "y", end: "traps")
+    if y.name == "" { return 0 }
+  }
+  printLine("after the blocks")
+  7
+}"#,
+        &[
+            "disposed x",
+            "heard by the block",
+            "disposed y",
+            "heard by the function",
+            "after the blocks",
+            "gave 7",
+        ],
+    ),
+    (
+        "caller",
+        r#"fn callee(k: Int) -> Int {
+  let x = $T(name: "x", end: "traps")
+  x.name.byteCount() + k
+}
+
+fn caller(k: Int) -> Int {
+  on Signal { s -> printLine("heard by the caller") }
+  on Trap { t -> -2 }
+  callee(k) + 5
+}"#,
+        &["disposed x", "heard by the caller", "gave 7"],
+    ),
+    // A trap that a handler takes becomes no signal.
+    (
+        "taken",
+        r#"fn taken(k: Int) -> Int {
+  on Signal { s -> printLine("heard a signal") }
+  if k > 0 {
+    let x = $T(name: "x", end: "catches")
+    if x.name == "" { return 0 }
+  }
+  7
+}"#,
+        &["disposed x", "x caught it", "x goes on", "gave 7"],
+    ),
+    // The dispose handler runs because of another trap, which goes on.
+    (
+        "unwound",
+        r#"fn unwound(k: Int) -> Int {
+  on DivisionByZero { t -> -3 }
+  on Signal { s -> printLine("heard by the function") }
+  let x = $T(name: "x", end: "traps")
+  100 / zero(x.name)
+}"#,
+        &["disposed x", "heard by the function", "gave -3"],
+    ),
+    // The second task's value cancels the first (§10.2.1).
+    (
+        "cancelled",
+        r#"fn cancelled(k: Int) -> Int {
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      on Signal { s -> printLine("heard by the task") }
+      let x = $T(name: "x", end: "traps")
+      sleep(millis(60000))
+      if x.name == "" { printLine("lost a name") }
+      Empty
+    }
+    g.start { ->
+      sleep(millis(50))
+      7
+    }
+  }
+  if won is Int { won } else { 0 }
+}"#,
+        &["disposed x", "heard by the task", "gave 7"],
+    ),
+    // "Signals from an `atomic` block go to the handlers of whatever encloses
+    // it" (§11.3).
+    (
+        "transaction",
+        r#"fn transaction(k: Int) -> Int {
+  ref n = 0
+  if k > 0 {
+    on Signal { s -> printLine("heard around the transaction") }
+    atomic {
+      let q = Quiet(n: 0)
+      n.update { v -> v + 7 + q.n }
+    }
+  }
+  n.use()
+}"#,
+        &["heard around the transaction", "gave 7"],
+    ),
+];
+
+#[test]
+fn the_signal_of_a_trap_in_a_dispose_handler_goes_to_the_handlers_around_the_drop() {
+    // §13.3 rule 5: "A trap inside a dispose handler emits a trap signal (§8.3),
+    // and teardown continues." §11.3: a signal travels "to the nearest enclosing
+    // handler for its type", which "stays active until every value created under
+    // it is gone, however the block is left".
+    ends_only_the_handler("ended-signals", &HEARD);
+}
+
+#[test]
+fn a_trap_signal_carries_the_trap_of_the_dispose_handler() {
+    // §8.3: "A trap that becomes a signal is delivered as `TrapSignal(..Signal,
+    // trap: Trap)`. Traps [...] carry a message and an origin", and the origin has
+    // a module, a line and a column. What the message says is not specified, so
+    // the same trap is shown as an `on Trap` takes it: both are the division in
+    // `divide`, here on line 5 behind the four lines of imports.
+    let app = r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () { printLine("lost {divide(l.name.byteCount() - 1)}") }
+
+fn divide(by: Int) -> Int { 100 / by }
+
+fn seen(t: Trap) -> Str {
+  "{t.message} in {t.origin.module}, {t.origin.line}:{t.origin.column}"
+}
+
+fn direct(by: Int) -> Int {
+  on Trap { t ->
+    printLine("line {t.origin.line}")
+    printLine(seen(t))
+    -1
+  }
+  divide(by) + 0
+}
+
+fn dropped(k: Int) -> Int {
+  on Trap { t -> -1 }
+  on TrapSignal { s ->
+    printLine("line {s.trap.origin.line}")
+    printLine(seen(s.trap))
+  }
+  if k == 0 {
+    let x = Loud(name: "x")
+    if x.name == "" { return 0 }
+  }
+  7
+}
+
+fn main() {
+  printLine("direct {direct(0)}")
+  printLine("dropped {dropped(0)}")
+}
+"#;
+    in_children("trap-signal", app, &ALL_MODES, |out, run| {
+        let lines: Vec<&str> = out.lines().collect();
+        let [line, direct, "direct -1", other, signal, "dropped 7"] = lines[..] else {
+            panic!("{out}\n{run}");
+        };
+        assert_eq!((line, other), ("line 9", "line 9"), "{run}");
+        assert_eq!(signal, direct, "{run}");
+    });
+}
+
+#[test]
+fn a_trap_signal_that_no_one_hears_is_written_and_the_program_goes_on() {
+    // §11.3: "A signal that no handler takes reaches the root, whose default
+    // handler writes it to stderr with its automatic `Show`." The trap itself
+    // does not reach the root, which would end the program (§8.3.1), also when
+    // the value goes at the end of `main`: the exit status is 0.
+    let app = r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {
+  printLine("disposed {l.name}")
+  printLine("lost {100 / (l.name.byteCount() - 1)}")
+}
+
+fn work(k: Int) -> Int {
+  let x = Loud(name: "x")
+  x.name.byteCount() + k
+}
+
+fn main() {
+  let y = Loud(name: "y")
+  printLine("gave {work(6)}")
+  if y.name == "" { printLine("lost a name") }
+}
+"#;
+    for mode in ALL_MODES {
+        let (out, err) = child("trap-signal-root", app, mode).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out, "disposed x\ngave 7\ndisposed y\n", "{mode:?}: {err}");
+        let shown = err.matches("TrapSignal(trap: ").count();
+        assert_eq!(shown, 2, "{mode:?}: {err}");
+    }
+}
+
+#[test]
+fn a_full_stack_in_a_dispose_handler_ends_only_the_handler() {
+    // §8.3: "Stack overflow traps too: a task's stack reaching its maximum is a
+    // trap, not an abort". So §13.3 rule 5 holds for it as well. The numbers make
+    // the frames large, so that the stack is soon full. Without `CRAG_TORTURE`,
+    // which checks the whole stack again and again.
+    let numbers: String = (0..90)
+        .map(|k| format!("  let a{k} = n * {} + 1\n", k + 2))
+        .collect();
+    let sum: String = (0..90).map(|k| format!(" + a{k}")).collect();
+    let app = format!(
+        r#"pub opaque type Loud(name: Str, endless: Bool) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {{
+  printLine("disposed {{l.name}}")
+  if l.endless {{
+    let own = Loud(name: "own", endless: False)
+    printLine("lost {{fill(own.name.byteCount())}}")
+  }}
+}}
+
+fn fill(n: Int) -> Int {{
+{numbers}  let r = fill(n + 1)
+  r{sum}
+}}
+
+fn work(k: Int) -> Int {{
+  on Trap {{ t -> -1 }}
+  if k > 0 {{
+    let x = Loud(name: "x", endless: True)
+    if x.name == "" {{ return 0 }}
+  }}
+  printLine("after the block")
+  7
+}}
+
+fn main() {{ printLine("gave {{work(1)}}") }}
+"#
+    );
+    let expected = "disposed x\ndisposed own\nafter the block\ngave 7\n";
+    in_children(
+        "dispose-full",
+        &app,
+        &[ALL_MODES[1], ALL_MODES[3]],
+        |out, run| {
+            assert_eq!(out, expected, "{run}");
+        },
     );
 }

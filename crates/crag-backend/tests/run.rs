@@ -3355,13 +3355,18 @@ fn closed(x: Int) -> Int {
 
 #[test]
 fn dispose_handlers_run_when_values_are_dropped() {
-    // A handler traps for a value whose `n` is zero, which shows that it
-    // ran, with the value, where the value was dropped.
+    // A handler emits a signal for a value whose `n` is zero, which shows
+    // that it ran, with the value, where the value was dropped. Then it
+    // traps: "The code that dropped the value goes on as if the handler had
+    // ended, and no trap handler around the drop takes the trap"
+    // (Specification §13.3 rule 5).
     let mut m = Module::new(
-        r#"distinct type Guard(n: Int)
+        r#"type Ran(..Signal)
+distinct type Guard(n: Int)
   on Dispose check
 fn check(g: Guard) -> () {
   if g.n == 0 {
+    emit Ran
     ???
   }
 }
@@ -3370,11 +3375,15 @@ fn check(g: Guard) -> () {
 type Holder(g: Guard, k: Int)
 distinct type Sub(..Guard, m: Int)
 distinct type Lid(n: Int)
-  on Dispose { l: Lid -> if l.n == 0 { ??? } }
+  on Dispose { l: Lid -> if l.n == 0 {
+    emit Ran
+    ???
+  } }
 distinct type Cell[T](v: T, n: Int)
   on Dispose closeCell
 fn closeCell[T](c: Cell[T]) -> () {
   if c.n == 0 {
+    emit Ran
     ???
   }
 }
@@ -3411,6 +3420,26 @@ fn kept(n: Int) -> Guard { Guard(n: n) }
 fn shownSub() -> Sub { Sub(n: 4, m: 5) }
 // The value a key written twice had is dropped in the runtime.
 fn mapped(n: Int) -> Map[Int, Guard] { [1: Guard(n: n), 1: Guard(n: 1)] }
+fn doubled(n: Int) -> Int {
+  let m = mapped(n)
+  4
+}
+
+// Ten times what `f` gives for 0, and how many handlers of such values ran.
+fn ran(f: (Int) -> Int) -> Int {
+  ref count = 0
+  on Ran { s -> count.update { k -> k + 1 } }
+  let r = f(0)
+  r * 10 + count.use()
+}
+fn ranPlain() -> Int { ran(plain) }
+fn ranHeld() -> Int { ran(held) }
+fn ranListed() -> Int { ran(listed) }
+fn ranOptional() -> Int { ran(optional) }
+fn ranSub() -> Int { ran(sub) }
+fn ranLid() -> Int { ran(lid) }
+fn ranCell() -> Int { ran(cell) }
+fn ranDoubled() -> Int { ran(doubled) }
 "#,
     );
     assert!(m.unsupported.is_empty(), "{:?}", m.unsupported);
@@ -3427,8 +3456,20 @@ fn mapped(n: Int) -> Map[Int, Guard] { [1: Guard(n: n), 1: Guard(n: 1)] }
         assert_eq!(m.int(name, &[1]), result, "{name}");
         assert_eq!(m.heap.live_blocks(), 0, "{name}");
         assert_eq!(m.heap.disposals(), 0, "{name}");
-        let trap = m.run(name, &[0]).unwrap_err();
-        assert_eq!(trap.kind, TrapKind::Hole, "{name}");
+    }
+    let trapping = [
+        ("ranPlain", 11),
+        ("ranHeld", 31),
+        ("ranListed", 51),
+        ("ranOptional", 61),
+        ("ranSub", 71),
+        ("ranLid", 81),
+        ("ranCell", 91),
+        ("ranDoubled", 41),
+    ];
+    for (name, result) in trapping {
+        assert_eq!(m.run(name, &[]), Ok(vec![result]), "{name}");
+        assert_eq!(m.worker.heap().live_blocks(), 0, "{name}");
     }
     // A value given away is not dropped.
     assert_eq!(m.run("kept", &[0]).map(|w| w.len()), Ok(1));
@@ -3441,8 +3482,6 @@ fn mapped(n: Int) -> Map[Int, Guard] { [1: Guard(n: n), 1: Guard(n: 1)] }
     assert_eq!(m.int("plain", &[1]), 2);
     assert_eq!(m.heap.disposals(), 0);
     assert_eq!(m.heap.live_blocks(), 0);
-    let trap = m.run("mapped", &[0]).unwrap_err();
-    assert_eq!(trap.kind, TrapKind::Hole);
 }
 
 const REFS: &str = r#"type Point(x: Int, y: Int)

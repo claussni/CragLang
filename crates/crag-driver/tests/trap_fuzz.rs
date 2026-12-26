@@ -18,10 +18,13 @@
 //! case is a function that makes records, lists and unions of values with a
 //! dispose handler, reads their parts and builds others from them. Between
 //! any two of its statements is a point where one of its runs leaves it: by
-//! arithmetic, an index, a called function, a signal handler, a
-//! cancellation, or a dispose handler that traps.
+//! arithmetic, an index, a called function, a signal handler or a
+//! cancellation. In a second case with the same body, the runs drop a value
+//! whose dispose handler traps instead, and go on. In both, some of the other
+//! values have dispose handlers that trap too, also as parts of records and
+//! lists.
 //!
-//! However the case is left, two things hold:
+//! However the case ends, three things hold:
 //!
 //! - Each value with a dispose handler is disposed of exactly once: "When the
 //!   last reference to a value goes away, the runtime runs the type's
@@ -31,14 +34,14 @@
 //!   (§10.4).
 //! - What the code around it holds stays as it was: "a binding holds its
 //!   reference until the end of its scope" (§13.1).
+//! - A trap in a dispose handler leaves nothing: "The code that dropped the
+//!   value goes on as if the handler had ended, and no trap handler around
+//!   the drop takes the trap" (§13.3 rule 5).
 //!
 //! A program says itself what it sees, and what it should see follows from
 //! the statements before the point, so no model of the language is needed.
 //! The order of the disposals is not compared: that of bindings (ruling 36)
-//! has tests in `concurrency.rs`. Nor is whether the code goes on after a
-//! trap in a dispose handler at a normal drop, which is a known gap against
-//! §13.3 rule 5. For the same reason a value whose handler traps is never a
-//! part of another.
+//! has tests in `concurrency.rs`.
 //!
 //! `CRAG_FUZZ=100` makes more bodies, `CRAG_FUZZ_SEED=7` others. A failure
 //! prints the seed and the smallest program found that still fails.
@@ -109,7 +112,7 @@ enum Kind {
     /// Where the run of this number leaves the case.
     Leaves(usize, Way),
     /// The last use of a value whose dispose handler traps in the run of this
-    /// number.
+    /// number, which goes on.
     Drops(usize),
 }
 
@@ -335,7 +338,8 @@ impl Maker<'_> {
     fn make(&mut self) -> (String, Value) {
         let name = self.name();
         let text = format!("{name} of case {}, a value made in", self.id);
-        let code = format!("let {name} = Loud(name: \"{text} {{by}}\", traps: by < 0)");
+        let traps = ["by < 0", "by < 0", "by >= 0"][self.rng.below(3)];
+        let code = format!("let {name} = Loud(name: \"{text} {{by}}\", traps: {traps})");
         let text = format!("{text} {BY}");
         self.push(code, Some(&name), &[], Kind::Makes(text.clone()));
         let value = (name, Value::Loud(text));
@@ -814,14 +818,8 @@ fn trapping(id: usize, k: usize, traps: &str) -> (String, Statement) {
     (x, made)
 }
 
-/// How often a text may be seen.
-enum Times {
-    Exactly(usize),
-    AtMostOnce,
-}
-
 impl Case {
-    /// How run `k` leaves the case, unless a dispose handler's trap does.
+    /// How run `k` leaves the case, if it does.
     fn way(&self, k: usize) -> Option<Way> {
         self.statements.iter().find_map(|s| match s.kind {
             Kind::Leaves(at, way) if at == k => Some(way),
@@ -872,28 +870,20 @@ impl Case {
     }
 
     /// What run `by` prints: the lines, each with how often.
-    fn expected(&self, by: usize) -> HashMap<String, Times> {
+    fn expected(&self, by: usize) -> HashMap<String, usize> {
         let id = self.id;
         let filled = |text: &str| text.replace(BY, &by.to_string());
-        let find = |is: &dyn Fn(&Kind) -> bool| self.statements.iter().position(|s| is(&s.kind));
-        let left = find(&|kind| matches!(kind, Kind::Leaves(k, _) if *k == by));
+        let leaves = |s: &Statement| matches!(s.kind, Kind::Leaves(k, _) if k == by);
+        let left = self.statements.iter().position(leaves);
         let left = left.unwrap_or(usize::MAX);
-        // From here on a dispose handler may have trapped.
-        let drops = find(&|kind| matches!(kind, Kind::Drops(k) if *k == by));
-        let certain = left.min(drops.unwrap_or(usize::MAX));
         let mut expected = HashMap::new();
         for (k, statement) in self.statements.iter().enumerate() {
             if let Kind::Makes(text) = &statement.kind {
-                let times = match k {
-                    k if k < certain => Times::Exactly(1),
-                    k if k > left => Times::Exactly(0),
-                    _ => Times::AtMostOnce,
-                };
-                expected.insert(format!("disposed {}", filled(text)), times);
+                expected.insert(format!("disposed {}", filled(text)), (k < left) as usize);
             }
         }
         let shared = format!("p of case {id}, shared in {by}");
-        expected.insert(format!("disposed {shared}"), Times::Exactly(1));
+        expected.insert(format!("disposed {shared}"), 1);
         let text = format!("t of case {id}, shared in {by}");
         let has = format!(
             "case {id} in {by} has {shared}{text} {} {} {}",
@@ -901,10 +891,7 @@ impl Case {
             by,
             by
         );
-        expected.insert(has, Times::Exactly(1));
-        // Where the code goes on after a trap in a dispose handler is left
-        // open: that is so in runs with `drops`, and when the value `x0`
-        // outlives the block whose trap handler took the run's trap.
+        expected.insert(has, 1);
         let mut statements = self.statements.iter().enumerate();
         let block = statements.find_map(|(k, s)| match &s.kind {
             Kind::Opens(Some(vars)) => Some((k, vars)),
@@ -913,16 +900,6 @@ impl Case {
         let cancelled = self.way(by) == Some(Way::Cancel);
         let traps = left != usize::MAX && !cancelled;
         let lands = traps && block.as_ref().is_some_and(|(k, _)| *k < left);
-        let x0 = self
-            .statements
-            .iter()
-            .position(|s| s.defines.as_deref() == Some("x0"));
-        let outer = lands && x0.is_some_and(|x| block.as_ref().is_some_and(|(k, _)| x < *k));
-        let known = drops.is_none() && !outer;
-        let times = |is: bool| match known {
-            true => Times::Exactly(is as usize),
-            false => Times::AtMostOnce,
-        };
         if let Some((k, vars)) = block {
             let defined: Vec<&str> = self.statements[..k]
                 .iter()
@@ -936,7 +913,7 @@ impl Case {
                 .map(|(_, text)| filled(&text))
                 .collect();
             let behind = lands || left == usize::MAX;
-            expected.insert(format!("case {id} in {by} kept {seen}"), times(behind));
+            expected.insert(format!("case {id} in {by} kept {seen}"), behind as usize);
         }
         let right = match (cancelled, traps && !lands) {
             (true, _) => 7,
@@ -945,7 +922,7 @@ impl Case {
         };
         for result in [-1, 1, 7] {
             let gave = format!("case {id} in {by} gave {result}");
-            expected.insert(gave, times(result == right));
+            expected.insert(gave, (result == right) as usize);
         }
         expected
     }
@@ -1079,13 +1056,10 @@ fn wrong(cases: &[Case], mode: Mode) -> Result<Vec<Wrong>, String> {
     for (case, by) in runs {
         for (line, times) in case.expected(by) {
             let found = seen.remove(line.as_str()).unwrap_or(0);
-            let times = match times {
-                Times::Exactly(n) if n != found => format!("{n} times"),
-                Times::AtMostOnce if found > 1 => "at most once".into(),
-                _ => continue,
-            };
-            let what = format!("expected {times}, found {found} times: {line}");
-            wrong.push((Some((case.id, by)), what));
+            if times != found {
+                let what = format!("expected {times} times, found {found} times: {line}");
+                wrong.push((Some((case.id, by)), what));
+            }
         }
     }
     // A text that was overwritten is none of those the cases made.
