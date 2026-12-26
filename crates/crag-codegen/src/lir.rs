@@ -491,6 +491,22 @@ pub struct LirFunction {
 }
 
 impl LirFunction {
+    /// The tracked registers that the stack maps of the checks at the entry
+    /// list, what the code gives up when it is stopped there, and the
+    /// registers that they were copied from before.
+    pub fn held_at_entry(&self) -> Vec<VReg> {
+        let homes = crate::homes::Homes::of(self);
+        let mut held = homes.at_checks();
+        for inst in self.blocks[0].insts[..homes.lead()].iter().rev() {
+            match inst {
+                Inst::Move { dst, src } if held.contains(dst) => held.push(*src),
+                Inst::Select { dst, a, b, .. } if held.contains(dst) => held.extend([*a, *b]),
+                _ => {}
+            }
+        }
+        held
+    }
+
     /// Checks the structural rules the lowering relies on.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.returns > 2 {

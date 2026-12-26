@@ -111,6 +111,7 @@ pub fn build<'db>(
         Entry::Function(expr) => b.function_entry(expr),
         Entry::Default(expr) => b.default_entry(expr),
         Entry::Dispose => b.dispose_entry(),
+        Entry::TrapSignal => b.trap_signal_entry(),
         Entry::Part => b.part_entry(),
         Entry::Check => b.check_entry(),
         Entry::Adapter => b.adapter_entry(),
@@ -243,6 +244,15 @@ mod qualifier {
     pub const OK: u8 = 1;
     pub const FAIL: u8 = 2;
     pub const RETRY: u8 = 3;
+}
+
+/// The state of the frame where a region starts that a trap may leave, which
+/// its landing goes back to: the side stack, the signal handlers and the
+/// `atomic` blocks.
+struct Marks<'db> {
+    side: [Operand<'db>; 2],
+    signals: Operand<'db>,
+    blocks: Operand<'db>,
 }
 
 /// An `atomic` block being built (Plan §11.7.14).

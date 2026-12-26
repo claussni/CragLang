@@ -27,7 +27,7 @@
 //! overload set, and any other pair is a collision (§14.3). A binding may
 //! share a name with functions (§5.4).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crag_db::Db;
 use crag_syntax::{GreenNode, LeafKind, SyntaxKind as S, SyntaxNode, TokenKind as T};
@@ -46,7 +46,9 @@ pub const SESSION: &str = "repl";
 /// The modules of a program by path, and the directories the paths imply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleIndex {
-    pub modules: HashMap<String, ModuleId>,
+    /// In the order of their paths: who walks them interns types on the way,
+    /// and the numbers of types are part of the compiled code.
+    pub modules: BTreeMap<String, ModuleId>,
     /// Every proper prefix of a module path: `a` and `a.b` for `a.b.c`.
     pub directories: HashSet<String>,
 }

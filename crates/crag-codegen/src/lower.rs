@@ -27,14 +27,15 @@ use crag_abi::{
 };
 use cranelift_codegen::binemit::Reloc as ClifReloc;
 use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Imm64;
 use cranelift_codegen::ir::types::{F64, I64};
 use cranelift_codegen::ir::{
     self, AbiParam, AtomicRmwOp, BlockArg, ExceptionTableData, ExceptionTableItem, ExceptionTag,
     ExtFuncData, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, InstBuilder,
-    MemFlagsData, Signature, SourceLoc, StackSlot, StackSlotData, StackSlotKind, TrapCode,
-    UserExternalName, UserFuncName, UserStackMapEntry, Value,
+    InstructionData, MemFlagsData, Signature, SourceLoc, StackSlot, StackSlotData, StackSlotKind,
+    TrapCode, UserExternalName, UserFuncName, UserStackMapEntry, Value,
 };
 use cranelift_codegen::isa::{self, CallConv, OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -706,6 +707,188 @@ fn emit_side_push(
     start
 }
 
+/// Emits an instruction that only computes registers from registers
+/// (`Inst::computes`).
+fn emit_computing(b: &mut FunctionBuilder, regs: &Regs, inst: &Inst) {
+    match inst {
+        Inst::Const { dst, value } => {
+            let v = b.ins().iconst(I64, *value);
+            regs.set(b, *dst, v);
+        }
+        Inst::Move { dst, src } => {
+            let v = regs.get(b, *src);
+            regs.set(b, *dst, v);
+        }
+        Inst::Un { op, dst, src } => {
+            let x = regs.get(b, *src);
+            let float = |b: &mut FunctionBuilder, x| b.ins().bitcast(F64, MemFlagsData::new(), x);
+            let bits = |b: &mut FunctionBuilder, f| b.ins().bitcast(I64, MemFlagsData::new(), f);
+            let v = match op {
+                UnOp::SIntToFloat => {
+                    let f = b.ins().fcvt_from_sint(F64, x);
+                    bits(b, f)
+                }
+                UnOp::UIntToFloat => {
+                    let f = b.ins().fcvt_from_uint(F64, x);
+                    bits(b, f)
+                }
+                UnOp::FloatToSInt => {
+                    let f = float(b, x);
+                    b.ins().fcvt_to_sint_sat(I64, f)
+                }
+                // Through a whole `i64`, without the library calls
+                // the instructions need on plain x86-64; a value of
+                // 2^63 or more is whole already.
+                UnOp::FloatFloor | UnOp::FloatCeil | UnOp::FloatTrunc => {
+                    let f = float(b, x);
+                    let whole = b.ins().fcvt_to_sint_sat(I64, f);
+                    let t = b.ins().fcvt_from_sint(F64, whole);
+                    let one = b.ins().f64const(1.0);
+                    let r = match op {
+                        UnOp::FloatFloor => {
+                            let above = b.ins().fcmp(FloatCC::GreaterThan, t, f);
+                            let less = b.ins().fsub(t, one);
+                            b.ins().select(above, less, t)
+                        }
+                        UnOp::FloatCeil => {
+                            let below = b.ins().fcmp(FloatCC::LessThan, t, f);
+                            let more = b.ins().fadd(t, one);
+                            b.ins().select(below, more, t)
+                        }
+                        _ => t,
+                    };
+                    let magnitude = b.ins().fabs(f);
+                    let limit = b.ins().f64const(9223372036854775808.0);
+                    let small = b.ins().fcmp(FloatCC::LessThan, magnitude, limit);
+                    let r = b.ins().select(small, r, f);
+                    bits(b, r)
+                }
+            };
+            regs.set(b, *dst, v);
+        }
+        Inst::Bin { op, dst, a, b: rhs } => {
+            let x = regs.get(b, *a);
+            let y = regs.get(b, *rhs);
+            let float = |b: &mut FunctionBuilder, x| b.ins().bitcast(F64, MemFlagsData::new(), x);
+            let v = match op {
+                BinOp::Add => b.ins().iadd(x, y),
+                BinOp::Sub => b.ins().isub(x, y),
+                BinOp::Mul => b.ins().imul(x, y),
+                BinOp::SDiv => b.ins().sdiv(x, y),
+                BinOp::UDiv => b.ins().udiv(x, y),
+                BinOp::SRem => b.ins().srem(x, y),
+                BinOp::URem => b.ins().urem(x, y),
+                BinOp::And => b.ins().band(x, y),
+                BinOp::Or => b.ins().bor(x, y),
+                BinOp::Shl => b.ins().ishl(x, y),
+                BinOp::SShr => b.ins().sshr(x, y),
+                BinOp::UShr => b.ins().ushr(x, y),
+                BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => {
+                    let (fx, fy) = (float(b, x), float(b, y));
+                    let r = match op {
+                        BinOp::FAdd => b.ins().fadd(fx, fy),
+                        BinOp::FSub => b.ins().fsub(fx, fy),
+                        BinOp::FMul => b.ins().fmul(fx, fy),
+                        _ => b.ins().fdiv(fx, fy),
+                    };
+                    b.ins().bitcast(I64, MemFlagsData::new(), r)
+                }
+            };
+            regs.set(b, *dst, v);
+        }
+        Inst::Overflow { op, dst, a, b: rhs } => {
+            let x = regs.get(b, *a);
+            let y = regs.get(b, *rhs);
+            let (_, flag) = match op {
+                OverflowOp::SAdd => b.ins().sadd_overflow(x, y),
+                OverflowOp::UAdd => b.ins().uadd_overflow(x, y),
+                OverflowOp::SSub => b.ins().ssub_overflow(x, y),
+                OverflowOp::USub => b.ins().usub_overflow(x, y),
+                OverflowOp::SMul => b.ins().smul_overflow(x, y),
+                OverflowOp::UMul => b.ins().umul_overflow(x, y),
+            };
+            let v = b.ins().uextend(I64, flag);
+            regs.set(b, *dst, v);
+        }
+        Inst::Select {
+            dst,
+            cond,
+            a,
+            b: rhs,
+        } => {
+            let c = regs.get(b, *cond);
+            let x = regs.get(b, *a);
+            let y = regs.get(b, *rhs);
+            let v = b.ins().select(c, x, y);
+            regs.set(b, *dst, v);
+        }
+        Inst::Cmp {
+            cond,
+            dst,
+            a,
+            b: rhs,
+        } => {
+            let x = regs.get(b, *a);
+            let y = regs.get(b, *rhs);
+            let int = |cc| Ok::<IntCC, FloatCC>(cc);
+            let cc = match cond {
+                Cond::Eq => int(IntCC::Equal),
+                Cond::Ne => int(IntCC::NotEqual),
+                Cond::Lt => int(IntCC::SignedLessThan),
+                Cond::Le => int(IntCC::SignedLessThanOrEqual),
+                Cond::Gt => int(IntCC::SignedGreaterThan),
+                Cond::Ge => int(IntCC::SignedGreaterThanOrEqual),
+                Cond::ULt => int(IntCC::UnsignedLessThan),
+                Cond::ULe => int(IntCC::UnsignedLessThanOrEqual),
+                Cond::UGt => int(IntCC::UnsignedGreaterThan),
+                Cond::UGe => int(IntCC::UnsignedGreaterThanOrEqual),
+                Cond::FEq => Err(FloatCC::Equal),
+                Cond::FNe => Err(FloatCC::NotEqual),
+                Cond::FLt => Err(FloatCC::LessThan),
+                Cond::FLe => Err(FloatCC::LessThanOrEqual),
+                Cond::FGt => Err(FloatCC::GreaterThan),
+                Cond::FGe => Err(FloatCC::GreaterThanOrEqual),
+            };
+            let flag = match cc {
+                Ok(cc) => b.ins().icmp(cc, x, y),
+                Err(cc) => {
+                    let fx = b.ins().bitcast(F64, MemFlagsData::new(), x);
+                    let fy = b.ins().bitcast(F64, MemFlagsData::new(), y);
+                    b.ins().fcmp(cc, fx, fy)
+                }
+            };
+            let v = b.ins().uextend(I64, flag);
+            regs.set(b, *dst, v);
+        }
+        Inst::Keep { .. } => {}
+        Inst::Inlined(k) => b.set_srcloc(SourceLoc::new(*k)),
+        _ => unreachable!("an instruction that does more than compute"),
+    }
+}
+
+/// Gives the registers the values they have where the code starts: the
+/// parameters theirs, and those that hold a value on some of the paths only
+/// none. `entry` is Cranelift's entry block.
+fn receive(
+    b: &mut FunctionBuilder,
+    entry: ir::Block,
+    lir: &LirFunction,
+    homes: &Homes,
+    regs: &Regs,
+) {
+    for i in 0..lir.params {
+        let param = b.block_params(entry)[i as usize + 1];
+        regs.set(b, VReg(i), param);
+    }
+    let at_entry = homes.at_entry();
+    if let Some(first) = at_entry.iter().position(|r| r.0 >= lir.params) {
+        let zero = b.ins().iconst(I64, 0);
+        for &reg in &at_entry[first..] {
+            regs.set(b, reg, zero);
+        }
+    }
+}
+
 /// The body and the keys of the slots it calls through and the cells it
 /// names.
 fn build_body(
@@ -727,19 +910,8 @@ fn build_body(
     b.switch_to_block(entry);
     let ctx = b.block_params(entry)[0];
     let homes = Homes::of(lir);
-    let regs = Regs::new(&mut b, lir, &homes);
-    for i in 0..lir.params {
-        let param = b.block_params(entry)[i as usize + 1];
-        regs.set(&mut b, VReg(i), param);
-    }
-    // What holds a value on some of the paths only holds none here.
-    let at_entry = homes.at_entry();
-    if let Some(first) = at_entry.iter().position(|r| r.0 >= lir.params) {
-        let zero = b.ins().iconst(I64, 0);
-        for &reg in &at_entry[first..] {
-            regs.set(&mut b, reg, zero);
-        }
-    }
+    let regs = Regs::new(&mut b, lir, homes.regs());
+    receive(&mut b, entry, lir, &homes, &regs);
 
     let enter = |b: &mut FunctionBuilder, imports: &mut Imports| {
         let checks = b.func.dfg.num_insts();
@@ -789,120 +961,15 @@ fn build_body(
         for (inst, live) in block.insts.iter().zip(&across) {
             let code = b.func.dfg.num_insts();
             match inst {
-                Inst::Const { dst, value } => {
-                    let v = b.ins().iconst(I64, *value);
-                    regs.set(&mut b, *dst, v);
-                }
-                Inst::Move { dst, src } => {
-                    let v = regs.get(&mut b, *src);
-                    regs.set(&mut b, *dst, v);
-                }
-                Inst::Un { op, dst, src } => {
-                    let x = regs.get(&mut b, *src);
-                    let float =
-                        |b: &mut FunctionBuilder, x| b.ins().bitcast(F64, MemFlagsData::new(), x);
-                    let bits =
-                        |b: &mut FunctionBuilder, f| b.ins().bitcast(I64, MemFlagsData::new(), f);
-                    let v = match op {
-                        UnOp::SIntToFloat => {
-                            let f = b.ins().fcvt_from_sint(F64, x);
-                            bits(&mut b, f)
-                        }
-                        UnOp::UIntToFloat => {
-                            let f = b.ins().fcvt_from_uint(F64, x);
-                            bits(&mut b, f)
-                        }
-                        UnOp::FloatToSInt => {
-                            let f = float(&mut b, x);
-                            b.ins().fcvt_to_sint_sat(I64, f)
-                        }
-                        // Through a whole `i64`, without the library calls
-                        // the instructions need on plain x86-64; a value of
-                        // 2^63 or more is whole already.
-                        UnOp::FloatFloor | UnOp::FloatCeil | UnOp::FloatTrunc => {
-                            let f = float(&mut b, x);
-                            let whole = b.ins().fcvt_to_sint_sat(I64, f);
-                            let t = b.ins().fcvt_from_sint(F64, whole);
-                            let one = b.ins().f64const(1.0);
-                            let r = match op {
-                                UnOp::FloatFloor => {
-                                    let above = b.ins().fcmp(FloatCC::GreaterThan, t, f);
-                                    let less = b.ins().fsub(t, one);
-                                    b.ins().select(above, less, t)
-                                }
-                                UnOp::FloatCeil => {
-                                    let below = b.ins().fcmp(FloatCC::LessThan, t, f);
-                                    let more = b.ins().fadd(t, one);
-                                    b.ins().select(below, more, t)
-                                }
-                                _ => t,
-                            };
-                            let magnitude = b.ins().fabs(f);
-                            let limit = b.ins().f64const(9223372036854775808.0);
-                            let small = b.ins().fcmp(FloatCC::LessThan, magnitude, limit);
-                            let r = b.ins().select(small, r, f);
-                            bits(&mut b, r)
-                        }
-                    };
-                    regs.set(&mut b, *dst, v);
-                }
-                Inst::Bin { op, dst, a, b: rhs } => {
-                    let x = regs.get(&mut b, *a);
-                    let y = regs.get(&mut b, *rhs);
-                    let float =
-                        |b: &mut FunctionBuilder, x| b.ins().bitcast(F64, MemFlagsData::new(), x);
-                    let v = match op {
-                        BinOp::Add => b.ins().iadd(x, y),
-                        BinOp::Sub => b.ins().isub(x, y),
-                        BinOp::Mul => b.ins().imul(x, y),
-                        BinOp::SDiv => b.ins().sdiv(x, y),
-                        BinOp::UDiv => b.ins().udiv(x, y),
-                        BinOp::SRem => b.ins().srem(x, y),
-                        BinOp::URem => b.ins().urem(x, y),
-                        BinOp::And => b.ins().band(x, y),
-                        BinOp::Or => b.ins().bor(x, y),
-                        BinOp::Shl => b.ins().ishl(x, y),
-                        BinOp::SShr => b.ins().sshr(x, y),
-                        BinOp::UShr => b.ins().ushr(x, y),
-                        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => {
-                            let (fx, fy) = (float(&mut b, x), float(&mut b, y));
-                            let r = match op {
-                                BinOp::FAdd => b.ins().fadd(fx, fy),
-                                BinOp::FSub => b.ins().fsub(fx, fy),
-                                BinOp::FMul => b.ins().fmul(fx, fy),
-                                _ => b.ins().fdiv(fx, fy),
-                            };
-                            b.ins().bitcast(I64, MemFlagsData::new(), r)
-                        }
-                    };
-                    regs.set(&mut b, *dst, v);
-                }
-                Inst::Overflow { op, dst, a, b: rhs } => {
-                    let x = regs.get(&mut b, *a);
-                    let y = regs.get(&mut b, *rhs);
-                    let (_, flag) = match op {
-                        OverflowOp::SAdd => b.ins().sadd_overflow(x, y),
-                        OverflowOp::UAdd => b.ins().uadd_overflow(x, y),
-                        OverflowOp::SSub => b.ins().ssub_overflow(x, y),
-                        OverflowOp::USub => b.ins().usub_overflow(x, y),
-                        OverflowOp::SMul => b.ins().smul_overflow(x, y),
-                        OverflowOp::UMul => b.ins().umul_overflow(x, y),
-                    };
-                    let v = b.ins().uextend(I64, flag);
-                    regs.set(&mut b, *dst, v);
-                }
-                Inst::Select {
-                    dst,
-                    cond,
-                    a,
-                    b: rhs,
-                } => {
-                    let c = regs.get(&mut b, *cond);
-                    let x = regs.get(&mut b, *a);
-                    let y = regs.get(&mut b, *rhs);
-                    let v = b.ins().select(c, x, y);
-                    regs.set(&mut b, *dst, v);
-                }
+                Inst::Un { .. }
+                | Inst::Const { .. }
+                | Inst::Move { .. }
+                | Inst::Bin { .. }
+                | Inst::Cmp { .. }
+                | Inst::Overflow { .. }
+                | Inst::Select { .. }
+                | Inst::Keep { .. }
+                | Inst::Inlined(_) => emit_computing(&mut b, &regs, inst),
                 Inst::CallRuntime { func, args, dsts } => {
                     let conv = isa.default_call_conv();
                     let (params, returns) = (args.len() as u32, dsts.len() as u32);
@@ -914,44 +981,6 @@ fn build_body(
                     for (dst, v) in dsts.iter().zip(results) {
                         regs.set(&mut b, *dst, v);
                     }
-                }
-                Inst::Cmp {
-                    cond,
-                    dst,
-                    a,
-                    b: rhs,
-                } => {
-                    let x = regs.get(&mut b, *a);
-                    let y = regs.get(&mut b, *rhs);
-                    let int = |cc| Ok::<IntCC, FloatCC>(cc);
-                    let cc = match cond {
-                        Cond::Eq => int(IntCC::Equal),
-                        Cond::Ne => int(IntCC::NotEqual),
-                        Cond::Lt => int(IntCC::SignedLessThan),
-                        Cond::Le => int(IntCC::SignedLessThanOrEqual),
-                        Cond::Gt => int(IntCC::SignedGreaterThan),
-                        Cond::Ge => int(IntCC::SignedGreaterThanOrEqual),
-                        Cond::ULt => int(IntCC::UnsignedLessThan),
-                        Cond::ULe => int(IntCC::UnsignedLessThanOrEqual),
-                        Cond::UGt => int(IntCC::UnsignedGreaterThan),
-                        Cond::UGe => int(IntCC::UnsignedGreaterThanOrEqual),
-                        Cond::FEq => Err(FloatCC::Equal),
-                        Cond::FNe => Err(FloatCC::NotEqual),
-                        Cond::FLt => Err(FloatCC::LessThan),
-                        Cond::FLe => Err(FloatCC::LessThanOrEqual),
-                        Cond::FGt => Err(FloatCC::GreaterThan),
-                        Cond::FGe => Err(FloatCC::GreaterThanOrEqual),
-                    };
-                    let flag = match cc {
-                        Ok(cc) => b.ins().icmp(cc, x, y),
-                        Err(cc) => {
-                            let fx = b.ins().bitcast(F64, MemFlagsData::new(), x);
-                            let fy = b.ins().bitcast(F64, MemFlagsData::new(), y);
-                            b.ins().fcmp(cc, fx, fy)
-                        }
-                    };
-                    let v = b.ins().uextend(I64, flag);
-                    regs.set(&mut b, *dst, v);
                 }
                 Inst::Call { func, args, dsts } => {
                     let (params, returns) = (args.len() as u32, dsts.len() as u32);
@@ -1100,8 +1129,6 @@ fn build_body(
                     b.ins().call(leave, &[ctx]);
                     regs.map_calls(&mut b, code, &[*reg]);
                 }
-                Inst::Keep { .. } => {}
-                Inst::Inlined(k) => b.set_srcloc(SourceLoc::new(*k)),
                 Inst::Step { .. } if metered => {}
                 Inst::Step {
                     func,
@@ -1222,16 +1249,21 @@ fn build_body(
 /// Where the registers of the function being built are.
 struct Regs {
     vars: Vec<Variable>,
-    /// The slot of each register that has a home (see `homes`), which it is
-    /// written to and read from.
+    /// The slot of each register that has one, which it is written to and
+    /// read from: those with a home (see `homes`).
     slots: Vec<Option<StackSlot>>,
 }
 
 impl Regs {
-    fn new(b: &mut FunctionBuilder, lir: &LirFunction, homes: &Homes) -> Regs {
+    /// `homes` are the registers with a slot, in the order of their numbers.
+    fn new(
+        b: &mut FunctionBuilder,
+        lir: &LirFunction,
+        homes: impl IntoIterator<Item = VReg>,
+    ) -> Regs {
         let mut slots = vec![None; lir.vregs as usize];
         // Cranelift lays the slots out in the order in which they are made.
-        for reg in homes.regs() {
+        for reg in homes {
             let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3);
             slots[reg.0 as usize] = Some(b.create_sized_stack_slot(slot));
         }
@@ -1341,6 +1373,12 @@ fn emit_try_call(
 /// The wrapper for a function whose frame exceeds the budget: the sized
 /// check, then a tail call to the body, which follows in the same code
 /// object.
+///
+/// The check may stop the task, and then it is the wrapper that holds what
+/// was passed. So the wrapper is the start of the function itself, up to the
+/// body's own check (`Homes::lead`): it computes the same registers from the
+/// parameters and lists the same ones across its check. What a function
+/// takes over is said in one place, for either check.
 fn build_wrapper(lir: &LirFunction, isa: &dyn TargetIsa, needed: u32) -> Function {
     let sig = crag_signature(lir.params, lir.returns);
     let mut func = Function::with_name_signature(UserFuncName::default(), sig.clone());
@@ -1352,12 +1390,17 @@ fn build_wrapper(lir: &LirFunction, isa: &dyn TargetIsa, needed: u32) -> Functio
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let args = b.block_params(entry).to_vec();
-    // The wrapper holds the parameters while its check may enter the runtime.
-    for reg in lir.tracked.iter().filter(|reg| reg.0 < lir.params) {
-        b.declare_value_needs_stack_map(args[1 + reg.0 as usize]);
+    let homes = Homes::of(lir);
+    let held = homes.at_checks();
+    let regs = Regs::new(&mut b, lir, held.iter().copied());
+    receive(&mut b, entry, lir, &homes, &regs);
+    for inst in &lir.blocks[0].insts[..homes.lead()] {
+        emit_computing(&mut b, &regs, inst);
     }
 
+    let check = b.func.dfg.num_insts();
     emit_stack_check(&mut b, &mut imports, args[0], needed);
+    regs.map_calls(&mut b, check, &held);
 
     // `Local(0)` stands for the body; `compile` fills in its offset.
     let body = imports.get(&mut b, (NS_LOCAL, 0), sig);
@@ -1392,15 +1435,54 @@ impl Compiled {
     }
 }
 
+/// Computes the address of a stack slot anew before each instruction that
+/// uses it. The optimizer gives equal addresses one register and may keep it
+/// across a call, but a call can move the stack (Plan §11.3.2), and then the
+/// address points into the old one.
+fn addresses_at_uses(func: &mut Function) {
+    let mut cursor = FuncCursor::new(func);
+    while cursor.next_block().is_some() {
+        while let Some(inst) = cursor.next_inst() {
+            let args: Vec<Value> = cursor.func.dfg.inst_values(inst).collect();
+            for arg in args {
+                let Some(def) = cursor.func.dfg.value_def(arg).inst() else {
+                    continue;
+                };
+                let InstructionData::StackAddr {
+                    stack_slot, offset, ..
+                } = cursor.func.dfg.insts[def]
+                else {
+                    continue;
+                };
+                let anew = cursor.ins().stack_addr(I64, stack_slot, offset);
+                let dfg = &mut cursor.func.dfg;
+                dfg.map_inst_values(inst, |v| if v == arg { anew } else { v });
+            }
+        }
+    }
+}
+
 fn run_backend(
     isa: &dyn TargetIsa,
     func: Function,
     keys: &[SlotKey],
 ) -> Result<Compiled, CodegenError> {
+    let failed = |e| CodegenError::Backend(format!("{e:?}"));
     let mut ctx = Context::for_function(func);
-    ctx.compile(isa, &mut ControlPlane::default())
-        .map_err(|e| CodegenError::Backend(format!("{:?}", e.inner)))?;
-    let compiled = ctx.compiled_code().expect("compile succeeded");
+    // What `Context::compile` does, with a step in between.
+    let control = &mut ControlPlane::default();
+    ctx.optimize(isa, control).map_err(failed)?;
+    addresses_at_uses(&mut ctx.func);
+    let compiled = isa
+        .compile_function(
+            &ctx.func,
+            &ctx.domtree,
+            &mut Default::default(),
+            false,
+            control,
+        )
+        .map_err(failed)?
+        .apply_params(&ctx.func.params);
     let buffer = &compiled.buffer;
     let names = ctx.func.params.user_named_funcs();
 

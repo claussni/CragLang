@@ -611,6 +611,10 @@ pub type ReadOnly(..StoreError)
 // The parent of every signal type (§11.1).
 pub distinct type Signal
 
+// A trap that became a signal, as one in a dispose handler does (§8.3,
+// §13.3).
+pub type TrapSignal(..Signal, trap: Trap)
+
 pub type Range[T](first: T, last: T)
 pub type RangeFrom[T](first: T)
 

@@ -336,6 +336,9 @@ unsafe extern "C" fn trap_entry(
     unsafe {
         let worker: *mut Worker = (*ctx).worker.load(Ordering::Relaxed);
         let fiber = (*ctx).fiber.load(Ordering::Relaxed);
+        // What a runtime function was told to raise is raised now. Where the
+        // trap lands, the code calls such functions again.
+        (*ctx).raise.store(0, Ordering::Relaxed);
         // A trap raised again began where the handler took it.
         let again = kind & RETHROWN != 0;
         let kind = kind & !RETHROWN;

@@ -26,7 +26,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         returns: usize,
     ) -> Result<(), Unsupported> {
         if let Some(fresh) = self.fresh.take() {
-            self.count(fresh, Count::Release)?;
+            self.count(fresh, Count::Quiet)?;
         }
         match term {
             Terminator::Jump(b) => self.end(Term::Jump(block(*b)), None),
@@ -377,6 +377,8 @@ impl<'a, 'db> Lower<'a, 'db> {
     ) -> Result<Vec<VReg>, Unsupported> {
         let regs = self.unboxed(ty, f, words)?;
         self.count_form(f, ty, &regs, Count::Retain)?;
+        // The box may be a subtype's, whose other fields go with it.
+        self.track(f, ty, &regs);
         let layout = self.layout_of(ty)?;
         self.count_form(&Form::Words(layout), ty, words, Count::Release)?;
         Ok(regs)

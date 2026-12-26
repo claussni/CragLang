@@ -261,6 +261,7 @@ impl<'db> Evaluation<'db> {
                 Entry::Function(_) | Entry::Adapter => format!("a function value in {name}"),
                 Entry::Default(_) => format!("a default in {name}"),
                 Entry::Dispose => format!("the dispose code of {name}"),
+                Entry::TrapSignal => format!("the code that emits {name}"),
                 Entry::Part => name,
                 Entry::Check => format!("the conditions of {name}"),
             };

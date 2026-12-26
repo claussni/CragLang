@@ -170,19 +170,21 @@ impl<'a, 'db> Lower<'a, 'db> {
             },
             Some(claim),
         );
+        // From here on the registers have the references of the fields, and
+        // each stack map lists those still to give up: a drop can leave the
+        // code. The empty box holds none, and is freed as a buffer is.
         let regs = self.load_stored(ptr, &b.slots, b.form.words());
-        self.release_fields(&b.form, &regs, &moved)?;
-        // An empty box holds no references: freed by a trap, it is freed
-        // as a buffer is.
+        self.track(&b.form, ty, &regs);
         let empty = self.constant(BUFFER_HEADER as i64);
         self.push(Inst::Store {
             src: empty,
             addr: ptr,
             offset: TYPE_INDEX_OFFSET,
         });
+        self.release_fields(&b.form, &regs, &moved)?;
         match token {
             Some((t, _)) => self.push(Inst::Move { dst: t, src: ptr }),
-            None => self.release(ptr),
+            None => self.release_quiet(ptr),
         }
         self.end(Term::Jump(done), Some(shared));
         retain_moved(self)?;
@@ -249,6 +251,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                     // A long chain of boxes is freed between fibers (§13.5).
                     Count::Release if deferred(self.db, self.program, ty) => Self::release_deferred,
                     Count::Release => Self::release,
+                    Count::Quiet => Self::release_quiet,
                     Count::Leave => Self::leave,
                     Count::Outlive => |this: &mut Self, ptr| this.tell(RuntimeFn::Outlive, ptr),
                     Count::Outlived => |this: &mut Self, ptr| this.tell(RuntimeFn::Outlived, ptr),
@@ -256,19 +259,13 @@ impl<'a, 'db> Lower<'a, 'db> {
                 self.count_words(Some(*l), ty, regs, op)
             }
             Form::Fields(fields) => {
-                let mut parts = Vec::new();
+                // In their order. Where a trap or a rerun left the code, the
+                // runtime finds the order itself (`RuntimeFn::Leave`).
                 let mut at = 0;
                 for (_, t, inner) in fields {
-                    parts.push((inner, *t, at..at + inner.words()));
-                    at += inner.words();
-                }
-                // What is left last goes first, and the fields of a record
-                // go in their order.
-                if let Count::Leave = how {
-                    parts.reverse();
-                }
-                for (inner, t, at) in parts {
-                    self.count_form(inner, t, &regs[at], how)?;
+                    let n = inner.words();
+                    self.count_form(inner, *t, &regs[at..at + n], how)?;
+                    at += n;
                 }
                 Ok(())
             }
@@ -380,6 +377,14 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.release_by(ptr, RuntimeFn::Release);
     }
 
+    /// Gives up a reference as `release` does, to a box whose end lets go of
+    /// no value: an empty one, a buffer, or a box of the code's own whose
+    /// values have other references. So no dispose handler runs, and nothing
+    /// leaves the code here.
+    pub(super) fn release_quiet(&mut self, ptr: VReg) {
+        self.release_with(ptr, |this| this.tell(RuntimeFn::Release, ptr));
+    }
+
     /// Gives up a reference as `release` does, but has the runtime free
     /// the box with the last through deferred teardown, a bounded part at
     /// once and the rest between fibers (Plan §11.7.12).
@@ -403,6 +408,15 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     fn release_by(&mut self, ptr: VReg, func: RuntimeFn) {
+        self.release_with(ptr, |this| {
+            this.tell(func, ptr);
+            this.dispose();
+        });
+    }
+
+    /// Gives up a reference to a box, unless it is static, with `last` where
+    /// it was the last.
+    fn release_with(&mut self, ptr: VReg, last: impl FnOnce(&mut Self)) {
         let (sub, free, done) = (self.new_block(), self.new_block(), self.new_block());
         let counted = self.counted(ptr);
         self.end(
@@ -416,21 +430,16 @@ impl<'a, 'db> Lower<'a, 'db> {
         let minus_one = self.constant(-1);
         let before = self.atomic_add(ptr, minus_one);
         let one = self.constant(1);
-        let last = self.cmp(Cond::Eq, before, one);
+        let none_left = self.cmp(Cond::Eq, before, one);
         self.end(
             Term::Branch {
-                cond: last,
+                cond: none_left,
                 then: free,
                 otherwise: done,
             },
             Some(free),
         );
-        self.push(Inst::CallRuntime {
-            func,
-            args: vec![ptr],
-            dsts: Vec::new(),
-        });
-        self.dispose();
+        last(self);
         self.end(Term::Jump(done), Some(done));
     }
 
@@ -438,19 +447,22 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// left (§11.6.11): after a release that may have freed boxes, so that
     /// each handler runs at the drop, on the fiber that dropped the box.
     pub(super) fn dispose(&mut self) {
-        self.dispose_by(RuntimeFn::Disposal, Vec::new(), &[]);
+        self.dispose_by(RuntimeFn::Disposal, Vec::new());
     }
 
     /// Gives up what a trap or a rerun left, and ends the signal handlers
-    /// since the mark in their turn (`RuntimeFn::Unwound`). A trap in a
-    /// dispose handler ends only that one (Specification §13.3).
+    /// since the mark in their turn (`RuntimeFn::Unwound`).
     pub(super) fn unwound(&mut self, mark: VReg) {
-        self.dispose_by(RuntimeFn::Unwound, vec![mark], &[HandlerKind::Dispose]);
+        self.dispose_by(RuntimeFn::Unwound, vec![mark]);
     }
 
     /// Asks the runtime for dispose code and runs it, until there is none.
-    /// What leaves the code for a handler of the `kinds` goes on so too.
-    fn dispose_by(&mut self, func: RuntimeFn, args: Vec<VReg>, kinds: &[HandlerKind]) {
+    /// A trap in a dispose handler ends only that one (Specification §13.3).
+    /// Its dispose code makes a signal of it; what that cannot take, because
+    /// the stack had no room for it or the handler of the signal trapped,
+    /// ends here. So no trap leaves a drop, only a cancellation that waited
+    /// for a dispose handler (§10.4), which the runtime raises, and a rerun.
+    fn dispose_by(&mut self, func: RuntimeFn, args: Vec<VReg>) {
         let (next, run, done) = (self.new_block(), self.new_block(), self.new_block());
         self.end(Term::Jump(next), Some(next));
         let [ptr, code] = self.runtime2(func, args)[..] else {
@@ -466,7 +478,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             },
             Some(run),
         );
-        let handlers = kinds.iter().map(|&kind| (kind, next)).collect();
+        let handlers = vec![(HandlerKind::Dispose, next)];
         self.call_value(code, vec![ptr], Vec::new(), handlers);
         self.end(Term::Jump(next), Some(done));
     }

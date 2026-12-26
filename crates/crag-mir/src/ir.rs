@@ -611,6 +611,24 @@ pub enum Intrinsic<'db> {
     Unwound,
 }
 
+impl Rvalue<'_> {
+    /// Whether it makes a collection from others by replacing or taking out
+    /// what they held, which may then be dropped.
+    pub fn updates(&self) -> bool {
+        matches!(
+            self,
+            Rvalue::Map(_)
+                | Rvalue::Intrinsic(
+                    Intrinsic::ListSet
+                        | Intrinsic::MapInsert
+                        | Intrinsic::SetInsert
+                        | Intrinsic::MapRemove,
+                    _
+                )
+        )
+    }
+}
+
 impl Intrinsic<'_> {
     /// Whether the operation consumes its operand at `index`.
     pub fn consumes(self, index: usize) -> bool {
@@ -754,7 +772,8 @@ impl Intrinsic<'_> {
     }
 
     /// Whether the operation only computes its result, with no effect that
-    /// moving it past a release could show, such as a dispose handler.
+    /// moving it past a release could show, but for the dispose handlers of
+    /// what an update of a collection drops (`Rvalue::updates`).
     pub fn is_pure(self) -> bool {
         match self {
             Intrinsic::ListAppend
@@ -1607,6 +1626,7 @@ fn func_name<'db>(db: &'db dyn Db, func: InstanceKey<'db>) -> String {
         Entry::Closure(e) | Entry::Function(e) => format!("{owner}#{}", e.index()),
         Entry::Default(e) => format!("{owner}#default{}", e.index()),
         Entry::Dispose => format!("{owner}#dispose"),
+        Entry::TrapSignal => format!("{owner}#emit"),
         Entry::Part => format!("{owner}#part"),
         Entry::Check => format!("{owner}#check"),
         Entry::Adapter => format!("{owner}#adapter"),

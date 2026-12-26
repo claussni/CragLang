@@ -75,6 +75,16 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
     }
 
+    /// The words of the values tracked from place `from` on that may hold
+    /// references.
+    pub(super) fn references(&self, from: usize) -> Vec<VReg> {
+        let word = |&reg: &VReg| {
+            let owned = self.owners.iter().rev().find(|o| o.owner == reg);
+            owned.map_or(reg, |o| o.regs[o.word])
+        };
+        self.tracked[from..].iter().map(word).collect()
+    }
+
     /// Whether a parameter that is not split has a word with an owner.
     pub(super) fn has_owner(&self, decl: &LocalDecl<'db>) -> bool {
         let words = layout(self.db, self.program, decl.ty).map(Form::Words);

@@ -723,7 +723,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
 
     /// The dispose code of the type: the box, whose count reached zero and
     /// which the runtime gave a reference again, then a call of the
-    /// handler, which takes it.
+    /// handler, which takes it. A trap ends only the handler, as if the code
+    /// were in a block with an `on Trap` that emits it as a signal: the code
+    /// that dropped the value goes on, whatever it was doing (§8.3, §13.3).
     pub(super) fn dispose_entry(&mut self) -> Option<Start<'a, 'db>> {
         let db = self.db;
         let Owner::Item(item) = self.owner else {
@@ -738,12 +740,61 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 TyKind::Fn { params, .. } => params.first().copied().unwrap_or(ty),
                 _ => ty,
             };
-            let arg = b.coerce(Operand::Local(value), ty, param);
             let site = handler.clause;
-            if b.call_handler(&handler, vec![arg], site).is_none() {
+            let emits = prelude_item(db, b.program, "TrapSignal").map(|signal| {
+                let owner = Owner::Item(signal);
+                InstanceKey::body(db, owner).with_entry(db, Entry::TrapSignal)
+            });
+            let covered = emits.map(|emits| (emits, b.marks(), b.new_block()));
+            let landing = covered.as_ref().map(|c| c.2);
+            b.catches.extend(landing);
+            let arg = b.coerce(Operand::Local(value), ty, param);
+            let called = b.call_handler(&handler, vec![arg], site);
+            b.catches.clear();
+            if called.is_none() {
                 b.trap(TrapKind::Error, Some(site));
                 return;
             }
+            b.terminate(Terminator::Return(b.unit()));
+            if let Some((emits, marks, landing)) = covered {
+                b.switch_to(landing);
+                b.landed(marks);
+                b.call_code(emits, Vec::new(), Ty::unit(db), site);
+                b.terminate(Terminator::Return(b.unit()));
+            }
+        }))
+    }
+
+    /// Emits the trap that the calling code took as a `TrapSignal` (§8.3).
+    pub(super) fn trap_signal_entry(&mut self) -> Option<Start<'a, 'db>> {
+        let (db, program) = (self.db, self.program);
+        let Owner::Item(item) = self.owner else {
+            return None;
+        };
+        let signal = Ty::new(db, TyKind::Named(item, Vec::new()));
+        let [(name, trap)] = fields_of(db, program, signal)?[..] else {
+            return None;
+        };
+        self.params = self.locals.len();
+        Some(Box::new(move |b| {
+            let taken = b.temp(trap);
+            let join = b.new_block();
+            let fits = |ty| crag_types::is_subtype(db, program, ty, trap).then_some(());
+            b.each_trap(fits, |b, value, ty, ()| {
+                b.assign_to(taken, value, ty);
+                b.terminate(Terminator::Jump(join));
+            });
+            b.switch_to(join);
+            let dispose = b.dispose_code(signal);
+            let record = Rvalue::Record {
+                ty: signal,
+                fields: vec![(name, Operand::Local(taken))],
+                dispose,
+                reuse: None,
+            };
+            let value = b.assign(signal, record);
+            let qualifier = qualifier::PLAIN;
+            b.deliver(Intrinsic::SignalEmit { qualifier }, vec![value]);
             b.terminate(Terminator::Return(b.unit()));
         }))
     }
