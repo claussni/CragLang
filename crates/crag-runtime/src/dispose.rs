@@ -27,7 +27,8 @@
 //! gets only what it dropped itself. They come back when the same code asks
 //! again, whether the handler returned or a trap ended it. A trap that goes
 //! on past the code that asked takes them along. A cancellation waits while
-//! a dispose handler runs (§10.4).
+//! a dispose handler runs, and takes effect when the code that asked is
+//! through with them (§10.4).
 //!
 //! What a task still held when its code stopped, because it was cancelled
 //! or trapped, or in the signal handlers it inherited, has no generated
@@ -41,6 +42,7 @@ use std::sync::atomic::Ordering;
 
 use crag_abi::Frame;
 
+use crate::cancel::stop_if_due;
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::leave::{Floor, Step, join, step};
@@ -97,9 +99,10 @@ pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
 }
 
 /// Records that the handlers that calls at `depth` or deeper asked for run
-/// no more, and brings back what was set aside for them. They returned, or
-/// a trap ended them that `rt_unwound`'s caller or the worker stopped.
-pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
+/// no more, and brings back what was set aside for them; whether there were
+/// any. They returned, or a trap ended them that the code which asked or the
+/// worker stopped.
+pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) -> bool {
     let mut any = false;
     while let Some(done) = fiber.disposing.pop_if(|d| d.depth >= depth) {
         any = true;
@@ -115,6 +118,7 @@ pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
     if any {
         left(fiber);
     }
+    any
 }
 
 /// Dispose handlers ended. The stack checks in them did not see a
@@ -148,51 +152,37 @@ pub(crate) unsafe fn ended(fiber: *mut Fiber) {
     }
 }
 
-/// `rt_disposal(ctx) -> (ptr, code)`: see `crag_abi::RuntimeFn::Disposal`.
-///
-/// Passes the caller's stack pointer to `disposal`, on the system stack.
-///
-/// # Safety
-///
-/// Only generated code may call this, on a fiber stack, with the fiber's
-/// task context.
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rt_disposal(ctx: *const TaskContext) -> Disposal {
-    std::arch::naked_asm!(
-        "mov rsi, rsp",
-        "push rbx",
-        "mov rbx, rsp",
-        "mov rax, [rdi + {worker}]",
-        "mov rsp, [rax]",
-        "and rsp, -16",
-        "call {entry}",
-        "mov rsp, rbx",
-        "pop rbx",
-        "ret",
-        worker = const std::mem::offset_of!(TaskContext, worker),
-        entry = sym disposal,
-    )
-}
-
-/// The Rust half of `rt_disposal`; `sp` is the stack pointer at its entry.
-///
-/// # Safety
-///
-/// Called only by `rt_disposal`.
-unsafe extern "C" fn disposal(ctx: *const TaskContext, sp: usize) -> Disposal {
-    // SAFETY: a worker runs the fiber of `ctx`. A queued box is live, with
-    // the reference the queue holds, and its type has a dispose word.
-    unsafe {
-        let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
-        let (heap, types) = worker_of(ctx);
-        let depth = fiber.stack.top() - sp;
-        over(fiber, heap, depth);
-        let next = next_disposal(heap, types);
-        if !next.is_none() {
-            begin(fiber, heap, depth);
+framed_fn!(
+    /// `rt_disposal(ctx) -> (ptr, code)`: see `crag_abi::RuntimeFn::Disposal`.
+    fn rt_disposal(ctx: *const TaskContext) -> Disposal {
+        // SAFETY: a worker runs the fiber of `ctx`. A queued box is live, with
+        // the reference the queue holds, and its type has a dispose word.
+        unsafe {
+            let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
+            let (heap, types) = worker_of(ctx);
+            let depth = fiber.stack.top() - (*ctx).call_sp.load(Ordering::Relaxed);
+            let ran = over(fiber, heap, depth);
+            loop {
+                let next = next_disposal(heap, types);
+                if !next.is_none() {
+                    begin(fiber, heap, depth);
+                    return next;
+                }
+                // What a handler left that a trap ended here.
+                if !step(fiber, heap, types) {
+                    through(&*ctx, ran);
+                    return next;
+                }
+            }
         }
-        next
+    }
+);
+
+/// The code that asked for dispose handlers goes on, unless one ran and a
+/// cancellation that waited for it is due: then the call traps (§10.4).
+pub(crate) fn through(ctx: &TaskContext, ran: bool) {
+    if ran {
+        stop_if_due(ctx);
     }
 }
 

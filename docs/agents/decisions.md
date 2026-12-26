@@ -1691,3 +1691,53 @@ Format:
 - Known gaps, older than these steps: two functions of a type for one slot,
   one of which calls through its own form, give E0311 at the call.
 - By: the session, applying rulings 42 and 45 of the maintainer early
+
+## 2026-12-26: How a drop goes on after a trap (resource-declaration, step 1, round 5)
+- Context: plan `resource-declaration`, step 1; ruling 46 and the reading of
+  §10.4 at a drop; §8.3, §11.3, §13.3 rule 5. Closes "Known gap against
+  §13.3 rule 5" and replaces what earlier entries say of a normal drop that a
+  trap leaves.
+- Decision:
+  1. The dispose code of a type covers its handler as a block with `on Trap {
+     t -> emit TrapSignal(trap: t) }` would. So the signal is emitted once
+     what the handler held is given up, around the drop, and the same holds at
+     a normal drop, where a trap or a cancellation landed, after a task's end
+     and in deferred teardown. One piece of code, `Entry::TrapSignal`, makes
+     the signal for all types.
+  2. Each place that runs dispose code also has a handler of kind `Dispose`,
+     normal drops too. It takes what the dispose code cannot: a stack without
+     room for that code itself, and a trap in the signal handler that hears
+     the `TrapSignal`. Neither has a signal: they are written to stderr, and
+     the code goes on. The specification doesn't say what becomes of the
+     second (open).
+  3. `rt_disposal` and `rt_unwound` raise a cancellation that waited, once the
+     last handler is through. An update of a collection runs the dispose
+     handlers of what it replaced or removed at once, not at the next drop.
+     What `Ref` updates and transactions free still waits for the next drop.
+  4. The root writes every signal that no one hears with its automatic `Show`
+     (§11.3), not only its type's name. A signal's static data has the
+     type's shapes for that (protocol 39).
+  5. With debug assertions, `crag_mir::points` checks that each counted local
+     alive where the code can be left owns one reference, and `crag_backend`
+     that the entry check lists the references a function takes over. Their
+     comments say what they don't see.
+  6. The wrapper of a function with a large frame runs the start of the
+     function itself up to the check, so both checks list the same.
+  7. An assignment to a `var` whose value may have a dispose handler keeps
+     the old value until the new one is there, so a cancellation that waits
+     for that handler gives up both. If the new value's expression uses the
+     variable, the old value still goes with its last use (ruling 35 on the
+     normal path has a task of its own).
+  8. A trap or cancellation that starts clears the request to raise one, so
+     the dispose code it runs can use that request itself. This also ends a
+     group's caught trap being raised again at the next suspending call.
+  9. `crag-codegen` computes the address of a stack slot at each use, after
+     Cranelift's optimizer: a call may move the stack, and the optimizer
+     kept such an address in a register across one.
+  10. `ModuleIndex` holds its modules in the order of their paths. Types get
+     their numbers in the order in which something walks them, and the
+     numbers are part of the compiled code and of its key in the cache.
+- Alternatives: 1: building the signal in the runtime (rejected: it has no
+  layouts of Crag types and calls no Crag code); 2: only the dispose code's
+  own cover (rejected: a full stack would leave the drop).
+- By: implementer, 2026-12-26

@@ -134,7 +134,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             // A split record is its fields' words, and needs no box.
             Rvalue::Record { fields, reuse, .. } if self.forms[dst.index()].is_some() => {
                 if let Some(token) = reuse {
-                    self.count(*token, Count::Release)?;
+                    self.count(*token, Count::Quiet)?;
                 }
                 let Some(Form::Fields(places)) = self.forms[dst.index()].clone() else {
                     return Err("records of this type");
@@ -406,12 +406,14 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// static data (see `crag_abi::RuntimeFn::SignalEmit`): its type index,
     /// whether its box's header has the index instead, and its name.
     pub(super) fn signal_info(&mut self, ty: Ty<'db>, boxed: bool) -> VReg {
-        let name = ty.display(self.db);
+        let (shapes, root) = crate::shape::shapes(self.db, self.program, ty);
+        let shapes = shapes.encode();
         let mut bytes = Vec::new();
         bytes.extend((self.index(ty) as u64).to_le_bytes());
         bytes.extend(u64::from(boxed).to_le_bytes());
-        bytes.extend((name.len() as u64).to_le_bytes());
-        bytes.extend(name.as_bytes());
+        bytes.extend((shapes.len() as u32).to_le_bytes());
+        bytes.extend(root.to_le_bytes());
+        bytes.extend(shapes);
         self.static_data(bytes)
     }
 
@@ -575,12 +577,9 @@ impl<'a, 'db> Lower<'a, 'db> {
             dsts: Vec::new(),
         });
         self.end(Term::Jump(done), Some(root));
-        let header = self.constant(24);
-        let name = self.bin(LirBin::Add, info, header);
-        let len = self.load(info, 16);
         self.push(Inst::CallRuntime {
             func: RuntimeFn::SignalDefault,
-            args: vec![name, len],
+            args: vec![info, w0],
             dsts: Vec::new(),
         });
         self.end(Term::Jump(done), Some(done));

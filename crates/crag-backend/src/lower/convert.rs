@@ -73,7 +73,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             (Layout::Union, Layout::Pair | Layout::Closure) => {
                 let words = self.member_words(values[1]);
                 self.count_words(Some(t), to, &words, Self::retain)?;
-                self.release(values[1]);
+                self.release_quiet(values[1]);
                 words
             }
             _ => return Err("this conversion"),

@@ -143,14 +143,9 @@ system_stack_fn!(
     fn rt_value_show(ctx: *const TaskContext, handle: u64, w0: u64, w1: u64) -> Words {
         let table = table(handle);
         // SAFETY: as the caller promises.
-        let (heap, types) = unsafe { worker_of(ctx) };
-        let limits = PrintLimits {
-            depth: usize::MAX,
-            items: usize::MAX,
-            chars: usize::MAX,
-        };
+        let text = unsafe { show(ctx, &[w0, w1], &table.shapes, table.root) };
         // SAFETY: as the caller promises.
-        let text = unsafe { print_value(&[w0, w1], &table.shapes, table.root, types, limits) };
+        let (heap, _) = unsafe { worker_of(ctx) };
         let [w0, w1] = make_text(heap, &[text.as_bytes()]);
         Words(w0, w1)
     }
@@ -177,6 +172,29 @@ system_stack_fn!(
         }
     }
 );
+
+/// A value written as its automatic `Show` does, whole.
+///
+/// # Safety
+///
+/// As for `worker_of`; the words are a live value of the shape `root`.
+pub(crate) unsafe fn show(
+    ctx: *const TaskContext,
+    words: &[u64],
+    shapes: &Shapes,
+    root: u32,
+) -> String {
+    let limits = PrintLimits {
+        depth: usize::MAX,
+        items: usize::MAX,
+        chars: usize::MAX,
+    };
+    // SAFETY: as the caller promises.
+    unsafe {
+        let (_, types) = worker_of(ctx);
+        print_value(words, shapes, root, types, limits)
+    }
+}
 
 /// FNV-1a over words.
 struct Hash(u64);

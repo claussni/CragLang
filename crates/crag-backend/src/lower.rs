@@ -60,7 +60,7 @@ use crag_mir::{
     Intrinsic, Local, LocalDecl, MirBody, Operand, Place, Rvalue, Statement, TREE, TREE_HASH,
     Terminator, Tier, TrapKind, WIRE,
 };
-use crag_types::{Builtin, CForm, Step, Ty, TyKind, prelude_item, signature};
+use crag_types::{Builtin, CForm, Step, Ty, TyKind, may_dispose, prelude_item, signature};
 
 use crate::boxes::{BoxForm, box_form, member_slots, rebase, select, span};
 use crate::flat::MAX_FLAT_SIZE;
@@ -233,12 +233,19 @@ pub fn lower_to_lir<'db>(
         l.sret = Some(l.reg());
         params += 1;
     }
+    // The registers whose references the code owns when it starts, for each
+    // parameter that MIR counts.
+    let mut entering: Vec<VReg> = Vec::new();
     let mut moved = false;
     for (i, decl) in mir.locals.iter().enumerate().take(mir.params) {
         let flat = flat.get(i) == Some(&true);
         moved |= flat || l.has_owner(decl);
         if !moved {
+            let tracked = l.tracked.len();
             l.local(i, decl);
+            if decl.counted {
+                entering.extend(l.references(tracked));
+            }
             params += l.locals[i].len();
             continue;
         }
@@ -259,9 +266,15 @@ pub fn lower_to_lir<'db>(
         match incoming.get_mut(i) {
             Some(None) => {}
             Some(Some(words)) => {
+                let mut tracked = l.tracked.len();
                 l.local(i, decl);
                 if words.storage.is_some() && l.forms[i].is_none() {
+                    // Its box is made after the entry's checks.
+                    tracked = l.tracked.len();
                     words.unboxed = l.form_regs(decl);
+                }
+                if decl.counted {
+                    entering.extend(l.references(tracked));
                 }
             }
             None => l.local(i, decl),
@@ -378,16 +391,26 @@ pub fn lower_to_lir<'db>(
             }
         })
         .collect();
+    let lir = LirFunction {
+        params: params as u32,
+        returns: returns as u32,
+        vregs: l.vregs,
+        tracked: l.tracked,
+        blocks,
+        data: l.data,
+        natives: l.natives,
+    };
+    if cfg!(debug_assertions)
+        && l.unsupported.is_empty()
+        && let Some(reg) = unlisted(&lir, &entering)
+    {
+        panic!(
+            "the code may stop at its entry without giving up {reg:?}:\n{}",
+            mir.pretty(db)
+        );
+    }
     Lowered {
-        lir: LirFunction {
-            params: params as u32,
-            returns: returns as u32,
-            vregs: l.vregs,
-            tracked: l.tracked,
-            blocks,
-            data: l.data,
-            natives: l.natives,
-        },
+        lir,
         unsupported: l.unsupported,
         calls: l.calls,
         types: l.types,
@@ -402,6 +425,20 @@ pub fn lower_to_lir<'db>(
         details: l.details,
         inlined,
     }
+}
+
+/// The first of the registers `entering` that the checks at the entry of the
+/// code do not list, neither it nor a copy, though a cancellation or a full
+/// stack may stop it there: its reference would be lost (§10.4, §13.3).
+///
+/// The registers are those that `track` found for the parameters MIR counts.
+/// So this does not see a word that `track` itself takes for a number, and
+/// not whether Cranelift's stack maps hold what the list says. Later calls
+/// are not checked: `crag_mir` checks which locals own a reference where the
+/// code can be left, and only tests check that the lowering lists the same.
+fn unlisted(lir: &LirFunction, entering: &[VReg]) -> Option<VReg> {
+    let listed = lir.held_at_entry();
+    entering.iter().copied().find(|reg| !listed.contains(reg))
 }
 
 /// The kind of a plain C value's type in a `CCall` descriptor
@@ -879,13 +916,20 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             match self.kept.contains(&fresh) {
                 true => self.owned.push(fresh),
-                false => self.count(fresh, Count::Release)?,
+                // The values in the box have references of their own.
+                false => self.count(fresh, Count::Quiet)?,
             }
         }
         match statement {
             Statement::Assign(local, rvalue) => {
                 let values = self.rvalue(*local, rvalue)?;
-                self.assign(*local, values)
+                self.assign(*local, values)?;
+                // An update drops what was there before, a map literal the
+                // first value of a key written twice.
+                if rvalue.updates() && may_dispose(self.db, self.program, self.local_ty(*local)) {
+                    self.dispose();
+                }
+                Ok(())
             }
             Statement::Retain(local) => self.count(*local, Count::Retain),
             Statement::Release(local) => self.count(*local, Count::Release),
@@ -952,6 +996,8 @@ enum Found<'db> {
 enum Count {
     Retain,
     Release,
+    /// Releases what no dispose handler can depend on (`release_quiet`).
+    Quiet,
     /// Hands it over to be given up in its turn (`RuntimeFn::Leave`).
     Leave,
     /// `RuntimeFn::Outlive`.

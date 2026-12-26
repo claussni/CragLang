@@ -57,12 +57,15 @@ use std::sync::atomic::Ordering;
 
 use crag_abi::{
     SIGNAL_DELIVER, SIGNAL_FAIL, SIGNAL_HELD, SIGNAL_NONE, SIGNAL_OK, SIGNAL_PLAIN, SIGNAL_RETRY,
+    Shapes,
 };
 
+use crate::die;
 use crate::fiber::{Fiber, TaskContext};
 use crate::heap::Heap;
 use crate::rc::{Types, drop_box, release_value, retain};
 use crate::system::worker_of;
+use crate::values::show;
 
 /// A fiber's signals.
 #[derive(Default)]
@@ -546,17 +549,25 @@ system_stack_fn!(
 );
 
 system_stack_fn!(
-    /// `rt_signal_default(ctx, name, len)`: see
+    /// `rt_signal_default(ctx, info, w0)`: see
     /// `crag_abi::RuntimeFn::SignalDefault`.
     ///
     /// The root's handler.
     ///
     /// # Safety
     ///
-    /// `name` holds `len` bytes of UTF-8.
-    fn rt_signal_default(_ctx: *const TaskContext, name: *const u8, len: u64) {
+    /// `info` is that of a signal's type, and `w0` the word of a live signal
+    /// of it.
+    fn rt_signal_default(ctx: *const TaskContext, info: *const u8, w0: u64) {
+        // SAFETY: as the caller promises, laid out as `SignalEmit` says.
+        let (bytes, root) = unsafe {
+            let sizes = info.add(16).cast::<[u32; 2]>().read_unaligned();
+            let bytes = std::slice::from_raw_parts(info.add(24), sizes[0] as usize);
+            (bytes, sizes[1])
+        };
+        let shapes = Shapes::decode(bytes).unwrap_or_else(|e| die(&format!("signal shapes: {e}")));
         // SAFETY: as the caller promises.
-        let name = unsafe { std::slice::from_raw_parts(name, len as usize) };
-        eprintln!("signal: {}", String::from_utf8_lossy(name));
+        let text = unsafe { show(ctx, &[w0, 0], &shapes, root) };
+        eprintln!("signal: {text}");
     }
 );

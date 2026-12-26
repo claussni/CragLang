@@ -77,7 +77,9 @@ macro_rules! system_stack_fn {
 /// Defines a runtime function as `system_stack_fn!` does, whose body also
 /// learns which frame called it: the context's `call_sp` has the stack
 /// pointer at the function's entry, just below the calling frame's own, and
-/// `call_fp` that frame's frame pointer.
+/// `call_fp` that frame's frame pointer. When the body sets the context's
+/// `raise` word, the function traps instead of returning, as one of
+/// `suspending_fn!` does.
 macro_rules! framed_fn {
     (
         $(#[$meta:meta])*
@@ -91,17 +93,34 @@ macro_rules! framed_fn {
                 "mov [rdi + {call_sp}], rsp",
                 "mov [rdi + {call_fp}], rbp",
                 "push rbx",
+                "push r12",
+                "mov r12, rdi",
                 "mov rbx, rsp",
                 "mov rax, [rdi + {worker}]",
                 "mov rsp, [rax]",
                 "and rsp, -16",
                 "call {entry}",
                 "mov rsp, rbx",
+                "cmp qword ptr [r12 + {raise}], 0",
+                "jne 5f",
+                "pop r12",
                 "pop rbx",
                 "ret",
+                // Trap: the kind is one less than the word.
+                "5:",
+                "mov rdi, r12",
+                "mov rsi, [r12 + {raise}]",
+                "dec rsi",
+                "mov rdx, [r12 + {raise_position}]",
+                "pop r12",
+                "pop rbx",
+                "jmp {trap}",
                 call_sp = const std::mem::offset_of!($crate::fiber::TaskContext, call_sp),
                 call_fp = const std::mem::offset_of!($crate::fiber::TaskContext, call_fp),
                 worker = const std::mem::offset_of!($crate::fiber::TaskContext, worker),
+                raise = const std::mem::offset_of!($crate::fiber::TaskContext, raise),
+                raise_position = const std::mem::offset_of!($crate::fiber::TaskContext, raise_position),
+                trap = sym $crate::unwind::rt_trap,
                 entry = sym $name::entry,
             )
         }

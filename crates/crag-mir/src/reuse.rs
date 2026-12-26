@@ -25,8 +25,8 @@
 //! the record and its release move up to where they keep the most fields:
 //! within a block, past code that uses neither them nor the record, and
 //! from a block to the block that dominates it, when no code between uses
-//! them and the paths from there that leave give up the record, by
-//! releasing it or leaving it to a trap, which they then need not. An
+//! them; the paths from there that leave then give up the parts that were
+//! read instead of the record. An
 //! update of a part of a record whose old version dies,
 //! `Account(..a, items: a.items.append(x))` or with a call in place of
 //! `append`, therefore finds the part held once, after the record's other
@@ -37,6 +37,10 @@
 //! earlier than it would have. It moves only past code without effects,
 //! then, unless it frees nothing but the box: the record's type has no
 //! dispose handler and no subtypes, and every counted field is kept.
+//!
+//! From the read of a kept field to the reclaim, its local and the box share
+//! one reference. So nothing in between may leave the code (`Points`), since
+//! a trap or a cancellation gives up one for each.
 //!
 //! The box itself is kept for the record built later that every path from
 //! the reclaim reaches or leaves the code by, through blocks that only
@@ -56,11 +60,13 @@ use crag_types::{
 use crate::build::counted;
 use crate::ir::{BlockId, Local, LocalDecl, MirBody, Place, Rvalue, Statement, Terminator};
 use crate::liveness::{Leaving, holds};
+use crate::points::Points;
 
 /// Turns the releases of records into reclaims, with the fields they keep
 /// and the records built in their boxes.
 pub fn insert_reuse<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'db>) {
-    lift_releases(db, program, body);
+    let points = Points::of(db, program, body);
+    lift_releases(db, program, &points, body);
     let graph = Graph::of(body);
     let held = holds(body);
     let leaving = Leaving::of(body);
@@ -79,12 +85,14 @@ pub fn insert_reuse<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'
             }
             if !holders(&held, local) {
                 let statements = &body.blocks[b].statements;
-                if let Some((arranged, at)) = arrange(db, program, statements, i, local, ty) {
+                if let Some((arranged, at)) =
+                    arrange(db, program, &points, statements, i, local, ty)
+                {
                     body.blocks[b].statements = arranged;
                     i = at;
                 }
             }
-            let kept = keep_fields(body, b, &mut i, local);
+            let kept = keep_fields(&points, body, b, &mut i, local);
             let token = match built_after(db, program, body, &graph, b, i, ty) {
                 Some((c, k, exits)) => {
                     let Statement::Assign(_, Rvalue::Record { ty, reuse, .. }) =
@@ -267,7 +275,7 @@ impl Graph {
 
 /// Moves each record's release, with the reads of its fields, from a block
 /// to the block that dominates it, where they keep more fields.
-fn lift_releases<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'db>) {
+fn lift_releases<'db>(db: &'db dyn Db, program: Program, points: &Points, body: &mut MirBody<'db>) {
     for _ in 0..64 {
         let graph = Graph::of(body);
         let held = holds(body);
@@ -277,7 +285,7 @@ fn lift_releases<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'db>
                 if let Statement::Release(local) = body.blocks[s].statements[r]
                     && record(db, program, body.locals[local.index()].ty)
                     && !holders(&held, local)
-                    && lift(db, program, body, &graph, s, r, local)
+                    && lift(db, program, points, body, &graph, (s, r), local)
                 {
                     lifted = true;
                     break 'blocks;
@@ -296,10 +304,10 @@ fn lift_releases<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'db>
 fn lift<'db>(
     db: &'db dyn Db,
     program: Program,
+    points: &Points,
     body: &mut MirBody<'db>,
     graph: &Graph,
-    s: usize,
-    r: usize,
+    (s, r): (usize, usize),
     local: Local,
 ) -> bool {
     let Some(d) = graph.idom[s] else {
@@ -308,13 +316,13 @@ fn lift<'db>(
     let ty = body.locals[local.index()].ty;
     let statements = &body.blocks[s].statements;
     // What goes up must be all that comes before it in the block.
-    let hoist = hoisted(statements, r, local, true);
+    let hoist = hoisted(points, statements, r, local, true);
     if hoist.first != 0 {
         return false;
     }
-    let stay = match arrange(db, program, statements, r, local, ty) {
-        Some((arranged, at)) => keepable(&arranged, at, local).len(),
-        None => keepable(statements, r, local).len(),
+    let stay = match arrange(db, program, points, statements, r, local, ty) {
+        Some((arranged, at)) => keepable(points, &arranged, at, local).len(),
+        None => keepable(points, statements, r, local).len(),
     };
     let Some(region) = graph.region(body, d, s) else {
         return false;
@@ -328,6 +336,8 @@ fn lift<'db>(
         _ => None,
     }));
     let watches = |s: &Statement<'_>| watched.iter().any(|&l| uses(s, l));
+    // The references that live on from there instead of the record's.
+    let owned: Vec<Local> = group.iter().filter_map(retained).collect();
     let in_terminator = |t: &Terminator<'_>| {
         let mut t = t.clone();
         t.locals_mut().into_iter().any(|l| watched.contains(l))
@@ -339,7 +349,7 @@ fn lift<'db>(
             match st {
                 Statement::Release(l) | Statement::Leave(l) if *l == local => {}
                 _ if watches(st) => return false,
-                _ => effects |= !pure(st),
+                _ => effects |= !pure(points, st),
             }
         }
         if in_terminator(&block.terminator) {
@@ -354,8 +364,8 @@ fn lift<'db>(
     above.extend(group);
     above.push(Statement::Release(local));
     let at = above.len() - 1;
-    let (above, at) = arrange(db, program, &above, at, local, ty).unwrap_or((above, at));
-    let kept = keepable(&above, at, local);
+    let (above, at) = arrange(db, program, points, &above, at, local, ty).unwrap_or((above, at));
+    let kept = keepable(points, &above, at, local);
     if kept.len() <= stay || (effects && !silent(db, program, ty, &kept)) {
         return false;
     }
@@ -364,11 +374,31 @@ fn lift<'db>(
     strip(&mut body.blocks[s].statements, local);
     for &c in &region {
         let statements = &mut body.blocks[c].statements;
-        let given_up = [Statement::Release(local), Statement::Leave(local)];
-        statements.retain(|st| !given_up.contains(st));
+        // A path that leaves gives up the parts instead of the record.
+        let parts = |st: Statement<'db>| match st {
+            Statement::Release(l) if l == local => {
+                owned.iter().map(|&k| Statement::Release(k)).collect()
+            }
+            Statement::Leave(l) if l == local => {
+                owned.iter().map(|&k| Statement::Leave(k)).collect()
+            }
+            st => vec![st],
+        };
+        *statements = std::mem::take(statements)
+            .into_iter()
+            .flat_map(parts)
+            .collect();
         strip(statements, local);
     }
     true
+}
+
+/// The local that a statement retains, if it does.
+fn retained(statement: &Statement<'_>) -> Option<Local> {
+    match statement {
+        Statement::Retain(l) => Some(*l),
+        _ => None,
+    }
 }
 
 /// Whether a terminator runs other code.
@@ -431,6 +461,7 @@ struct Hoisted<'db> {
 /// statements that use none of them, and past only those without effects
 /// unless `effects`. Steps after the release no longer show the record.
 fn hoisted<'db>(
+    points: &Points,
     statements: &[Statement<'db>],
     at: usize,
     local: Local,
@@ -473,10 +504,10 @@ fn hoisted<'db>(
             continue;
         }
         let used = uses(s, local) || moved.iter().any(|&k| uses(s, k));
-        if used || !(effects || pure(s)) {
+        if used || !(effects || pure(points, s)) {
             break;
         }
-        impure |= !pure(s);
+        impure |= !pure(points, s);
         passed.push(j - 1);
         j -= 1;
     }
@@ -504,15 +535,16 @@ fn hoisted<'db>(
 fn arrange<'db>(
     db: &'db dyn Db,
     program: Program,
+    points: &Points,
     statements: &[Statement<'db>],
     at: usize,
     local: Local,
     ty: Ty<'db>,
 ) -> Option<(Vec<Statement<'db>>, usize)> {
-    let before = keepable(statements, at, local).len();
+    let before = keepable(points, statements, at, local).len();
     for effects in [true, false] {
-        let h = hoisted(statements, at, local, effects);
-        let kept = keepable(&h.statements, h.at, local);
+        let h = hoisted(points, statements, at, local, effects);
+        let kept = keepable(points, &h.statements, h.at, local);
         if kept.len() > before && (!h.effects || silent(db, program, ty, &kept)) {
             return Some((h.statements, h.at));
         }
@@ -522,8 +554,9 @@ fn arrange<'db>(
 
 /// Whether a statement only computes its local's value, with no effect
 /// that moving it past a release could show, such as a dispose handler.
-fn pure(statement: &Statement<'_>) -> bool {
+fn pure(points: &Points, statement: &Statement<'_>) -> bool {
     match statement {
+        _ if points.drops(statement) => false,
         Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _)) => intrinsic.is_pure(),
         Statement::Assign(..) | Statement::Retain(_) | Statement::Step { .. } => true,
         _ => false,
@@ -532,9 +565,10 @@ fn pure(statement: &Statement<'_>) -> bool {
 
 /// The fields of the record in `local`, released at statement `at`, that
 /// are read out of it into locals before and retained there, with nothing
-/// between that uses those locals or changes the record: each with its
-/// local and its retain.
+/// between that uses those locals, changes the record or may leave the code:
+/// each with its local and its retain.
 fn keepable<'db>(
+    points: &Points,
     statements: &[Statement<'db>],
     at: usize,
     local: Local,
@@ -554,9 +588,11 @@ fn keepable<'db>(
         {
             continue;
         }
-        let untouched = statements[j + 2..at]
-            .iter()
-            .all(|s| !matches!(s, Statement::Assign(dst, _) if *dst == local) && !uses(s, *read));
+        let untouched = statements[j + 2..at].iter().all(|s| {
+            !matches!(s, Statement::Assign(dst, _) if *dst == local)
+                && !uses(s, *read)
+                && !points.leaves(s)
+        });
         if untouched {
             kept.push((name, *read, j + 1));
         }
@@ -566,12 +602,13 @@ fn keepable<'db>(
 
 /// The fields `keepable` finds, whose retains go, which moves `*at`.
 fn keep_fields<'db>(
+    points: &Points,
     body: &mut MirBody<'db>,
     b: usize,
     at: &mut usize,
     local: Local,
 ) -> Vec<(Name<'db>, Local)> {
-    let kept = keepable(&body.blocks[b].statements, *at, local);
+    let kept = keepable(points, &body.blocks[b].statements, *at, local);
     for &(.., r) in kept.iter().rev() {
         body.blocks[b].statements.remove(r);
     }

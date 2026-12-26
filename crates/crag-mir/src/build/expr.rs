@@ -160,15 +160,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         handlers: &[ExprId],
     ) {
         let (db, program) = (self.db, self.program);
-        let (int_ty, unit) = (self.int(), Ty::unit(db));
-        let int = int_ty;
-        let intrinsic = |b: &mut Self, ty: Ty<'db>, i: Intrinsic<'db>, args: Vec<Operand<'db>>| {
-            b.assign(ty, Rvalue::Intrinsic(i, args))
-        };
-        let side_ptr = intrinsic(self, int, Intrinsic::SidePtr, Vec::new());
-        let side_end = intrinsic(self, int, Intrinsic::SideEnd, Vec::new());
-        let signal_mark = intrinsic(self, int, Intrinsic::SignalMark, Vec::new());
-        let depth = intrinsic(self, int, Intrinsic::TxDepth, Vec::new());
+        let marks = self.marks();
         let (landing, join) = (self.new_block(), self.new_block());
         // The signal handlers of this block that the rest registers end with
         // it on both ways out: the landing knows none of them.
@@ -178,39 +170,86 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         if let Some(block) = self.handlers.last_mut()
             && block.closures.len() > registered
         {
-            let mut ops = vec![signal_mark.clone()];
+            let mut ops = vec![marks.signals.clone()];
             ops.extend(block.closures.drain(registered..));
             if !matches!(dest, Dest::Return) {
-                intrinsic(self, unit, Intrinsic::SignalReset, ops);
+                let unit = Ty::unit(db);
+                self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalReset, ops));
             }
         }
         self.join(dest, join);
         self.catches.pop();
 
         self.switch_to(landing);
-        intrinsic(self, unit, Intrinsic::TxUnwind, vec![depth]);
-        intrinsic(self, unit, Intrinsic::Unwound, vec![signal_mark]);
-        intrinsic(self, unit, Intrinsic::SideReset, vec![side_ptr, side_end]);
-        let kind = intrinsic(self, int, Intrinsic::TrapCaught(0), Vec::new());
+        self.landed(marks);
         let takes: Vec<(ExprId, Ty<'db>)> = handlers
             .iter()
             .filter_map(|&h| Some((h, self.subst(self.types.trap_handler(h)?))))
             .collect();
+        // The most specific handler whose type the trap fits.
+        let handler = |trap_ty: Ty<'db>| {
+            let fitting: Vec<&(ExprId, Ty<'db>)> = takes
+                .iter()
+                .filter(|(_, t)| crag_types::is_subtype(db, program, trap_ty, *t))
+                .collect();
+            let mut best = fitting.iter().filter(|(_, t)| {
+                let mut others = fitting.iter();
+                others.all(|(_, other)| crag_types::is_subtype(db, program, *t, *other))
+            });
+            best.next().map(|&&handler| handler)
+        };
+        self.each_trap(handler, |b, value, trap_ty, (handler, takes_ty)| {
+            let value = b.coerce(value, trap_ty, takes_ty);
+            if let Expr::Closure { params, body } = b.body.expr(handler) {
+                if let Some(param) = params.first() {
+                    b.matched(param.pat, value, takes_ty, None);
+                }
+                let body = *body;
+                b.eval(body, dest);
+            }
+            b.join(dest, join);
+        });
+        self.switch_to(join);
+    }
+
+    /// The state that `landed` goes back to when a trap leaves what follows.
+    pub(super) fn marks(&mut self) -> Marks<'db> {
+        let int = self.int();
+        let mut mark = |i| self.assign(int, Rvalue::Intrinsic(i, Vec::new()));
+        Marks {
+            side: [mark(Intrinsic::SidePtr), mark(Intrinsic::SideEnd)],
+            signals: mark(Intrinsic::SignalMark),
+            blocks: mark(Intrinsic::TxDepth),
+        }
+    }
+
+    /// Where a trap landed: gives up what it left behind, and goes back to
+    /// the state at the marks (§8.3.1).
+    pub(super) fn landed(&mut self, marks: Marks<'db>) {
+        let unit = Ty::unit(self.db);
+        let mut reset = |i, args| self.assign(unit, Rvalue::Intrinsic(i, args));
+        reset(Intrinsic::TxUnwind, vec![marks.blocks]);
+        reset(Intrinsic::Unwound, vec![marks.signals]);
+        reset(Intrinsic::SideReset, marks.side.into());
+    }
+
+    /// Runs `arm` for the trap that this code or its caller took, made a
+    /// value of its type (§8.3), with what `pick` gives for the type. A trap
+    /// that it gives nothing for goes on. The arms end their blocks.
+    pub(super) fn each_trap<H>(
+        &mut self,
+        pick: impl Fn(Ty<'db>) -> Option<H>,
+        mut arm: impl FnMut(&mut Self, Operand<'db>, Ty<'db>, H),
+    ) {
+        let (db, program) = (self.db, self.program);
+        let caught = Rvalue::Intrinsic(Intrinsic::TrapCaught(0), Vec::new());
+        let kind = self.assign(self.int(), caught);
         for (abi, name) in TRAP_TYPES {
             let Some(item) = prelude_item(db, program, name) else {
                 continue;
             };
             let trap_ty = Ty::new(db, TyKind::Named(item, Vec::new()));
-            // The most specific handler whose type the trap fits.
-            let fitting: Vec<&(ExprId, Ty<'db>)> = takes
-                .iter()
-                .filter(|(_, t)| crag_types::is_subtype(db, program, trap_ty, *t))
-                .collect();
-            let Some(&&(handler, takes_ty)) = fitting.iter().find(|(_, t)| {
-                fitting
-                    .iter()
-                    .all(|(_, other)| crag_types::is_subtype(db, program, *t, *other))
-            }) else {
+            let Some(picked) = pick(trap_ty) else {
                 continue;
             };
             let (this, next) = (self.new_block(), self.new_block());
@@ -223,15 +262,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             });
             self.switch_to(this);
             let value = self.trap_value(trap_ty);
-            let value = self.coerce(value, trap_ty, takes_ty);
-            if let Expr::Closure { params, body } = self.body.expr(handler) {
-                if let Some(param) = params.first() {
-                    self.matched(param.pat, value, takes_ty, None);
-                }
-                let body = *body;
-                self.eval(body, dest);
-            }
-            self.join(dest, join);
+            arm(self, value, trap_ty, picked);
             self.switch_to(next);
         }
         self.terminate(Terminator::Trap {
@@ -240,7 +271,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             detail: None,
             catch: None,
         });
-        self.switch_to(join);
     }
 
     /// Whether a type is a trap's.

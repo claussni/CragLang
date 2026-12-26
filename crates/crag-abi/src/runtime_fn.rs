@@ -149,6 +149,12 @@ table! {
         /// takes the reference. The runtime clears the box's word of the code
         /// first, so the next time its count reaches zero it is freed.
         ///
+        /// A trap in the handler ends only that (Specification §13.3): the
+        /// call of its code has a handler of kind `Dispose`, which goes on
+        /// asking. Once the last is through, a cancellation that waited for
+        /// them takes effect (§10.4): the function then traps instead of
+        /// returning, and the stack map of the call lists what is given up.
+        ///
         /// The queue is the task's. Until the same code calls again, or a trap
         /// leaves it, the handler runs: the boxes behind its own are kept from
         /// the code in it, and a cancellation waits (§10.4). Code that a trap
@@ -470,7 +476,8 @@ table! {
         /// keeps its references: [`SIGNAL_DELIVER`]. `info` points at what
         /// generated code knows of the signal's type, in its static data:
         /// the type index, 1 if the value is a box whose header has the
-        /// index, the length of the type's name and the name.
+        /// index, and the type's shapes: the length of `Shapes::encode` and
+        /// the root shape's index, four bytes each, and the bytes.
         SignalEmit = 56 => "rt_signal_emit",
 
         /// `rt_signal_next(ctx, out) -> list`.
@@ -611,10 +618,11 @@ table! {
         /// Shows what `SignalFind` hid, once the handler returned.
         SignalLeave = 75 => "rt_signal_leave",
 
-        /// `rt_signal_default(ctx, name, len)`.
+        /// `rt_signal_default(ctx, info, w0)`.
         ///
-        /// The root's handler of a signal no handler takes: writes the name of
-        /// its type to standard error.
+        /// The root's handler of a signal no handler takes: writes it to
+        /// standard error as its automatic `Show` does (Specification §11.3).
+        /// `info` is that of `SignalEmit`, and `w0` the signal's first word.
         SignalDefault = 76 => "rt_signal_default",
 
         /// `rt_step(ctx, cell, words, count, fp, inlined)`.
@@ -930,10 +938,10 @@ table! {
         /// a dispose handler comes due it returns the handler's box and code as
         /// `Disposal` does, and two zeros once all is done. Generated code
         /// calls it in a loop where a trap or a rerun lands, before it pops the
-        /// side stack. The call of the handler's code has a handler of kind
-        /// `Dispose`, which goes on with the loop: a trap in one dispose
-        /// handler neither stops the others nor replaces the trap that is
-        /// handled (Specification §13.3).
+        /// side stack. As with `Disposal`, a trap in one dispose handler
+        /// neither stops the others nor replaces the trap that is handled
+        /// (Specification §13.3), and a cancellation that waited for them takes
+        /// effect at the end.
         Unwound = 119 => "rt_unwound",
 
         /// `rt_outlive(ctx, ptr)`.

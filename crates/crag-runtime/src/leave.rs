@@ -56,7 +56,7 @@ use std::sync::atomic::Ordering;
 
 use crag_abi::{CountedField, TypeDescriptor, member_box_field};
 
-use crate::dispose::{Disposing, begin, over};
+use crate::dispose::{Disposing, begin, over, through};
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::rc::{
@@ -500,7 +500,7 @@ framed_fn!(
             let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
             let (heap, types) = worker_of(ctx);
             let at = Extent::calling(fiber, &*ctx);
-            over(fiber, heap, at.entry);
+            let ran = over(fiber, heap, at.entry);
             loop {
                 let next = next_disposal(heap, types);
                 if !next.is_none() {
@@ -512,6 +512,7 @@ framed_fn!(
                 }
                 Gather::new(worker, fiber).settle(at, mark as usize, Vec::new());
                 if heap.disposals() == 0 && fiber.leaving.steps.is_empty() {
+                    through(&*ctx, ran);
                     return next;
                 }
             }

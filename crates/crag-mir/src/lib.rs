@@ -40,6 +40,7 @@ mod handlers;
 mod inline;
 mod ir;
 mod liveness;
+mod points;
 mod reuse;
 mod tail;
 
@@ -130,7 +131,7 @@ impl<'db> InstanceKey<'db> {
 }
 
 /// Which code of an owner an instance is (§11.5.9). Every entry but the
-/// body, a default and dispose code is called as a function value: its
+/// body, a default, dispose code and its like is called as a function value: its
 /// first parameter is the environment, a box or null.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
 pub enum Entry {
@@ -150,6 +151,10 @@ pub enum Entry {
     /// with a box of the type, or of a subtype, whose count reached zero,
     /// it calls the handler (§11.6.11).
     Dispose,
+    /// The code of the type `TrapSignal`: emits the trap that the calling
+    /// code took last as a signal, as the dispose code of a type does with
+    /// the one that ended its handler (Specification §8.3, §13.3).
+    TrapSignal,
     /// The part of a module-level `let` with a pattern that its value
     /// binds to the item's name: the whole value, which its code keeps,
     /// matched against the pattern.
@@ -171,7 +176,12 @@ impl Entry {
     pub fn takes_env(self) -> bool {
         !matches!(
             self,
-            Entry::Body | Entry::Default(_) | Entry::Dispose | Entry::Part | Entry::Check
+            Entry::Body
+                | Entry::Default(_)
+                | Entry::Dispose
+                | Entry::TrapSignal
+                | Entry::Part
+                | Entry::Check
         )
     }
 }
@@ -266,10 +276,12 @@ pub fn mir<'db>(
         insert_reuse(db, program, &mut body);
         elide_rc(db, program, &mut body, &lent);
     }
-    if cfg!(debug_assertions)
-        && let Err(wrong) = handlers::check_exits(&body)
-    {
-        panic!("the MIR leaves wrongly: {wrong}\n{}", body.pretty(db));
+    if cfg!(debug_assertions) {
+        let points = points::Points::of(db, program, &body);
+        let references = || points::check_references(&points, &body, &lent);
+        if let Err(wrong) = handlers::check_exits(&body).and_then(|()| references()) {
+            panic!("the MIR leaves wrongly: {wrong}\n{}", body.pretty(db));
+        }
     }
     Some(body)
 }

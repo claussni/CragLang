@@ -205,6 +205,7 @@ pub fn compile<'a>(
             }
             Entry::Default(_) => format!("a default in {}", owner_name(project, owner)),
             Entry::Dispose => format!("the dispose code of {}", owner_name(project, owner)),
+            Entry::TrapSignal => format!("the code that emits {}", owner_name(project, owner)),
             Entry::Check => format!("the conditions of {}", owner_name(project, owner)),
         };
         // `CRAG_MIR=1` shows the MIR of what is compiled and what code

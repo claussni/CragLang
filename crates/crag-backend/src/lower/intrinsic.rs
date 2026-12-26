@@ -1196,10 +1196,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                     args.extend(&words);
                     let joined = self.runtime2(RuntimeFn::TextConcat, args);
                     if owned_so_far {
-                        self.count_text(&so_far, Self::release);
+                        self.count_text(&so_far, Self::release_quiet);
                     }
                     if owned {
-                        self.count_text(&words, Self::release);
+                        self.count_text(&words, Self::release_quiet);
                     }
                     (joined, true)
                 }

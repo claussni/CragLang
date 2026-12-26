@@ -20,6 +20,45 @@
 use super::*;
 
 impl<'a, 'db> MirBuilder<'a, 'db> {
+    /// Drops what a `var` holds where `value` replaces it, not after its last
+    /// use, when a dispose handler may run then: what the expression of the
+    /// value does comes first, and the value is there when the handler runs
+    /// (Specification §13.1, §13.3). The code of the expression starts at
+    /// `from` and goes on in the blocks from number `new_blocks` on. If it uses
+    /// the variable, the old value goes with its last use there, so that an
+    /// update still finds it held once.
+    fn drop_replaced(
+        &mut self,
+        var: Local,
+        value: &Operand<'db>,
+        from: (BlockId, usize),
+        new_blocks: usize,
+    ) {
+        let decl = &self.locals[var.index()];
+        let ty = decl.ty;
+        if !decl.counted || !crag_types::may_dispose(self.db, self.program, ty) {
+            return;
+        }
+        let uses = |statement: &Statement<'db>| {
+            let step = matches!(statement, Statement::Step { .. });
+            !step && statement.clone().locals_mut().iter().any(|l| **l == var)
+        };
+        let first = &self.blocks[from.0.index()];
+        let others = &self.blocks[new_blocks..];
+        let mut statements = first.0[from.1..]
+            .iter()
+            .chain(others.iter().flat_map(|b| &b.0));
+        let mut ends = std::iter::once(first)
+            .chain(others)
+            .filter_map(|b| b.1.as_ref());
+        let used = *value == Operand::Local(var)
+            || statements.any(uses)
+            || ends.any(|t| t.clone().locals_mut().iter().any(|l| **l == var));
+        if !used {
+            self.assign(ty, Rvalue::Use(Operand::Local(var)));
+        }
+    }
+
     /// A step where the debugger may stop before what starts at `at`, with
     /// every named local made so far; liveness keeps those that hold
     /// values there.
@@ -146,7 +185,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             }
             Stmt::Assign { binding, value } => {
                 let local = self.binding(*binding);
+                let from = (self.current, self.blocks[self.current.index()].0.len());
+                let new_blocks = self.blocks.len();
                 let op = self.expr(*value);
+                self.drop_replaced(local, &op, from, new_blocks);
                 self.assign_to(local, op, self.ty(*value));
             }
             Stmt::For {

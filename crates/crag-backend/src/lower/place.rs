@@ -378,8 +378,6 @@ impl<'a, 'db> Lower<'a, 'db> {
             let [v0, v1] = self.pass_element(v);
             map = self.runtime(RuntimeFn::MapInsert, vec![map, k0, k1, v0, v1]);
         }
-        // A key written twice releases the value it had first.
-        self.dispose();
         Ok(map)
     }
 

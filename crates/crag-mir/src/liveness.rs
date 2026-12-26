@@ -151,7 +151,7 @@ impl Uses {
         self
     }
 
-    fn all(&self) -> impl Iterator<Item = Local> + '_ {
+    pub(crate) fn all(&self) -> impl Iterator<Item = Local> + '_ {
         self.consumed.iter().chain(&self.borrowed).copied()
     }
 }
@@ -274,7 +274,7 @@ fn terminator_uses<'db>(
 }
 
 /// Whether the rvalue's result is borrowed from what it reads.
-fn borrows(rvalue: &Rvalue<'_>) -> bool {
+pub(crate) fn borrows(rvalue: &Rvalue<'_>) -> bool {
     matches!(
         rvalue,
         Rvalue::Read(_)
@@ -304,12 +304,30 @@ impl<'db> Liveness<'db> {
 }
 
 pub fn compute_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'db> {
+    solve(body, holds(body), Handlers::of(body).ends, lent)
+}
+
+/// The liveness by the locals that the code names alone, as code generation
+/// sees it: what a closure on the side stack or a registered handler needs is
+/// not kept alive by that. For a body that has its reference counts, whose
+/// releases name what they keep.
+pub(crate) fn named_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'db> {
+    let holds = vec![LocalSet::new(); body.locals.len()];
+    solve(body, holds, vec![LocalSet::new(); body.blocks.len()], lent)
+}
+
+fn solve<'db>(
+    body: &MirBody<'db>,
+    holds: Vec<LocalSet>,
+    registered: Vec<LocalSet>,
+    lent: Lent<'db>,
+) -> Liveness<'db> {
     let n = body.blocks.len();
     let mut live = Liveness {
         live_in: vec![LocalSet::new(); n],
         live_out: vec![LocalSet::new(); n],
-        holds: holds(body),
-        registered: Handlers::of(body).ends,
+        holds,
+        registered,
         lent,
     };
     let terminators: Vec<Uses> = (0..n).map(|b| live.terminator_uses(body, b)).collect();
