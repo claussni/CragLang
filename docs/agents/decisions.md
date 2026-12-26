@@ -1526,3 +1526,17 @@ Format:
     subject is gone (open records, an anonymous parent, E0211, a
     requirement on a specific type) are removed, not rewritten.
 - By: maintainer, 2026-12-26 (recorded by the session)
+
+## 2026-12-26: A trap in a dispose handler never reaches the code that dropped the value (ruling 46)
+- Context: §8.3, §8.3.1, §13.3 rule 5; the tests for the fourth review of
+  step 1 of the plan `resource-declaration`. §13.3 let teardown continue,
+  §8.3 named only `Deferred` handlers, and §8.3.1 lets a trap handler cover
+  everything called in its block.
+- Decision: the trap ends the dispose handler, whether `Immediate` or
+  `Deferred`, and becomes a trap signal. What the value held is still given
+  up, the code that dropped it goes on, and no `on Trap` around the drop
+  takes the trap. This closes the gap recorded earlier, which left a normal
+  drop to a task of its own: it belongs to step 1 now.
+- Alternatives: the trap reaches the nearest trap handler around the drop.
+- By: maintainer, 2026-12-26 (recorded by the session; §8.3, §13.3 of the
+  live specification, revision 1215)

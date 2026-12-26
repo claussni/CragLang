@@ -1349,7 +1349,7 @@ Stack overflow traps too: a task's stack reaching its maximum is a trap, not an 
 
 A *deferred trap* happens in code that runs away from where it was written. It is handled by whether anything waits for the result:
 
-- **Nothing waits** (a `Deferred` dispose handler, deferred teardown): the trap becomes a signal only, and execution continues.
+- **Nothing waits** (a dispose handler, whether `Immediate` or `Deferred`, and deferred teardown): the trap becomes a signal only, and execution continues.
 - **A reader waits** (`.value` on a `Lazy[T]`): the read traps, and a signal carrying the origin of the `lazy` expression is emitted as well.
 
 A trap that becomes a signal is delivered as `TrapSignal(..Signal, trap: Trap)`. Traps are `Solid`: they carry a message and an origin, never closures or the failed value. The trap types form a family; their constructors are intrinsics (§19.2), so user code reads traps but never creates them.
@@ -2053,7 +2053,7 @@ pub opaque type File(handle: RuntimeFile) is { Closable, Immediate } on Dispose 
 2. A type containing an `Immediate` value is `Immediate`, decided per generic instantiation: `List[T] for an Immediate T` is `Immediate`, `List[Int]` is not. This silently overrides a declared `Deferred`.
 3. An `Immediate` structure is never queued for deferred teardown.
 4. A trap unwinding to its handler (§8.3.1) still runs the `Immediate` handlers of the values it drops.
-5. A trap inside a dispose handler emits a trap signal (§8.3), and teardown continues. A type whose release can fail *should* offer an explicit `close` that reports errors; the handler is then a fallback.
+5. A trap inside a dispose handler emits a trap signal (§8.3), and teardown continues. The code that dropped the value goes on as if the handler had ended, and no trap handler around the drop takes the trap (§8.3.1). A type whose release can fail *should* offer an explicit `close` that reports errors; the handler is then a fallback.
 
 ### 13.4 Persistent versions
 
