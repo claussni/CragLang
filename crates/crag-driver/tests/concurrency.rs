@@ -2770,3 +2770,477 @@ fn main() {
         &expected,
     );
 }
+
+// ---- What a function's entry gives up (plan resource-declaration, step 1, fourth review) ----
+
+/// The kinds of parameters whose values a function takes over, each as the
+/// letters `parameter` knows.
+const PARAMETERS: [(&str, &str); 9] = [
+    ("boxed", "b"),
+    ("flat", "h"),
+    ("union", "u"),
+    ("recordUnion", "r"),
+    ("closure", "f"),
+    ("boxedAfterNumbers", "pb"),
+    ("boxedAfterFlat", "hb"),
+    ("boxedAfterUnion", "ub"),
+    ("boxedAfterClosure", "fb"),
+];
+
+/// A kind of parameter: its type, a value of it that holds the `Loud` of
+/// the name, and an `Int` of the parameter `p`. `p` has two numbers and
+/// nothing with a dispose handler.
+fn parameter(kind: char, p: &str, name: &str) -> (&'static str, String, String) {
+    let loud = format!("Loud(name: \"{name}\")");
+    match kind {
+        'b' => ("Loud", loud, format!("{p}.name.byteCount()")),
+        'h' => (
+            "Held",
+            format!("Held(n: n, d: {loud})"),
+            format!("{p}.d.name.byteCount()"),
+        ),
+        'u' => (
+            "Loud | Int",
+            format!("if n > 100 {{ n }} else {{ {loud} }}"),
+            format!("(if {p} is Int {{ {p} }} else {{ {p}.name.byteCount() }})"),
+        ),
+        'r' => (
+            "Held | Int",
+            format!("if n > 100 {{ n }} else {{ Held(n: n, d: {loud}) }}"),
+            format!("(if {p} is Int {{ {p} }} else {{ {p}.d.name.byteCount() }})"),
+        ),
+        'f' => ("(Int) -> Int", format!("counts({loud})"), format!("{p}(n)")),
+        'p' => ("Point", "Point(x: n, y: n)".into(), format!("{p}.y")),
+        _ => unreachable!("no parameter of kind {kind}"),
+    }
+}
+
+/// How a function is stopped where it is entered.
+#[derive(Clone, Copy, PartialEq)]
+enum Entered {
+    /// The stack has no room for it.
+    Full,
+    /// Its task was cancelled while a dispose handler ran.
+    Cancelled,
+}
+
+/// A function that takes over values of `kinds`, called `name`, and one
+/// that makes them and calls it. With `large`, its frame takes more than the
+/// 512 bytes that a function may use before it asks for room. The numbers in
+/// it also keep it from being copied into its caller.
+fn entered(name: &str, kinds: &str, large: bool, how: Entered) -> String {
+    let numbers = if large { 90 } else { 1 };
+    let mut params = String::new();
+    let mut args = String::new();
+    let mut made = String::new();
+    let mut sum = String::from("r");
+    for (i, kind) in kinds.chars().enumerate() {
+        let (ty, value, number) = parameter(kind, &format!("p{i}"), &format!("{name} {i}"));
+        params += &format!("p{i}: {ty}, ");
+        args += &format!("p{i}, ");
+        made += &format!("  let p{i}: {ty} = {value}\n");
+        sum += &format!(" + {number}");
+    }
+    let mut lets = String::new();
+    for k in 0..numbers {
+        lets += &format!("  let a{k} = n * {} + 1\n", k + 2);
+        sum += &format!(" + a{k}");
+    }
+    let (rest, before) = match how {
+        Entered::Full => (format!("{name}({args}n + 1)"), "n"),
+        Entered::Cancelled => (
+            format!("if n > 0 {{ {name}({args}n - 1) }} else {{ reached(\"{name}\") }}"),
+            "wait(n)",
+        ),
+    };
+    format!(
+        r#"
+fn {name}({params}n: Int) -> Int {{
+{lets}  let r = {rest}
+  {sum}
+}}
+
+fn enter_{name}(n: Int) -> Int {{
+{made}  let m = {before}
+  {name}({args}m) + 0
+}}
+"#
+    )
+    .replace("enter_", "enter")
+}
+
+/// In front of the functions of `entered`.
+const ENTERED: &str = r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () { printLine("disposed {l.name}") }
+
+type Point(x: Int, y: Int)
+type Held(n: Int, d: Loud)
+
+fn counts(l: Loud) -> (Int) -> Int { { k -> k + l.name.byteCount() } }
+"#;
+
+/// What the values of `kinds` print when they are disposed of.
+fn disposed(name: &str, kinds: &str) -> Vec<String> {
+    let values = kinds.chars().enumerate().filter(|(_, kind)| *kind != 'p');
+    values
+        .map(|(i, _)| format!("disposed {name} {i}"))
+        .collect()
+}
+
+#[test]
+fn a_function_entered_after_a_cancellation_disposes_of_its_parameters() {
+    // §10.4: "A cancelled task never runs on. Cancellation takes effect at every
+    // suspension point and at checks the compiler inserts in every call and
+    // loop [...]. It waits while the task is inside [...] a dispose handler, and
+    // takes effect when that finishes." "Cancellation unwinds the task as a trap
+    // does, running dispose handlers".
+    // §13.3: "When the last reference to a value goes away, the runtime runs the
+    // type's `on Dispose` handler".
+    // So a function that is called next is not run, and what was passed to it is
+    // disposed of once, whatever its parameters are and however large its frame.
+    let mut app = String::from(ENTERED);
+    app += r#"
+pub opaque type Slow(n: Int) is Immediate on Dispose slow
+
+fn slow(s: Slow) -> () { sleep(millis(400)) }
+
+fn wait(n: Int) -> Int {
+  let s = Slow(n: n)
+  s.n
+}
+
+fn reached(name: Str) -> Int {
+  printLine("not reached: {name}")
+  1
+}
+
+fn cancelled(f: (Int) -> Int) -> Int {
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      printLine("not reached: {f(1)}")
+      Empty
+    }
+    g.start { ->
+      sleep(millis(100))
+      7
+    }
+  }
+  if won is Int { won } else { 0 }
+}
+"#;
+    let mut tasks = String::new();
+    let mut expected = Vec::new();
+    for (kind, kinds) in PARAMETERS {
+        for (size, large) in [("Small", false), ("Large", true)] {
+            let name = format!("{kind}{size}");
+            app += &entered(&name, kinds, large, Entered::Cancelled);
+            tasks +=
+                &format!("    g.start {{ -> printLine(\"{name} {{cancelled(enter{name})}}\") }}\n");
+            expected.extend(disposed(&name, kinds));
+            expected.push(format!("{name} 7"));
+        }
+    }
+    app += &format!("\nfn main() {{\n  all {{ g ->\n{tasks}  }}\n}}\n");
+    in_children("entered-cancelled", &app, &ALL_MODES, |out, run| {
+        same_lines(out, &expected, run);
+    });
+}
+
+#[test]
+fn a_function_without_room_on_the_stack_disposes_of_its_parameters() {
+    // §8.3.1: "When a covered trap occurs, unwinding stops at the handler's
+    // block. Dispose handlers run for the values created in it [...]; then the
+    // handler runs." §13.3 as above.
+    // A function calls itself until the stack is full, and passes its values on.
+    // Without `CRAG_TORTURE`, which checks the whole stack again and again.
+    let mut app = String::from(ENTERED);
+    app += "\nfn guarded(f: (Int) -> Int) -> Int {\n  on Trap { t -> -1 }\n  f(0) + 0\n}\n";
+    let mut calls = String::new();
+    let mut expected = Vec::new();
+    for (name, kinds, large) in [
+        ("numbersLarge", "pb", true),
+        ("flatLarge", "hb", true),
+        ("unionLarge", "ub", true),
+        ("numbersSmall", "pb", false),
+    ] {
+        app += &entered(name, kinds, large, Entered::Full);
+        calls += &format!("  printLine(\"{name} {{guarded(enter{name})}}\")\n");
+        expected.extend(disposed(name, kinds));
+        expected.push(format!("{name} -1"));
+    }
+    app += &format!("\nfn main() {{\n{calls}}}\n");
+    let modes = [ALL_MODES[1], ALL_MODES[3]];
+    in_children("entered-full", &app, &modes, |out, run| {
+        same_lines(out, &expected, run);
+    });
+}
+
+/// Asserts that `out` has the `expected` lines, in any order: only those
+/// that differ are shown.
+fn same_lines(out: &str, expected: &[String], run: &str) {
+    let mut missing: Vec<&str> = expected.iter().map(String::as_str).collect();
+    let mut more = Vec::new();
+    for line in out.lines() {
+        match missing.iter().position(|m| *m == line) {
+            Some(at) => drop(missing.swap_remove(at)),
+            None => more.push(line),
+        }
+    }
+    missing.sort_unstable();
+    assert!(
+        missing.is_empty() && more.is_empty(),
+        "missing: {missing:#?}\nnot expected: {more:#?}\n{run}"
+    );
+}
+
+// ---- Two reads of one value with a trap between them (plan resource-declaration, step 1, fourth review) ----
+
+/// Functions that read two parts of a value `v` that dies there, with what
+/// may trap, `$trap`, between the two reads. `p`, `t` and `xs` belong to the
+/// caller, `own` is the function's.
+const READS: [(&str, &str); 9] = [
+    (
+        "split",
+        "let v = Two(a: p, b: \"{t} {own.name}\")\n  joined(v.a, $trap, v.b)",
+    ),
+    (
+        "splitInSteps",
+        "let v = Two(a: p, b: \"{t} {own.name}\")\n  let a = v.a\n  let m = $trap\n  let b = v.b\n  joined(a, m, b)",
+    ),
+    (
+        "boxed",
+        "let v = Wide(a: p, b: t, c: own, xs: xs)\n  joined(v.a, $trap, v.b)",
+    ),
+    (
+        "nested",
+        "let v = (t: Two(a: p, b: t), u: Two(a: own, b: t))\n  joined(v.t.a, $trap, v.u.b)",
+    ),
+    (
+        "unionField",
+        "let v = Half(l: p, b: \"{t} {own.name}\")\n  joined(v.l, $trap, v.b)",
+    ),
+    (
+        "listField",
+        "let v = Parts(items: xs, b: \"{t} {own.name}\")\n  joined(v.items, $trap, v.b)",
+    ),
+    (
+        "elements",
+        "let v = [p, own]\n  joined(v[0], $trap, v[1].name)",
+    ),
+    (
+        "bound",
+        "let v = orGone(Two(a: p, b: \"{t} {own.name}\"), by)\n  case v {\n    Two(a:, b:) -> joined(a, $trap, b)\n    Gone -> \"gone\"\n  }",
+    ),
+    (
+        "updated",
+        "let v = Wide(a: p, b: t, c: own, xs: xs)\n  let w = Wide(..v, b: latter($trap, v.b))\n  joined(w.a, w.b, w.c.name)",
+    ),
+];
+
+/// What traps between the reads.
+const BETWEEN: [(&str, &str); 4] = [
+    ("Dispose", "x.name"),
+    ("Call", "number(check(by))"),
+    ("Signal", "rung(by)"),
+    ("Divide", "number(100 / by)"),
+];
+
+#[test]
+fn a_trap_between_two_reads_of_a_value_gives_up_each_reference_once() {
+    // §13.3: "When the last reference to a value goes away, the runtime runs the
+    // type's `on Dispose` handler", and rule 4: "A trap unwinding to its handler
+    // (§8.3.1) still runs the `Immediate` handlers of the values it drops."
+    // §13.1: "a binding holds its reference until the end of its scope".
+    // So the function's own values are disposed of once, and those of the caller
+    // are as they were, also when an optimizer lets the first part read take over
+    // the reference that the value still holds.
+    //
+    // What a function gives whose dispose handler traps is not printed: whether
+    // the code goes on then (§13.3 rule 5) is not the subject.
+    let mut app = String::from(
+        r#"type Ping(..Signal, name: Str)
+
+pub opaque type Loud(name: Str, traps: Bool) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {
+  printLine("disposed {l.name}")
+  let none: List[Int] = []
+  if l.traps { printLine("not reached: {none[3]}") }
+}
+
+type Gone
+type Two(a: Loud, b: Str)
+type Half(l: Loud | Gone, b: Str)
+type Parts(items: List[Int] | Gone, b: Str)
+type Wide(a: Loud, b: Str, c: Loud, xs: List[Int])
+
+fn joined(l: Loud | Gone, m: Str, b: Str) -> Str {
+  if l is Gone { m } else { "{l.name}{m}{b}" }
+}
+
+fn joined(l: Loud, m: Str, b: Str) -> Str { "{l.name}{m}{b}" }
+
+fn joined(items: List[Int] | Gone, m: Str, b: Str) -> Str {
+  if items is Gone { m } else { "{items[0]}{m}{b}" }
+}
+
+fn latter(a: Str, b: Str) -> Str { if a == "" { a } else { b } }
+
+fn orGone(t: Two, by: Int) -> Two | Gone { if by > 0 { Gone } else { t } }
+
+fn number(n: Int) -> Str { "{n}" }
+
+fn check(n: Int) -> Int { if n == 0 { ??? } else { n } }
+
+fn rung(by: Int) -> Str {
+  on Ping { s -> printLine("not reached: {s.name} {100 / by}") }
+  emit Ping(name: "ping")
+  "rung"
+}
+
+fn guarded(
+  f: (Loud, Str, List[Int], Int) -> Str,
+  p: Loud,
+  t: Str,
+  xs: List[Int],
+  by: Int,
+) -> Str {
+  on Trap { trap -> "trapped" }
+  "{f(p, t, xs, by)}, not reached"
+}
+
+fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, shows: Bool, by: Int) -> () {
+  let p = Loud(name: "the value of {name}", traps: False)
+  let t = "the text of {name}"
+  let xs = [by + 1, by + 2, by + 3]
+  let gave = guarded(f, p, t, xs, by)
+  // They take the memory of what was freed too early.
+  let us = "not a text of {name}"
+  let ys = [by + 1001, by + 1002, by + 1003]
+  if shows { printLine("{name} {gave}") }
+  if us.byteCount() + ys[0] == 0 { printLine("not reached") }
+  printLine("{p.name}, {t}, {xs[0]} {xs[1]} {xs[2]}")
+}
+"#,
+    );
+    let mut calls = String::new();
+    let mut expected = Vec::new();
+    for (shape, code) in READS {
+        for (between, trap) in BETWEEN {
+            let name = format!("{shape}{between}");
+            let disposes = between == "Dispose";
+            let x = match disposes {
+                true => format!("  let x = Loud(name: \"x of {name}\", traps: by == 0)\n"),
+                false => String::new(),
+            };
+            app += &format!(
+                "\nfn {name}(p: Loud, t: Str, xs: List[Int], by: Int) -> Str {{\n  \
+                 let own = Loud(name: \"own of {name}\", traps: by > 0)\n{x}  {}\n}}\n",
+                code.replace("$trap", trap)
+            );
+            let shows = if disposes { "False" } else { "True" };
+            calls += &format!("  place(\"{name}\", {name}, {shows}, 0)\n");
+            match disposes {
+                true => expected.push(format!("disposed x of {name}")),
+                false => expected.push(format!("{name} trapped")),
+            }
+            expected.push(format!("disposed own of {name}"));
+            expected.push(format!("disposed the value of {name}"));
+            expected.push(format!("the value of {name}, the text of {name}, 1 2 3"));
+        }
+    }
+    app += &format!("\nfn main() {{\n{calls}}}\n");
+    in_children("two-reads", &app, &ALL_MODES, |out, run| {
+        same_lines(out, &expected, run);
+    });
+}
+
+#[test]
+fn a_trap_in_a_dispose_handler_goes_to_the_handler_of_its_block() {
+    // §8.3.1: `on Trap` "covers the rest of its block, including everything called
+    // from there, up to the nearest inner trap handler." "The handler's value
+    // becomes the value of the block". So it takes the trap of the dispose handler
+    // of a value that its block drops, and no handler further out does.
+    let expected = ["disposed x", "the block's handler", "gave 1"].map(String::from);
+    prints_values(
+        "dispose-trap-block",
+        r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {
+  printLine("disposed {l.name}")
+  let none: List[Int] = []
+  printLine("not reached: {none[3]}")
+}
+
+fn block(by: Int) -> Int {
+  if by == 0 {
+    on Trap { t -> printLine("the block's handler") }
+    let x = Loud(name: "x")
+    if x.name == "" { return 0 }
+  }
+  1
+}
+
+fn guarded(f: (Int) -> Int) -> Int {
+  on Trap { t -> -1 }
+  f(0) + 0
+}
+
+fn main() {
+  printLine("gave {guarded(block)}")
+}
+"#,
+        &expected,
+    );
+}
+
+#[test]
+fn a_trap_of_an_inlined_function_leaves_what_the_caller_holds() {
+    // §8.3.1, §13.1 and §13.3 as above, where the function is small enough to be
+    // copied into the one whose handler takes the trap. That `shared` is disposed
+    // of only after its last use here is ruling 35, which has tests of its own.
+    let mut expected: Vec<String> = Vec::new();
+    for n in 1..=3 {
+        expected.push(format!("dispose x {n}"));
+        expected.push(format!("result {n} -1"));
+    }
+    expected.push("dispose shared".into());
+    expected.push("still here: shared".into());
+    in_children(
+        "kept-inlined",
+        r#"pub opaque type Loud(name: Str, traps: Bool) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {
+  printLine("dispose {l.name}")
+  let none: List[Int] = []
+  if l.traps { printLine("not reached: {none[3]}") }
+}
+
+type Two(a: Loud, b: Str)
+
+fn work(shared: Loud, n: Int) -> Int {
+  let p = Two(a: shared, b: "the second text, number {n}")
+  let x = Loud(name: "x {n}", traps: True)
+  let a = p.a
+  let s = x.name
+  let b = p.b
+  if "{a.name}{s}{b}" == "" { return 0 }
+  1
+}
+
+fn guarded(shared: Loud, n: Int) -> Int {
+  on Trap { t -> -1 }
+  work(shared, n) + 0
+}
+
+fn main() {
+  let shared = Loud(name: "shared", traps: False)
+  for n in 1..3 { printLine("result {n} {guarded(shared, n)}") }
+  printLine("still here: {shared.name}")
+}
+"#,
+        &ALL_MODES,
+        |out, run| same_lines(out, &expected, run),
+    );
+}

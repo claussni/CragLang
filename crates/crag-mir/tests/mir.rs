@@ -17,7 +17,10 @@
 use crag_db::AsId;
 use crag_db::{RootDatabase, Setter};
 use crag_hir::{ItemKind, ModuleId, Owner, Program, SourceFile, owners};
-use crag_mir::{Entry, InstanceKey, MirBody, Statement, Terminator, Tier, collect_instances, mir};
+use crag_mir::{
+    Block, Entry, InstanceKey, Intrinsic, Local, MirBody, Rvalue, Statement, Terminator, Tier,
+    collect_instances, mir,
+};
 
 const PRELUDE: &str = r#"pub type Int
 pub type Int8
@@ -2138,6 +2141,267 @@ fn caught(s: Str, n: Int) -> Int {
         }
         assert!(left[0] > 0, "{tier:?}: no way out leaves anything");
         assert_eq!(left[1] > 0, tier == Tier::Optimizing, "{tier:?}: {left:?}");
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+type Locals = std::collections::BTreeSet<Local>;
+
+/// The locals a statement leaves with a reference of their own (`true`) or
+/// without one (`false`): what a local reads out of another value belongs to
+/// that value until it is retained, or until the value's box is taken apart.
+fn gives(statement: &Statement<'_>) -> Vec<(Local, bool)> {
+    match statement {
+        Statement::Assign(dst, rvalue) => {
+            let borrows = matches!(
+                rvalue,
+                Rvalue::Read(_) | Rvalue::Index { .. } | Rvalue::MapGet { boxed: false, .. }
+            );
+            vec![(*dst, !borrows)]
+        }
+        Statement::Retain(l) => vec![(*l, true)],
+        Statement::Reclaim { token, kept, .. } => {
+            let kept = kept.iter().map(|(_, l)| (*l, true));
+            kept.chain(token.map(|t| (t, true))).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The locals each block needs from the ones before it.
+fn needed(body: &MirBody<'_>) -> Vec<Locals> {
+    let mut needed = vec![Locals::new(); body.blocks.len()];
+    loop {
+        let before = needed.clone();
+        for (b, block) in body.blocks.iter().enumerate() {
+            let mut set = before_end(block, &needed);
+            for statement in block.statements.iter().rev() {
+                step_back(statement, &mut set);
+            }
+            needed[b] = set;
+        }
+        if needed == before {
+            return needed;
+        }
+    }
+}
+
+/// The local that a block's terminator gives a value.
+fn result(block: &Block<'_>) -> Option<Local> {
+    match &block.terminator {
+        Terminator::Call { dst, .. } | Terminator::CallValue { dst, .. } => Some(*dst),
+        _ => None,
+    }
+}
+
+/// The locals needed after a block's terminator, but for its result.
+fn after(block: &Block<'_>, needed: &[Locals]) -> Locals {
+    let next = block.terminator.successors();
+    let all = next.iter().flat_map(|s| needed[s.index()].clone());
+    all.filter(|l| Some(*l) != result(block)).collect()
+}
+
+/// The locals needed before a block's terminator.
+fn before_end(block: &Block<'_>, needed: &[Locals]) -> Locals {
+    let mut set = after(block, needed);
+    let mut terminator = block.terminator.clone();
+    let used = terminator.locals_mut().into_iter().map(|l| *l);
+    set.extend(used.filter(|l| Some(*l) != result(block)));
+    set
+}
+
+/// Makes the locals needed after a statement those needed before it.
+fn step_back(statement: &Statement<'_>, set: &mut Locals) {
+    let defined = match statement {
+        Statement::Assign(dst, _) => Some(*dst),
+        Statement::Reclaim { token, .. } => *token,
+        // It uses none of the locals it names.
+        Statement::Step { .. } => return,
+        _ => None,
+    };
+    if let Some(l) = defined {
+        set.remove(&l);
+    }
+    let mut statement = statement.clone();
+    let used = statement.locals_mut().into_iter().map(|l| *l);
+    set.extend(used.filter(|l| Some(*l) != defined));
+}
+
+/// Where a body can be left while two of its locals that a trap gives up
+/// share one reference: `runs` says of a local whether its release can run
+/// other code.
+fn shared_references(body: &MirBody<'_>, runs: &dyn Fn(Local) -> bool) -> (usize, Vec<String>) {
+    let needed = needed(body);
+    let counted = |l: &Local| body.locals[l.0 as usize].counted;
+    // The locals without a reference of their own at the start of each block.
+    let mut without: Vec<Option<Locals>> = vec![None; body.blocks.len()];
+    without[0] = Some(Locals::new());
+    let mut points = 0;
+    let mut wrong = Vec::new();
+    let mut open = vec![0];
+    while let Some(b) = open.pop() {
+        let block = &body.blocks[b];
+        let mut set = without[b].clone().unwrap();
+        // What is needed after each statement.
+        let mut later = vec![Locals::new(); block.statements.len()];
+        let mut at = before_end(block, &needed);
+        for (statement, later) in block.statements.iter().zip(&mut later).rev() {
+            *later = at.clone();
+            step_back(statement, &mut at);
+        }
+        for (k, statement) in block.statements.iter().enumerate() {
+            for (l, own) in gives(statement) {
+                match own {
+                    true => set.remove(&l),
+                    false => counted(&l) && set.insert(l),
+                };
+            }
+            let stops = match statement {
+                Statement::Release(l) | Statement::Reclaim { local: l, .. } => runs(*l),
+                Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Sleep, _)) => true,
+                Statement::Poll => true,
+                _ => false,
+            };
+            if stops {
+                points += 1;
+                for l in set.intersection(&later[k]) {
+                    wrong.push(format!("_{} at statement {k} of bb{b}", l.0));
+                }
+            }
+        }
+        if matches!(
+            block.terminator,
+            Terminator::Call { .. } | Terminator::CallValue { .. } | Terminator::Deliver { .. }
+        ) {
+            points += 1;
+            for l in set.intersection(&after(block, &needed)) {
+                wrong.push(format!("_{} at the end of bb{b}", l.0));
+            }
+        }
+        set.retain(|l| Some(*l) != result(block));
+        for s in block.terminator.successors() {
+            let seen = without[s.index()].clone();
+            let mut more = seen.clone().unwrap_or_default();
+            more.extend(set.iter().copied());
+            if seen.as_ref() != Some(&more) {
+                without[s.index()] = Some(more);
+                open.push(s.index());
+            }
+        }
+    }
+    wrong.sort();
+    wrong.dedup();
+    (points, wrong)
+}
+
+/// What `on Dispose` needs of the prelude.
+const LIFECYCLE: &str = r#"pub distinct type LifecycleHandler
+pub distinct type Dispose[T](..LifecycleHandler) where HandlerForm[(T) -> ()]
+"#;
+
+/// "When the last reference to a value goes away, the runtime runs the type's
+/// `on Dispose` handler" (§13.3), also of the values that a trap drops (rule
+/// 4). A trap gives up one reference for each counted local that is alive
+/// where the code is left, so there each has one of its own. An optimizer may
+/// let a part that was read out of a value take over the reference the value
+/// holds (§13.4), but only where nothing that can trap comes between: a
+/// called function, a signal handler or a dispose handler, which a release
+/// may run.
+#[test]
+fn locals_that_a_trap_gives_up_share_no_reference() {
+    let text = r#"type Ping(..Signal, name: Str)
+type Gone
+opaque type Loud(name: Str, n: Int) on Dispose loud
+fn loud(l: Loud) -> () { if l.n == 0 { ??? } }
+
+type Two(a: Loud, b: Str)
+type Wide(a: Loud, b: Str, c: Loud, d: Str)
+type Half(l: Loud | Gone, n: Int)
+type Parts(items: List[Int] | Gone, n: Int)
+
+fn joined(a: Loud, m: Str, b: Str) -> Int { a.n + size(m) + size(b) }
+fn known(l: Loud | Gone, m: Str, n: Int) -> Int { if l is Gone { n } else { l.n + size(m) } }
+fn tally(l: List[Int] | Gone, m: Str, n: Int) -> Int { if l is Gone { n } else { size(m) } }
+fn latter(a: Str, b: Str) -> Str { if size(a) == 0 { a } else { b } }
+
+fn split(p: Loud, t: Str, n: Int) -> Int {
+  let v = Two(a: p, b: "{t} {n}")
+  let x = Loud(name: "x {n}", n: n)
+  joined(v.a, x.name, v.b)
+}
+
+fn boxed(p: Loud, t: Str, n: Int) -> Int {
+  let v = Wide(a: p, b: "{t} {n}", c: p, d: t)
+  let x = Loud(name: "x {n}", n: n)
+  joined(v.a, x.name, v.b)
+}
+
+fn nested(p: Loud, t: Str, n: Int) -> Int {
+  let v = (t: Two(a: p, b: t), u: Two(a: p, b: "{t} {n}"))
+  let x = Loud(name: "x {n}", n: n)
+  joined(v.t.a, x.name, v.u.b)
+}
+
+fn half(p: Loud, n: Int) -> Int {
+  let v = Half(l: p, n: n)
+  let x = Loud(name: "x {n}", n: n)
+  known(v.l, x.name, v.n)
+}
+
+fn parts(xs: List[Int], n: Int) -> Int {
+  let v = Parts(items: xs, n: n)
+  let x = Loud(name: "x {n}", n: n)
+  tally(v.items, x.name, v.n)
+}
+
+fn updated(p: Loud, t: Str, n: Int) -> Wide {
+  let v = Wide(a: p, b: "{t} {n}", c: p, d: t)
+  let x = Loud(name: "x {n}", n: n)
+  Wide(..v, b: latter(x.name, v.b))
+}
+
+fn told(p: Loud, t: Str, n: Int) -> Int {
+  on Ping { s -> if size(s.name) == n { ??? } }
+  let v = Wide(a: p, b: "{t} {n}", c: p, d: t)
+  let a = v.a
+  emit Ping(name: v.d)
+  joined(a, v.d, v.b)
+}
+"#;
+    let prelude = format!("{PRELUDE}{LIFECYCLE}");
+    let mut wrong = String::new();
+    for tier in [Tier::Baseline, Tier::Optimizing] {
+        let db = RootDatabase::new();
+        let core = ModuleId::of(&db, "std.core", &prelude);
+        let module = ModuleId::of(&db, "app", text);
+        let program = Program::new(&db, vec![core, module], Vec::new());
+        for (_, error) in crag_types::module_type_errors(&db, program, module) {
+            wrong += &format!("error: {}\n", error.kind.message(&db));
+        }
+        let mut points = 0;
+        for owner in owners(&db, module) {
+            if matches!(owner, Owner::Item(item) if *item.kind(&db) == ItemKind::Type) {
+                continue;
+            }
+            for key in collect_instances(&db, program, &[InstanceKey::body(&db, owner)], tier) {
+                let body = mir(&db, program, key, tier).as_ref().unwrap();
+                for (_, what) in &body.unsupported {
+                    wrong += &format!("unsupported: {what}\n");
+                }
+                let runs =
+                    |l: Local| crag_types::may_dispose(&db, program, body.locals[l.0 as usize].ty);
+                let (more, found) = shared_references(body, &runs);
+                points += more;
+                for at in found {
+                    let name = key_name(&db, key);
+                    let line = format!("{tier:?}: {name} holds no reference of {at}\n");
+                    if !wrong.contains(&line) {
+                        wrong += &line;
+                    }
+                }
+            }
+        }
+        assert!(points > 20, "{tier:?}: only {points} points that can trap");
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
