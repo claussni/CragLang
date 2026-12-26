@@ -1,0 +1,19 @@
+// §23.2 rule 3: "Its module defines every function of its forms". The fault is
+// that of the declaration of `Two` and is reported once, there; ruling 25: "one
+// mistake gives one error". `g` is released, by the `close` of `Guard`. [E0668]
+opaque type Two(n: Int) is Closable
+
+opaque type Guard[T: Closable](make: () -> T) is Closable
+
+fn close[T: Closable](g: Guard[T]) -> () | CloseError {
+  ()
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn f() -> () | CloseError {
+  ext g = Guard(make: two)
+  g.close()
+}

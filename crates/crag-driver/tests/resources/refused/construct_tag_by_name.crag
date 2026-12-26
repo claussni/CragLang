@@ -1,0 +1,14 @@
+// §3.2: "A declaration without fields and without = introduces a tag type with
+// exactly one value, written by its name." §23.1 item 2: "A type parameter
+// stands for value types only, unless it is required to be a resource, by where
+// T is Resource or by a resource form as its bound". The T of `Token` is given
+// as `Res` in brackets. [E0676]
+opaque type Token[T] is Closable
+
+fn close[T](t: Token[T]) -> () | CloseError {
+  ()
+}
+
+fn made() {
+  Token[Res]
+}

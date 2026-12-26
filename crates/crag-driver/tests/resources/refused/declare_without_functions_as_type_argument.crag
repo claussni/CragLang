@@ -1,0 +1,19 @@
+// §23.2 rule 3: "Its module defines every function of its forms". The fault is
+// that of the declaration of `Two` and is reported once, there; ruling 25: "one
+// mistake gives one error". The call asks `Closable` of `Guard[Two]`: `Guard`
+// has its `close`, and only the argument `Two` lacks one. [E0668]
+opaque type Two(n: Int) is Closable
+
+opaque type Guard[T: Closable](make: () -> T) is Closable
+
+fn close[T: Closable](g: Guard[T]) -> () | CloseError {
+  ()
+}
+
+fn look[C: Closable](x: C) -> Int {
+  1
+}
+
+fn f(g: Guard[Two]) -> Int {
+  look(g)
+}

@@ -1,0 +1,17 @@
+// §23.2 rule 3: "Its module defines every function of its forms". The fault is
+// that of the declaration of `Two` and is reported once, there; ruling 25: "one
+// mistake gives one error". `Two` names `Closable`, so the call means the first
+// `look`, and the overload beside it changes nothing. [E0668]
+opaque type Two(n: Int) is Closable
+
+fn look[T: Closable](x: T) -> Int {
+  1
+}
+
+fn look(n: Int) -> Int {
+  n
+}
+
+fn f(t: Two) -> Int {
+  look(t)
+}
