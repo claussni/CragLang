@@ -36,7 +36,9 @@
 
 mod common;
 
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crag_driver::{Project, Repl, Scratch, check};
 
@@ -1824,6 +1826,131 @@ fn the_types_own_close_runs_beside_a_generic_one_for_resources() {
     assert_eq!(stdout(&output), "own close\nown close\n");
 }
 
+#[test]
+fn a_requirement_that_asks_for_the_form_again_ends() {
+    // §23.2 rule 3: "Its module defines every function of its forms". The
+    // `look` of `Two` asks for `Names` of an Int, and the `tag` that serves
+    // it asks for `Looks` of `Two` again. Ruling 39 refuses a circle
+    // "through another function of the type" (E0668); nothing says whether
+    // `tag`, which is generic and fills a slot of an ordinary form, is one.
+    // So the program is accepted or refused with E0668, but it is checked:
+    // the compiler neither crashes nor hangs.
+    let source = format!(
+        "{RES}form Names[T] {{\n  tag(t: T) -> Int\n}}\n\n\
+         form Looks[T] {{\n  consume finish(t: T) -> ()\n  look(t: T, n: Int) -> Int\n}}\n\n\
+         opaque type Two(n: Int) is Looks\n\n\
+         fn finish(t: Two) -> () {{\n  ()\n}}\n\n\
+         fn helper[T: Looks](x: T) -> Int {{\n  1\n}}\n\n\
+         fn look[V: Names](t: Two, v: V) -> Int {{\n  helper(t)\n}}\n\n\
+         fn tag[W](w: W) -> Int where Looks[Two] {{\n  1\n}}\n"
+    );
+    let found = diagnose_apart("asks-again", &[source]);
+    match &found[0] {
+        Ok(codes) => assert!(codes.iter().all(|code| code == "E0668"), "{codes:?}"),
+        Err(why) => panic!("{why}"),
+    }
+}
+
+// ---- Checking programs in a process of their own ----
+
+/// Names, for the child process, the directory of the programs to check.
+const APART: &str = "CRAG_RESOURCES_APART";
+
+/// How long the check of one program may take. It takes about a second in a
+/// debug build, so a program that reaches this has made the compiler hang.
+const ONE_PROGRAM: Duration = Duration::from_secs(60);
+
+/// The codes of the diagnostics of each program, in the order given, or why
+/// there are none: the compiler crashed on the program or did not end. The
+/// programs are checked one after the other in a child process, since a
+/// stack overflow ends the process it happens in; after one, a new child goes
+/// on with the program that follows. `name` is unique among the tests.
+fn diagnose_apart(name: &str, programs: &[String]) -> Vec<Result<Vec<String>, String>> {
+    common::watchdog(900, "the resource checks hung");
+    let dir = common::project(&format!("res-apart-{name}"), &[]);
+    for (at, source) in programs.iter().enumerate() {
+        std::fs::write(dir.join(format!("{at:04}.crag")), source).unwrap();
+    }
+    let mut results = Vec::new();
+    while results.len() < programs.len() {
+        let ended = check_in_child(&dir, results.len());
+        while let Ok(codes) = std::fs::read_to_string(codes_file(&dir, results.len())) {
+            results.push(Ok(codes.lines().map(str::to_owned).collect()));
+        }
+        if results.len() < programs.len() {
+            let stderr = std::fs::read_to_string(dir.join("stderr")).unwrap();
+            let why = match ended {
+                Some(status) => format!("the compiler crashed ({status}): {}", stderr.trim()),
+                None => format!("the compiler took longer than {ONE_PROGRAM:?}"),
+            };
+            results.push(Err(why));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    results
+}
+
+/// Where the child writes the codes of the program `at`, one per line.
+fn codes_file(dir: &Path, at: usize) -> PathBuf {
+    dir.join(format!("{at:04}.codes"))
+}
+
+/// Starts a child that checks the programs of `dir` from `first` on, and
+/// waits until it ends. Gives `None` if one program took too long, so that
+/// the child was stopped.
+fn check_in_child(dir: &Path, first: usize) -> Option<ExitStatus> {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "programs_checked_apart", "--nocapture"])
+        .env(APART, dir)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(dir.join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    let mut next = first;
+    let mut since = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        while codes_file(dir, next).exists() {
+            next += 1;
+            since = Instant::now();
+        }
+        if since.elapsed() > ONE_PROGRAM {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn programs_checked_apart() {
+    // The child's side of `diagnose_apart`, no test of its own: started
+    // without the variable, it has nothing to check. A program that an
+    // earlier child has started is not checked again.
+    let Some(dir) = std::env::var_os(APART) else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    for at in 0.. {
+        let Ok(source) = std::fs::read_to_string(dir.join(format!("{at:04}.crag"))) else {
+            return;
+        };
+        let started = dir.join(format!("{at:04}.started"));
+        if started.exists() {
+            continue;
+        }
+        std::fs::write(&started, "").unwrap();
+        let found = diagnose(&format!("apart-{at}"), &source);
+        // Renamed when complete, since the parent looks while it is written.
+        let written = dir.join(format!("{at:04}.writing"));
+        std::fs::write(&written, codes(&found).join("\n")).unwrap();
+        std::fs::rename(&written, codes_file(dir, at)).unwrap();
+    }
+}
+
 // ---- The must-refuse table (`tests/resources/`) ----
 
 /// The programs of one group of the table, by file name: each is written
@@ -1842,6 +1969,15 @@ fn table(group: &str) -> Vec<(String, String)> {
     }
     programs.sort();
     programs
+}
+
+/// What the check of each program of a group found, as `diagnose_apart`.
+fn check_table(group: &str, programs: &[(String, String)]) -> Vec<Result<Vec<String>, String>> {
+    let sources: Vec<_> = programs
+        .iter()
+        .map(|(_, program)| format!("{RES}{program}"))
+        .collect();
+    diagnose_apart(&format!("table-{group}"), &sources)
 }
 
 /// The leading comment of a table program: the rule that decides it.
@@ -1910,11 +2046,12 @@ fn every_refused_program_of_the_table_is_refused() {
     // codes reported are exactly the codes stated: a program refused by
     // another code, or by a code more, fails, since then it is refused
     // for a reason it does not cite. How often a code is reported is not
-    // compared. Every failing file is reported with the codes found.
+    // compared. Every failing file is reported with the codes found, or
+    // with how the compiler crashed on it.
     let programs = table("refused");
     assert!(!programs.is_empty());
     let mut failures = Vec::new();
-    for (name, program) in &programs {
+    for ((name, program), found) in programs.iter().zip(check_table("refused", &programs)) {
         let rule = rule(program);
         if let Some(why) = miscited(&rule) {
             failures.push(format!("{name}: {why}"));
@@ -1925,8 +2062,13 @@ fn every_refused_program_of_the_table_is_refused() {
             failures.push(format!("{name}: the leading comment states no code"));
             continue;
         }
-        let found = diagnose(&format!("table-refused-{name}"), &format!("{RES}{program}"));
-        let mut found = codes(&found);
+        let mut found = match found {
+            Ok(codes) => codes,
+            Err(why) => {
+                failures.push(format!("{name}: {why}, stated {stated:?}"));
+                continue;
+            }
+        };
         found.sort_unstable();
         found.dedup();
         if found.is_empty() {
@@ -1950,21 +2092,19 @@ fn every_accepted_program_of_the_table_checks_clean() {
     // its leading comment allows: it has no diagnostic at all. These are
     // the counterparts of the refused group, so that a rule is not met
     // by refusing too much. Every failing file is reported with the
-    // codes found.
+    // codes found, or with how the compiler crashed on it.
     let programs = table("accepted");
     assert!(!programs.is_empty());
     let mut failures = Vec::new();
-    for (name, program) in &programs {
+    for ((name, program), found) in programs.iter().zip(check_table("accepted", &programs)) {
         if let Some(why) = miscited(&rule(program)) {
             failures.push(format!("{name}: {why}"));
             continue;
         }
-        let found = diagnose(
-            &format!("table-accepted-{name}"),
-            &format!("{RES}{program}"),
-        );
-        if !found.is_empty() {
-            failures.push(format!("{name}: {:?}", codes(&found)));
+        match found {
+            Ok(codes) if codes.is_empty() => {}
+            Ok(codes) => failures.push(format!("{name}: {codes:?}")),
+            Err(why) => failures.push(format!("{name}: {why}")),
         }
     }
     assert!(

@@ -1,0 +1,17 @@
+// §23.2 rule 3: "Its module defines every function of its forms". The slot `look`
+// of `Looks` takes an Int beside the resource, and this `look` takes a Str.
+// [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T, n: Int) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look(t: Two, s: Str) -> Int {
+  1
+}

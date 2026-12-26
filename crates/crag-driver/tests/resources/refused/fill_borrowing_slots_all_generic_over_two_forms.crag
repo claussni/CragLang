@@ -1,0 +1,88 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
+// function doesn't serve as a type's function for a resource form if its own
+// requirements ask for that form of the type, neither directly (`look[U:
+// Looks]` for `Looks`) nor through another function of the type". Each of these
+// functions asks for both forms, so `Two` has none of them. The review found
+// that the time to check this program grew with every function by a factor; the
+// table gives a program a minute. [E0668]
+form P[T] {
+  consume endP(t: T) -> ()
+  pa(t: T) -> Int
+  pb(t: T) -> Int
+  pc(t: T) -> Int
+  pd(t: T) -> Int
+  pe(t: T) -> Int
+  pf(t: T) -> Int
+}
+
+form Q[T] {
+  consume endQ(t: T) -> ()
+  qa(t: T) -> Int
+  qb(t: T) -> Int
+  qc(t: T) -> Int
+  qd(t: T) -> Int
+  qe(t: T) -> Int
+  qf(t: T) -> Int
+}
+
+opaque type Two(n: Int) is { P, Q }
+
+fn endP(t: Two) -> () {
+  ()
+}
+
+fn endQ(t: Two) -> () {
+  ()
+}
+
+fn pa[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn pb[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn pc[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn pd[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn pe[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn pf[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn qa[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn qb[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn qc[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn qd[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn qe[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn qf[U: P](x: U) -> Int where Q[U] {
+  1
+}
+
+fn f(t: Two) -> Int {
+  t.pa() + t.qa()
+}

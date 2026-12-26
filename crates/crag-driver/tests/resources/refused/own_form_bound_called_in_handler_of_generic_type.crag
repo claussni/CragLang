@@ -1,0 +1,55 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
+// function doesn't serve as a type's function for a resource form if its own
+// requirements ask for that form of the type, neither directly (`look[U:
+// Looks]` for `Looks`) nor through another function of the type (E0668 at the
+// type)." `Two` has no `look`. `Box` has one for every T, and one more specific
+// for a T that fits `Looks` (§5.6.1: "A strictly larger requirement set beats a
+// smaller one"); that asks for `Looks` of U, another type than its own. The
+// handler of `Box` calls it. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T, n: Int) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look[U: Looks](x: U, n: Int) -> Int {
+  if n == 0 { 0 } else { x.look(n - 1) }
+}
+
+opaque type Box[T](mk: () -> T)
+  where T is Resource
+  is { Looks, Immediate } on Dispose abandon
+
+fn finish[T](b: Box[T]) -> () where T is Resource {
+  ()
+}
+
+fn look[T](b: Box[T], n: Int) -> Int where T is Resource {
+  1
+}
+
+fn look[U: Looks](b: Box[U], n: Int) -> Int {
+  ext u = b.mk()
+  let found = u.use { h -> h.look(n) }
+  u.finish()
+  found
+}
+
+fn abandon[U: Looks](x: U) -> () {
+  let found = x.look(3)
+  printLine("looked {found}")
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn f() -> () {
+  ext b = Box[Two](mk: two)
+  b.finish()
+}

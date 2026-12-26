@@ -1,0 +1,30 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
+// function doesn't serve as a type's function for a resource form if its own
+// requirements ask for that form of the type, neither directly (`look[U:
+// Looks]` for `Looks`) nor through another function of the type (E0668 at the
+// type)." Both types name `Looks` and have a `finish` of their own, and neither
+// has a `look`. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+opaque type Six(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn finish(s: Six) -> () {
+  ()
+}
+
+fn look[U: Looks](x: U) -> Int {
+  1
+}
+
+fn f(t: Two, s: Six) -> Int {
+  t.look() + s.look()
+}

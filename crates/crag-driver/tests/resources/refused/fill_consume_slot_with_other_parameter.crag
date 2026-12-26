@@ -1,0 +1,12 @@
+// §23.2 rule 3: "Its module defines every function of its forms". The slot
+// `finish` of `Ending` takes an Int beside the resource, and this `finish` takes
+// a Str. [E0668]
+form Ending[T] {
+  consume finish(t: T, n: Int) -> ()
+}
+
+opaque type Two(n: Int) is Ending
+
+fn finish(t: Two, s: Str) -> () {
+  ()
+}

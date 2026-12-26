@@ -1,0 +1,37 @@
+// §23.2 rule 3: "Its module defines every function of its forms". Ruling 39: "a
+// function doesn't serve as a type's function for a resource form if its own
+// requirements ask for that form of the type, neither directly (`look[U:
+// Looks]` for `Looks`) nor through another function of the type (E0668 at the
+// type)." `Two` has no `look`. The `look` of `Box[U]` asks for `Looks` of U,
+// another type than its own, so `Box` has its functions. `f` calls it. [E0668]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T, n: Int) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look[U: Looks](x: U, n: Int) -> Int {
+  if n == 0 { 0 } else { x.look(n - 1) }
+}
+
+opaque type Box[T: Looks](mk: () -> T) is Looks
+
+fn finish[U: Looks](b: Box[U]) -> () {
+  ()
+}
+
+fn look[U: Looks](b: Box[U], n: Int) -> Int {
+  ext u = b.mk()
+  let found = u.use { h -> h.look(n) }
+  u.finish()
+  found
+}
+
+fn f(b: Box[Two]) -> Int {
+  b.look(3)
+}
