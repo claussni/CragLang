@@ -1,0 +1,21 @@
+// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's own
+// functions, or by the same slot of a generic caller." `look` asks for `Closable`
+// of `Two`, which its own `close` fills. The `close` that `peek` has from
+// `Shuts[Two]` is a slot of another form and no candidate.
+form Shuts[T] {
+  consume close(t: T) -> () | CloseError
+}
+
+opaque type Two(n: Int) is { Closable, Shuts }
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn look[T: Closable](x: T) -> Int {
+  1
+}
+
+fn peek[V](v: V, x: Two) -> Int where Shuts[Two] {
+  look(x)
+}

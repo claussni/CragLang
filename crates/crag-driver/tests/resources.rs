@@ -1902,6 +1902,8 @@ fn check_in_child(dir: &Path, first: usize) -> Option<ExitStatus> {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "programs_checked_apart", "--nocapture"])
         .env(APART, dir)
+        // What a crash leaves behind goes with `dir`.
+        .env("TMPDIR", dir)
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(dir.join("stderr")).unwrap())
         .spawn()
