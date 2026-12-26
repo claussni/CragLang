@@ -1,0 +1,12 @@
+// §23.1 item 2: "As a type argument only Ext[T], function types and other
+// resource types take one. A type parameter stands for value types only, unless
+// it is required to be a resource". `Turn` relates two types (§4.1). It is asked
+// of V, as ruling 42 has it, and its B, which nothing requires to be a resource,
+// is given `Res`. [E0676]
+form Turn[A, B] {
+  turn(a: A) -> B
+}
+
+fn measure[V](v: V) -> Int where Turn[V, Res] {
+  1
+}

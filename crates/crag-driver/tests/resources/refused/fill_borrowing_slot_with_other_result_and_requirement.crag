@@ -1,7 +1,7 @@
 // §23.2 rule 3: "Its module defines every function of its forms". The slot `look`
 // of `Looks` gives an Int and the only `look` for `Two` gives a Str, so `Two` has
 // no function for it, whatever `V: Names` comes to. That bound is met by `tag`,
-// which asks for `Looks` of `Two` again. [E0668]
+// which has a requirement of its own. [E0668]
 form Names[T] {
   tag(t: T) -> Int
 }
@@ -21,6 +21,6 @@ fn look[V: Names](t: Two, v: V) -> Str {
   "wrong result"
 }
 
-fn tag[W](w: W) -> Int where Looks[Two] {
+fn tag[W](w: W) -> Int where Show[W] {
   1
 }

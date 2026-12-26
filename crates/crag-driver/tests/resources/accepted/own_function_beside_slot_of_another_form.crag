@@ -1,7 +1,8 @@
 // §23.3.4 rule 7: "The slots of a resource form are filled only by the type's own
 // functions, or by the same slot of a generic caller." `look` asks for `Closable`
-// of `Two`, which its own `close` fills. The `close` that `peek` has from
-// `Shuts[Two]` is a slot of another form and no candidate.
+// of `Two`, which its own `close` fills. The `close` that `peek` has from its
+// bound `Shuts` is a slot of another form and no candidate, also where the T of
+// `peek` is `Two`.
 form Shuts[T] {
   consume close(t: T) -> () | CloseError
 }
@@ -16,6 +17,10 @@ fn look[T: Closable](x: T) -> Int {
   1
 }
 
-fn peek[V](v: V, x: Two) -> Int where Shuts[Two] {
+fn peek[T: Shuts](v: T, x: Two) -> Int {
   look(x)
+}
+
+fn both(x: Two) -> Int {
+  peek(x, x)
 }

@@ -1318,86 +1318,6 @@ fn use_with_a_named_closure_runs_the_closure_on_the_value() {
 // review", `docs/agents/decisions.md`); E0680 is that of "Diagnostic
 // codes of Chapter 23: ruling 14" there ----
 
-/// The module `demo.lib` of the fourth review's programs: the shared
-/// resource type, exported.
-const LIB: &str = r#"import std.io
-import std.resource
-
-pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes
-
-pub fn fresh() -> Res {
-  Res(n: 1)
-}
-
-pub fn read(r: Res) -> Int {
-  r.n
-}
-
-pub fn close(r: Res) -> () | CloseError {
-  printLine("closing")
-  ()
-}
-
-fn abandonRes(r: Res) -> () {
-  printLine("abandoned")
-}
-"#;
-
-#[test]
-fn an_ordinary_form_asked_of_the_resource_type_itself_is_e0676() {
-    // §23.3.3 rule 1: "A borrow cannot be stored in a data structure or a
-    // ref, returned, or captured by a closure that escapes". Ruling 13:
-    // "An ordinary form (one that is no resource form) is not asked of a
-    // type that holds a resource type: neither through a type parameter
-    // (ruling 11) nor written out in a bound or `where` clause (`where
-    // Keeper[Res]`, `Keeper[List[Res]]`). It is E0676. So no function
-    // that fills a slot of an ordinary form receives a resource." Here
-    // `hold` names no type parameter in its `where` clause, so ruling 11
-    // does not reach it; the caller's generic `keep` fills the slot and
-    // stores the borrow, which `main` reads after the release.
-    let lib = format!(
-        "{LIB}\npub form Keeper[T] {{\n  keep(x: T) -> List[T]\n}}\n\n\
-         pub fn hold[V](v: V, x: Res) -> List[Res] where Keeper[Res] {{\n  x.keep()\n}}\n"
-    );
-    let app = "import std.io\nimport std.resource\nimport demo.lib\n\n\
-               fn keep[U](x: U) -> List[U] {\n  [x]\n}\n\n\
-               fn main() {\n  ext r = fresh()\n  let kept = r.use { h -> hold(1, h) }\n  \
-               let done = r.close()\n  for k in kept {\n    \
-               printLine(\"read after close: {read(k)}\")\n  }\n}\n";
-    let found = diagnose_modules("ordinary-keeper", &[("lib.crag", &lib), ("app.crag", app)]);
-    refused_with_exactly("ordinary-keeper", &found, &["E0676"]);
-}
-
-#[test]
-fn an_ordinary_form_whose_slot_the_consume_function_would_fill_is_e0676() {
-    // §23.3.3 rule 2: "A borrow cannot be released. Calling a consume
-    // function on one is a compile error." Ruling 13: "An ordinary form
-    // (one that is no resource form) is not asked of a type that holds a
-    // resource type: neither through a type parameter (ruling 11) nor
-    // written out in a bound or `where` clause … It is E0676." `Shut`
-    // has no consume function (§23.2 rule 1), and its slot `close` would
-    // be filled by the consume function of `Res`: `shut` would release
-    // the borrow and `main` release the resource a second time. Ruling
-    // 14 refuses that filling too ("A consume function of a type fills
-    // only a consume slot", E0680); the rulings do not say whether a
-    // bound that ruling 13 refuses is still fitted, so E0680 beside the
-    // E0676 is taken.
-    let shut = "import std.resource\nimport demo.lib.Res\n\n\
-                pub form Shut[T] {\n  close(x: T) -> () | CloseError\n}\n\n\
-                pub fn shut[V](v: V, x: Res) -> () | CloseError where Shut[Res] {\n  x.close()\n}\n";
-    let app = "import std.io\nimport std.resource\nimport demo.lib\nimport demo.shut\n\n\
-               fn main() {\n  ext r = fresh()\n  let first = r.use { h -> shut(1, h) }\n  \
-               let done = r.close()\n}\n";
-    let found = diagnose_modules(
-        "ordinary-shut",
-        &[("lib.crag", LIB), ("shut.crag", shut), ("app.crag", app)],
-    );
-    assert!(codes(&found).contains(&"E0676"), "{found:?}");
-    for code in codes(&found) {
-        assert!(["E0676", "E0680"].contains(&code), "{found:?}");
-    }
-}
-
 #[test]
 fn a_consume_function_fills_no_borrowing_slot() {
     // §23.2 rule 7: "Every other function of a resource form borrows
@@ -1878,7 +1798,8 @@ fn a_direct_call_and_one_through_the_form_choose_the_same_function() {
     // names it", and "A generic function never serves in place of one of them,
     // but one of them can call it" (ruling 47). §5.6.1: "A concrete type beats a
     // type parameter." So the function of the type runs, also where a generic
-    // one asks for the marker, for the form itself or for another form.
+    // one asks for the marker, for the form itself or for another form, and the
+    // one for `Box[Int]` runs before the one for every `Box`.
     let app = r#"import std.io
 
 form P[T] {
@@ -1911,9 +1832,11 @@ opaque type Box[T](n: Int) is P
 
 fn endP[T](b: Box[T]) -> () { printLine("own endP of a box") }
 fn pa[T](b: Box[T]) -> Str { "own pa of a box" }
+fn pa(b: Box[Int]) -> Str { "own pa of a box of Int" }
 
 fn two() -> Two { Two(n: 2) }
 fn boxed() -> Box[Str] { Box(n: 2) }
+fn boxedInt() -> Box[Int] { Box(n: 2) }
 
 fn peek[T: P](x: T) -> Str { x.pa() }
 fn peekQ[T: Q](x: T) -> Str { x.qa() }
@@ -1934,8 +1857,14 @@ fn main() -> () {
   hold(two)
   ext b = boxed()
   printLine("direct {b.use { h -> h.pa() }}")
+  printLine("form {b.use { h -> peek(h) }}")
   b.endP()
   hold(boxed)
+  ext i = boxedInt()
+  printLine("direct {i.use { h -> h.pa() }}")
+  printLine("form {i.use { h -> peek(h) }}")
+  i.endP()
+  hold(boxedInt)
 }
 "#;
     let pa = "own pa, generic pa with 3";
@@ -1952,8 +1881,14 @@ fn main() -> () {
             &format!("form {pa}"),
             "own endP",
             "direct own pa of a box",
+            "form own pa of a box",
             "own endP of a box",
             "form own pa of a box",
+            "own endP of a box",
+            "direct own pa of a box of Int",
+            "form own pa of a box of Int",
+            "own endP of a box",
+            "form own pa of a box of Int",
             "own endP of a box",
         ],
     );
@@ -2005,37 +1940,153 @@ fn main() -> () {
 #[test]
 fn a_requirement_that_asks_for_the_form_again_ends() {
     // §23.2 rule 3: "Its module defines every function of its forms", and each
-    // names the type in its first parameter (ruling 47). In the first program
-    // the `look` of `Two` asks for `Names` of an Int, and the `tag` that serves
-    // it asks for `Looks` of `Two` again. In the second the functions of `Box`
-    // ask for `Key` of a list, and the `key` for lists asks for `Looks` of `Box`.
-    // Nothing says whether a function whose requirements come back to the type
-    // through an ordinary form is one of the form's. So the programs are
-    // accepted or refused with E0668, but they are checked: the compiler
+    // names the type in its first parameter (ruling 47). For `Two` the slot `pa`
+    // gives the U of `pa` the type `Two`, for which it asks for `Q`; the `qa` of
+    // `Two` asks for `P` of `Two` in the same way. Nothing says whether functions
+    // whose requirements come back to the type are those of the form. So the
+    // program is accepted or refused with E0668, but it is checked: the compiler
     // neither crashes nor hangs.
-    let named = format!(
-        "{RES}form Names[T] {{\n  tag(t: T) -> Int\n}}\n\n\
-         form Looks[T] {{\n  consume finish(t: T) -> ()\n  look(t: T, n: Int) -> Int\n}}\n\n\
-         opaque type Two(n: Int) is Looks\n\n\
-         fn finish(t: Two) -> () {{\n  ()\n}}\n\n\
-         fn helper[T: Looks](x: T) -> Int {{\n  1\n}}\n\n\
-         fn look[V: Names](t: Two, v: V) -> Int {{\n  helper(t)\n}}\n\n\
-         fn tag[W](w: W) -> Int where Looks[Two] {{\n  1\n}}\n"
+    let source = format!(
+        "{RES}form P[T] {{\n  consume endP(t: T) -> ()\n  pa(a: T, b: T) -> Int\n}}\n\n\
+         form Q[T] {{\n  consume endQ(t: T) -> ()\n  qa(a: T, b: T) -> Int\n}}\n\n\
+         opaque type Two(n: Int) is {{ P, Q }}\n\n\
+         fn endP(t: Two) -> () {{\n  ()\n}}\n\n\
+         fn endQ(t: Two) -> () {{\n  ()\n}}\n\n\
+         fn pa[U: Q](a: Two, b: U) -> Int {{\n  a.n\n}}\n\n\
+         fn qa[U: P](a: Two, b: U) -> Int {{\n  a.n\n}}\n"
     );
-    let listed = format!(
-        "{RES}form Key[T] {{\n  key(x: T) -> Int\n}}\n\n{LOOKS}\
-         opaque type Box[T](n: Int) is Looks where Key[List[T]]\n\n\
-         fn finish[T](b: Box[T]) -> () where Key[List[T]] {{\n  ()\n}}\n\n\
-         fn look[T](b: Box[T]) -> Int where Key[List[T]] {{\n  b.n\n}}\n\n\
-         fn key(n: Int) -> Int {{\n  n\n}}\n\n\
-         fn key[U](xs: List[U]) -> Int where Looks[Box[U]] {{\n  1\n}}\n"
-    );
-    for found in diagnose_apart("asks-again", &[named, listed]) {
+    for found in diagnose_apart("asks-again", &[source]) {
         match found {
             Ok(codes) => assert!(codes.iter().all(|code| code == "E0668"), "{codes:?}"),
             Err(why) => panic!("{why}"),
         }
     }
+}
+
+// ---- What a `where` clause requires, it requires of a type parameter
+// (ruling 42; E0525, "Diagnostic code of ruling 42" in
+// `docs/agents/decisions.md`) ----
+
+/// What the declarations of the two tests below name. Every type has the
+/// functions of the forms, so that no requirement fails for want of one.
+const FORMS: &str = r#"form Looks[T] {
+  look(t: T) -> Int
+}
+
+form Turn[A, B] {
+  turn(a: A) -> B
+}
+
+type Two(n: Int)
+
+type Box[T](x: T)
+
+fn look[T](t: T) -> Int { 1 }
+
+fn turn[T](t: T) -> Int { 1 }
+
+"#;
+
+/// Checks each declaration after `FORMS`, in a process of its own, and asserts
+/// that its codes, each once, are exactly `expected`.
+fn declarations_give(name: &str, declarations: &[&str], expected: &[&str]) {
+    let sources: Vec<String> = declarations
+        .iter()
+        .map(|declaration| format!("{FORMS}{declaration}\n"))
+        .collect();
+    let mut wrong = Vec::new();
+    for (declaration, found) in declarations.iter().zip(diagnose_apart(name, &sources)) {
+        match found {
+            Ok(mut codes) => {
+                codes.sort_unstable();
+                codes.dedup();
+                if codes != expected {
+                    wrong.push(format!("{declaration}\n  gives {codes:?}"));
+                }
+            }
+            Err(why) => wrong.push(format!("{declaration}\n  {why}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} declarations, expected {expected:?}:\n{}",
+        wrong.len(),
+        declarations.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_requirement_on_a_specific_type_is_e0525() {
+    // Ruling 42: "a requirement names a type parameter of the declaration, never
+    // a specific type." For a form this is its first type; §4.2: "A `where`
+    // clause can require a type parameter to carry markers that describe types".
+    // A type built from a parameter, as `Box[U]`, is no parameter either.
+    let declarations = [
+        // Functions, generic or not.
+        "fn f[U](x: U) -> Int where Looks[Two] { 1 }",
+        "fn f(x: Two) -> Int where Looks[Two] { 1 }",
+        "fn f[U](x: U) -> Int where Looks[Int] { 1 }",
+        "fn f[U](x: Box[U]) -> Int where Looks[Box[U]] { 1 }",
+        "fn f[U](x: List[U]) -> Int where Looks[List[U]] { 1 }",
+        "fn f[U](x: U) -> Int where Looks[Two | U] { 1 }",
+        "fn f[U](x: U) -> Int where Looks[(a: U)] { 1 }",
+        "fn f[U](x: U) -> Int where Looks[(U) -> Int] { 1 }",
+        "fn f[U](x: U) -> Int where Turn[Int, U] { 1 }",
+        "fn f[U](x: U) -> Int where Looks[U], Looks[Two] { 1 }",
+        // Types.
+        "type W[U](x: U) where Looks[Two]",
+        "type W(x: Two) where Looks[Two]",
+        "type W[U](x: U) where Looks[List[U]]",
+        "type W[U](x: U) where Turn[Int, U]",
+        // Forms, one of which asks for itself without an end.
+        "form W[U] where Looks[Two] {\n  w(u: U) -> Int\n}",
+        "form W[U] where Looks[Two] {}",
+        "form W[U] where Looks[List[U]] {\n  w(u: U) -> Int\n}",
+        "form W[U] where Turn[Int, U] {\n  w(u: U) -> Int\n}",
+        "form P[T] where P[List[T]] {\n  pa(t: T) -> Int\n}",
+        "form P[T] where P[List[T]] {\n  pa(t: T) -> Int\n}\n\n\
+         fn f[T: P](x: T) -> Int { x.pa() }",
+        // Markers, whose subject is what stands before `is`.
+        "fn f[U](x: U) -> Int where Two is Solid { 1 }",
+        "fn f(x: Two) -> Int where Two is Solid { 1 }",
+        "fn f[U](x: U) -> Int where Two is not Secret { 1 }",
+        "fn f[U](x: U) -> Int where Two is { Solid, not Secret } { 1 }",
+        "fn f[U](x: U) -> Int where Int is Solid { 1 }",
+        "fn f[U](x: U) -> Int where List[U] is Solid { 1 }",
+        "type W[U](x: U) where Two is Solid",
+        "type W[U](x: U) where Two is { Solid, not Secret }",
+        "type W[U](x: U) where List[U] is Solid",
+        "form W[U] where Two is Solid {\n  w(u: U) -> Int\n}",
+        "form W[U] where List[U] is Solid {}",
+    ];
+    declarations_give("specific-type", &declarations, &["E0525"]);
+}
+
+#[test]
+fn a_requirement_on_a_type_parameter_is_allowed() {
+    // Ruling 42: "a requirement names a type parameter of the declaration".
+    // §4.4: "Requirements that span several type parameters go in a `where`
+    // clause"; only the first type of the form is the one it is asked of, so the
+    // others may be any type. §4.2: a bound in brackets is that of its parameter.
+    // §3.10: value conditions, which ask nothing of a type parameter, stay.
+    let declarations = [
+        "fn f[U](x: U) -> Int where Looks[U] { 1 }",
+        "fn f[U](x: U) -> Int where Turn[U, Int] { 1 }",
+        "fn f[U](x: U) -> Int where Turn[U, Two] { 1 }",
+        "fn f[U](x: U) -> Int where Turn[U, List[U]] { 1 }",
+        "fn f[U, V](x: U, y: V) -> Int where Turn[U, V], Looks[V] { 1 }",
+        "fn f[U: Turn[Int]](x: U) -> Int { 1 }",
+        "fn f[U](x: U) -> Int where U is { Solid, not Secret } { 1 }",
+        "type W[U](x: U) where Looks[U]",
+        "type W[U](x: U) where Turn[U, List[U]]",
+        "type W[U](x: U) where U is Solid",
+        "form W[U] where Looks[U] {\n  w(u: U) -> Int\n}",
+        "form W[U] where Turn[U, List[U]] {}",
+        "form W[U] where U is Solid {}",
+        "type W(x: Int | Two) where x is Two",
+    ];
+    declarations_give("type-parameter", &declarations, &[]);
 }
 
 // ---- A function that returns less than the form says (ruling 48) ----
@@ -2642,10 +2693,10 @@ fn of_chapter_23(code: &str) -> bool {
 /// value of another type than the one expected (E0301), a call no
 /// function takes (E0303), a marker requirement that is not met (E0507),
 /// an effect where it is forbidden (E0601), a binding that escapes
-/// (E0603), a type that must be Solid (E0607) and a module-level binding
-/// that is not Solid (E0608).
-const OTHER_CODES: [&str; 7] = [
-    "E0301", "E0303", "E0507", "E0601", "E0603", "E0607", "E0608",
+/// (E0603), a type that must be Solid (E0607), a module-level binding
+/// that is not Solid (E0608) and a requirement on a specific type (E0525).
+const OTHER_CODES: [&str; 8] = [
+    "E0301", "E0303", "E0507", "E0525", "E0601", "E0603", "E0607", "E0608",
 ];
 
 /// Why a table program does not cite its rule as the table asks, if so.

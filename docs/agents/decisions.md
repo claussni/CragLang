@@ -1691,3 +1691,17 @@ Format:
 - Known gaps, older than these steps: two functions of a type for one slot,
   one of which calls through its own form, give E0311 at the call.
 - By: the session, applying rulings 42 and 45 of the maintainer early
+
+## 2026-12-26: Diagnostic code of ruling 42
+- Context: ruling 42, applied before the move; §4.2, §4.4. The tests in
+  `crates/crag-driver/tests/resources.rs` assert the code.
+- Decision: E0525, a requirement on a specific type: a `where` clause that asks
+  a form of a first type, or a marker of a subject, that is no type parameter
+  of the declaration. The same code for functions, types and forms, and no
+  other code beside it.
+- Alternatives: E0508 (rejected: its rule is that the entry names no form, and
+  `Looks[Two]` names one); E0518, the first number after E0517 (rejected: the
+  plan `declarations` names E0518 to E0524 for its rules); E0212 and E0515,
+  which a marker of a specific type gives today (rejected: a type stands there
+  and `Solid` stands in a requirement, so neither rule is broken).
+- By: test-author, 2026-12-26

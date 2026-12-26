@@ -1,0 +1,10 @@
+// Ruling 42: "a requirement names a type parameter of the declaration, never a
+// specific type." `Closable` is a resource form, which `Res` names, and the
+// `where` clause asks it of `Res` all the same. [E0525]
+fn look[T: Closable](x: T) -> Int {
+  1
+}
+
+fn peek[V](v: V, x: Res) -> Int where Closable[Res] {
+  look(x)
+}
