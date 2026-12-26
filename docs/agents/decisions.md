@@ -1657,7 +1657,7 @@ Format:
      of the type. It brings the function no slots and asks for none to be
      filled, so filling a slot never comes back to a type this way, and no
      limit is needed. In the body, the type's own functions stand for the
-     slots, visible there or not (`generic::answered`).
+     slots, visible there or not (`generic::declared_functions`).
   4. So such a function must require itself what the type's functions
      require: `fn peek[U](b: Box[U]) where Looks[Box[U]]` can't call a
      `look[T: Key](b: Box[T])` without `U: Key` (E0502). It was accepted

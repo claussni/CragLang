@@ -935,23 +935,26 @@ pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<S
     slots
 }
 
-/// The functions that stand for a slot in the body of `item` where a bound
-/// brings none (`FormBound::of_declared`): those of the declared type, each
-/// once, visible there or not.
-pub(crate) fn answered<'db>(
+/// What a name may call in the body of `item` beside `named`, which it
+/// refers to there: the functions that stand for those of its slots that a
+/// bound asks of a declared type (`FormBound::of_declared`), visible there
+/// or not, each once.
+pub(crate) fn declared_functions<'db>(
     db: &'db dyn Db,
     program: Program,
     item: ItemId<'db>,
-    slot: ItemId<'db>,
+    named: &[ItemId<'db>],
 ) -> Vec<ItemId<'db>> {
-    let asks = |b: &&FormBound<'db>| {
-        b.of_declared(db, program) && form_def(db, program, b.form).slots.contains(&slot)
-    };
-    let forms = bounds(db, program, item).forms.iter().filter(asks);
     let mut found = Vec::new();
-    for own in forms.flat_map(|b| own_functions(db, program, b, slot)) {
-        if !found.contains(&own) {
-            found.push(own);
+    let forms = bounds(db, program, item).forms.iter();
+    for bound in forms.filter(|b| b.of_declared(db, program)) {
+        let slots = &form_def(db, program, bound.form).slots;
+        for &slot in slots.iter().filter(|s| named.contains(s)) {
+            for own in own_functions(db, program, bound, slot) {
+                if !named.contains(&own) && !found.contains(&own) {
+                    found.push(own);
+                }
+            }
         }
     }
     found

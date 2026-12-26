@@ -53,8 +53,8 @@ use crate::def::{
 use crate::effect::{EffectSet, Inferred, Walker};
 use crate::escape::{EscapeLevel, EscapeWalker, Escapes};
 use crate::generic::{
-    CallSite, Filling, FitError, Slot, answered, bind, check_markers, function_at, instantiate,
-    mentions, slots, type_param_names,
+    CallSite, Filling, FitError, Slot, bind, check_markers, declared_functions, function_at,
+    instantiate, mentions, slots, type_param_names,
 };
 use crate::group::{
     GroupMember, error_type, function_effects, group_of, param_escapes, result_type,

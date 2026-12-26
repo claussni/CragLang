@@ -587,10 +587,9 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// the form's function, or the functions that stand for them.
     pub(super) fn candidates(&self, functions: &[ItemId<'db>]) -> Vec<Candidate<'db>> {
         let db = self.db;
-        let slot = |f: &&ItemId<'db>| *f.kind(db) == ItemKind::Slot;
-        let caller = |&f: &ItemId<'db>| Some(answered(db, self.program, self.generic?, f));
-        let own = functions.iter().filter(slot).filter_map(caller).flatten();
-        let own = own.filter(|f| !functions.contains(f));
+        let own = self.generic.map_or_else(Vec::new, |item| {
+            declared_functions(db, self.program, item, functions)
+        });
         let mut candidates = Vec::new();
         for function in functions.iter().copied().chain(own) {
             if *function.kind(db) == ItemKind::Slot {
