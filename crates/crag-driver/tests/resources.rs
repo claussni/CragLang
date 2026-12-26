@@ -42,6 +42,10 @@ use std::time::{Duration, Instant};
 
 use crag_driver::{Project, Repl, Scratch, check};
 
+/// The test process ends if the tests take longer than this together. They take
+/// minutes, and several times as long beside other builds.
+const WATCHDOG_SECS: u64 = 1800;
+
 const MANIFEST: &str = "package demo 0.1\nruntime 0.0\n";
 
 /// The resource type the programs share (§23.2, the shape of the `File`
@@ -90,7 +94,7 @@ fn diagnose(name: &str, source: &str) -> Vec<(String, String)> {
 /// The codes and messages of the diagnostics of the project `demo` with
 /// the module files given: `lib.crag` is the module `demo.lib`.
 fn diagnose_modules(name: &str, modules: &[(&str, &str)]) -> Vec<(String, String)> {
-    common::watchdog(900, "the resource checks hung");
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let mut files = vec![("package.crag", MANIFEST)];
     files.extend_from_slice(modules);
     let dir = common::project(&format!("res-{name}"), &files);
@@ -155,7 +159,7 @@ fn run(name: &str, body: &str) -> Output {
 /// `crag run` on the project `demo` with the module files given, `app.crag`
 /// with its `main` among them, and the variables of `set` set to 1.
 fn run_modules(name: &str, modules: &[(&str, &str)], set: &[&str]) -> Output {
-    common::watchdog(900, "the resource checks hung");
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let manifest = format!("{MANIFEST}main demo.app\n");
     let mut files = vec![("package.crag", manifest.as_str())];
     files.extend_from_slice(modules);
@@ -172,8 +176,14 @@ fn run_modules(name: &str, modules: &[(&str, &str)], set: &[&str]) -> Output {
 }
 
 /// What goes wrong when the project runs in both tiers, each with torture and
-/// without: every run should succeed and print the lines of `expected`.
-fn wrong_runs(name: &str, modules: &[(&str, &str)], expected: &[String]) -> Vec<String> {
+/// without: every run should succeed and print the lines of `expected`, in this
+/// order or, with `sorted`, in any.
+fn wrong_runs(
+    name: &str,
+    modules: &[(&str, &str)],
+    expected: &[String],
+    sorted: bool,
+) -> Vec<String> {
     let modes: [&[&str]; 4] = [
         &[],
         &["CRAG_TORTURE"],
@@ -184,7 +194,11 @@ fn wrong_runs(name: &str, modules: &[(&str, &str)], expected: &[String]) -> Vec<
     for set in modes {
         let output = run_modules(name, modules, set);
         let found = stdout(&output);
-        if !output.status.success() || !found.lines().eq(expected) {
+        let mut lines: Vec<&str> = found.lines().collect();
+        if sorted {
+            lines.sort_unstable();
+        }
+        if !output.status.success() || lines != expected {
             wrong.push(format!(
                 "{name} {set:?}: {}\n  expected {expected:?}\n  found    {}",
                 output.status,
@@ -198,7 +212,7 @@ fn wrong_runs(name: &str, modules: &[(&str, &str)], expected: &[String]) -> Vec<
 /// Asserts that the project prints `expected` in all four modes.
 fn prints(name: &str, modules: &[(&str, &str)], expected: &[&str]) {
     let expected: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
-    let wrong = wrong_runs(name, modules, &expected);
+    let wrong = wrong_runs(name, modules, &expected, false);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1467,7 +1481,7 @@ fn a_handler_that_names_the_binding_ends_before_the_release() {
 /// For programs the compiler may not come back from: a check inside the
 /// test process would take every other test of this file with it.
 fn build_within(name: &str, source: &str, secs: u64) -> Option<String> {
-    common::watchdog(900, "the resource checks hung");
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let dir = common::project(
         &format!("res-build-{name}"),
         &[("package.crag", MANIFEST), ("app.crag", source)],
@@ -1651,7 +1665,7 @@ fn a_resource_binding_at_the_prompt_is_accepted_without_a_release() {
     // binding is accepted at the prompt without a release. Using it in a
     // later input needs a follow-up plan and spec answers", so no later
     // input uses `r` here.
-    common::watchdog(900, "the resource checks hung");
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let module = "import std.resource\n\n\
                   pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
                   pub fn fresh() -> Res {\n  Res(n: 1)\n}\n\n\
@@ -1681,7 +1695,7 @@ fn a_function_defined_at_the_prompt_must_release_its_resource() {
     // path out of the binding's scope, exactly one consume function of
     // the form has run". §23.7: "A resource not released on some path.
     // The message … lists the consume functions that would end it."
-    common::watchdog(900, "the resource checks hung");
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let module = "import std.resource\n\n\
                   pub opaque type Res(n: Int) is { Closable, Immediate } on Dispose abandonRes\n\n\
                   pub fn fresh() -> Res {\n  Res(n: 1)\n}\n\n\
@@ -2024,6 +2038,439 @@ fn a_requirement_that_asks_for_the_form_again_ends() {
     }
 }
 
+// ---- A function that returns less than the form says (ruling 48) ----
+
+/// A function that gives `narrow` where the form says `wide`.
+struct Narrower {
+    name: &'static str,
+    wide: &'static str,
+    narrow: &'static str,
+    /// What the function gives for the `t` it takes, whose `n` is 1.
+    value: &'static str,
+    /// Makes a text of a `v` of the type `narrow`.
+    direct: &'static str,
+    /// Makes a text of a `w` of the type `wide`.
+    shown: &'static str,
+    /// The two texts.
+    prints: [&'static str; 2],
+}
+
+/// Where no other sentence is quoted, "every member of a union `S` fits some
+/// member of `T`" (§3.13.3).
+const NARROWER: [Narrower; 13] = [
+    Narrower {
+        name: "Nothing",
+        wide: "() | Bad",
+        narrow: "()",
+        value: r#"()"#,
+        direct: r#"if v == () { "unit" } else { "no unit" }"#,
+        shown: r#"case w {
+    Bad(n:) -> "bad {n}"
+    _ -> "unit"
+  }"#,
+        prints: ["unit", "unit"],
+    },
+    Narrower {
+        name: "Number",
+        wide: "Int | Str",
+        narrow: "Int",
+        value: r#"t.n + 40"#,
+        direct: r#""{v + 1}""#,
+        shown: r#"case w {
+    n: Int -> "int {n}"
+    s: Str -> "str {s}"
+  }"#,
+        prints: ["42", "int 41"],
+    },
+    Narrower {
+        name: "Text",
+        wide: "Int | Str",
+        narrow: "Str",
+        value: r#""the text number {t.n}""#,
+        direct: r#""{v}, {v.byteCount()} bytes""#,
+        shown: r#"case w {
+    n: Int -> "int {n}"
+    s: Str -> "str {s}"
+  }"#,
+        prints: ["the text number 1, 17 bytes", "str the text number 1"],
+    },
+    Narrower {
+        name: "Fewer",
+        wide: "Int | Str | Bad",
+        narrow: "Int | Str",
+        value: r#"if t.n > 0 { "the text number {t.n}" } else { t.n }"#,
+        direct: r#"if v is Str { v } else { "no text" }"#,
+        shown: r#"case w {
+    n: Int -> "int {n}"
+    s: Str -> "str {s}"
+    Bad(n:) -> "bad {n}"
+  }"#,
+        prints: ["the text number 1", "str the text number 1"],
+    },
+    Narrower {
+        name: "Maybe",
+        wide: "Option[Int]",
+        narrow: "Int",
+        value: r#"t.n + 40"#,
+        direct: r#""{v + 1}""#,
+        shown: r#"case w {
+    n: Int -> "int {n}"
+    Empty -> "empty"
+  }"#,
+        prints: ["42", "int 41"],
+    },
+    // §3.13.3: "`S` spreads `T`, directly or through a chain of parents".
+    Narrower {
+        name: "Child",
+        wide: "Animal",
+        narrow: "Dog",
+        value: r#"Dog(name: "dog number {t.n}", age: 7)"#,
+        direct: r#""{v.name}, {v.age}""#,
+        shown: r#"case w {
+    Dog(name:, age:) -> "Dog {name}, {age}"
+    a: Animal -> "Animal {a.name}"
+  }"#,
+        prints: ["dog number 1, 7", "Dog dog number 1, 7"],
+    },
+    Narrower {
+        name: "ChildInUnion",
+        wide: "Animal | Int",
+        narrow: "Dog",
+        value: r#"Dog(name: "dog number {t.n}", age: 7)"#,
+        direct: r#""{v.name}, {v.age}""#,
+        shown: r#"case w {
+    Dog(name:, age:) -> "Dog {name}, {age}"
+    a: Animal -> "Animal {a.name}"
+    n: Int -> "int {n}"
+  }"#,
+        prints: ["dog number 1, 7", "Dog dog number 1, 7"],
+    },
+    Narrower {
+        name: "Record",
+        wide: "Pair | Int",
+        narrow: "Pair",
+        value: r#"Pair(x: t.n, s: "the part {t.n}")"#,
+        direct: r#""{v.x}, {v.s}""#,
+        shown: r#"case w {
+    Pair(x:, s:) -> "Pair {x}, {s}"
+    n: Int -> "int {n}"
+  }"#,
+        prints: ["1, the part 1", "Pair 1, the part 1"],
+    },
+    // §3.13.3: "both are records with the same fields and each field of
+    // `S` fits the one of `T`".
+    Narrower {
+        name: "Field",
+        wide: "(x: Int | Str, s: Str)",
+        narrow: "(x: Int, s: Str)",
+        value: r#"(x: t.n, s: "the part {t.n}")"#,
+        direct: r#""{v.x + 1}, {v.s}""#,
+        shown: r#"let x = if w.x is Int { "int" } else { "str" }
+  "{x}, {w.s}""#,
+        prints: ["2, the part 1", "int, the part 1"],
+    },
+    Narrower {
+        name: "Listed",
+        wide: "List[Int] | Str",
+        narrow: "List[Int]",
+        value: r#"[t.n, 2, 3]"#,
+        direct: r#""{v.count()}, {v[0]}""#,
+        shown: r#"case w {
+    l: List[Int] -> "list {l.count()}, {l[0]}"
+    s: Str -> "str {s}"
+  }"#,
+        prints: ["3, 1", "list 3, 1"],
+    },
+    // §3.13.3: "`List[Int]` fits `List[Int | Str]`".
+    Narrower {
+        name: "Elements",
+        wide: "List[Int | Str]",
+        narrow: "List[Int]",
+        value: r#"[t.n, 2, 3]"#,
+        direct: r#""{v.count()}, {v[0] + v[2]}""#,
+        shown: r#"let first = if w[0] is Int { "int" } else { "str" }
+  "{first}, {w.count()}""#,
+        prints: ["3, 4", "int, 3"],
+    },
+    // The value has a dispose handler, which runs once for each (§13.3).
+    Narrower {
+        name: "Disposed",
+        wide: "Loud | Str",
+        narrow: "Loud",
+        value: r#"Loud(name: "loud number {t.n}")"#,
+        direct: r#"v.name"#,
+        shown: r#"case w {
+    l: Loud -> "Loud {l.name}"
+    s: Str -> "str {s}"
+  }"#,
+        prints: ["loud number 1", "Loud loud number 1"],
+    },
+    // §3.13.3: "both are function types, `T`'s parameters fit `S`'s and
+    // `S`'s result fits `T`'s".
+    Narrower {
+        name: "Function",
+        wide: "(Int) -> Int | Str",
+        narrow: "(Int) -> Int",
+        value: r#"{ k -> k + t.n }"#,
+        direct: r#""{v(1) + 1}""#,
+        shown: r#"case w(1) {
+    n: Int -> "int {n}"
+    s: Str -> "str {s}"
+  }"#,
+        prints: ["3", "int 2"],
+    },
+];
+
+/// The types of the cases, `narrow` and `wide`, which make the texts, and the
+/// generic callers. `$R` and `$W` are the two types of the case.
+const NARROWER_TYPES: &str = r#"import std.io
+
+type Bad(..Error, n: Int)
+type Animal(name: Str)
+type Dog(..Animal, age: Int)
+type Pair(x: Int, s: Str)
+
+opaque type Loud(name: Str) is Immediate on Dispose loud
+fn loud(l: Loud) -> () { printLine("disposed {l.name}") }
+
+fn narrow(v: $R) -> Str {
+  $D
+}
+
+fn wide(w: $W) -> Str {
+  $B
+}
+
+fn once[T: Gives](t: T) -> Str { wide(t.give()) }
+
+fn twice[T: Gives](t: T) -> Str { once(t) }
+
+fn value[T: Gives](t: T) -> Str {
+  let f: (T) -> $W = give
+  wide(f(t))
+}
+"#;
+
+const NARROWER_ORDINARY: &str = r#"
+form Gives[T] {
+  give(t: T) -> $W
+}
+
+type Own(n: Int)
+
+fn give(t: Own) -> $R {
+  $V
+}
+
+fn closure[T: Gives](t: T) -> Str {
+  let texts = [t].map({ x -> wide(x.give()) })
+  texts[0]
+}
+
+fn main() -> () {
+  let t = Own(n: 1)
+  let v: $R = t.give()
+  printLine("direct {narrow(v)}")
+  printLine("once {once(t)}")
+  printLine("twice {twice(t)}")
+  printLine("closure {closure(t)}")
+  printLine("value {value(t)}")
+}
+"#;
+
+const NARROWER_RESOURCE: &str = r#"
+form Gives[T] {
+  consume end(t: T) -> $W
+  give(t: T) -> $W
+}
+
+opaque type Own(n: Int) is Gives
+
+fn own() -> Own { Own(n: 1) }
+
+fn end(t: Own) -> $R {
+  $V
+}
+
+fn give(t: Own) -> $R {
+  $V
+}
+
+fn hold[T: Gives](make: () -> T) -> () {
+  ext t = make()
+  let u = t.use { h -> h.give() }
+  printLine("closure {wide(u)}")
+  printLine("once {t.use { h -> once(h) }}")
+  printLine("twice {t.use { h -> twice(h) }}")
+  printLine("value {t.use { h -> value(h) }}")
+  let e = t.end()
+  printLine("end {wide(e)}")
+}
+
+fn holds[T: Gives](make: () -> T) -> () { hold(make) }
+
+fn main() -> () {
+  ext t = own()
+  let v: $R = t.use { h -> h.give() }
+  printLine("direct {narrow(v)}")
+  let e: $R = t.end()
+  printLine("direct end {narrow(e)}")
+  holds(own)
+}
+"#;
+
+/// Runs each case in the program of `code` in all four modes. `direct` and
+/// `through` name the lines with the narrower result and with that of the form.
+fn narrower_results(
+    kind: &str,
+    code: &str,
+    cases: &[&Narrower],
+    direct: &[&str],
+    through: &[&str],
+) {
+    let run = |case: &Narrower| {
+        let app = format!("{NARROWER_TYPES}{code}")
+            .replace("$R", case.narrow)
+            .replace("$W", case.wide)
+            .replace("$V", case.value)
+            .replace("$D", case.direct)
+            .replace("$B", case.shown);
+        let [narrow, wide] = case.prints;
+        let mut expected: Vec<String> = Vec::new();
+        expected.extend(direct.iter().map(|line| format!("{line} {narrow}")));
+        expected.extend(through.iter().map(|line| format!("{line} {wide}")));
+        if case.name == "Disposed" {
+            let each = format!("disposed {narrow}");
+            expected.extend(expected.clone().iter().map(|_| each.clone()));
+        }
+        expected.sort_unstable();
+        let name = format!("narrower-{kind}-{}", case.name);
+        wrong_runs(&name, &[("app.crag", &app)], &expected, true)
+    };
+    // A few at a time: each run is a process that compiles.
+    let mut groups: [Vec<&Narrower>; 4] = Default::default();
+    for (at, case) in cases.iter().enumerate() {
+        groups[at % 4].push(case);
+    }
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                scope.spawn(|| group.iter().flat_map(|case| run(case)).collect::<Vec<_>>())
+            })
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} of {} runs go wrong:\n{}",
+        wrong.len(),
+        cases.len() * 4,
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_function_that_returns_less_than_an_ordinary_form_says_fits_it() {
+    // §4 item 3: "A type fits a form when matching functions are visible in
+    // scope. A function may return less than the form says, as a function value
+    // may (§3.13.3)." Ruling 48: "The call through the form converts the result; a
+    // direct call has the narrower one."
+    let cases: Vec<_> = NARROWER.iter().collect();
+    narrower_results(
+        "ordinary",
+        NARROWER_ORDINARY,
+        &cases,
+        &["direct"],
+        &["once", "twice", "closure", "value"],
+    );
+}
+
+#[test]
+fn a_function_that_returns_less_than_a_resource_form_says_fits_it() {
+    // §4 item 3 and ruling 48 as above, "for ordinary and resource forms": the
+    // function that borrows and the one that consumes. Without the case of a
+    // function: one that is called inside `use` may access another `ext`.
+    let cases: Vec<_> = NARROWER.iter().filter(|c| c.name != "Function").collect();
+    narrower_results(
+        "resource",
+        NARROWER_RESOURCE,
+        &cases,
+        &["direct", "direct end"],
+        &["once", "twice", "closure", "value", "end"],
+    );
+}
+
+#[test]
+fn a_generic_function_that_returns_less_than_the_form_says_fits_it() {
+    // §4 item 3 and ruling 48 as above. A generic function fills the slot of an
+    // ordinary form, and the `close` of `Box[T]`, which never fails, that of
+    // `Closable` (§23.2: `consume close(r: T) -> () | CloseError`).
+    let app = r#"import std.io
+import std.resource
+
+form Gives[T] {
+  give(t: T) -> Int | Str
+}
+
+fn give[U: Show](x: U) -> Str { "the text of {x}" }
+
+fn once[T: Gives](t: T) -> Str {
+  case t.give() {
+    n: Int -> "int {n}"
+    s: Str -> "str {s}"
+  }
+}
+
+opaque type Box[T](x: T) is Closable
+
+fn close[T](b: Box[T]) -> () { printLine("closing") }
+
+fn boxed() -> Box[Str] { Box(x: "x") }
+
+fn hold[T: Closable](make: () -> T) -> Str {
+  ext x = make()
+  let done = x.close()
+  if done is CloseError { "failed" } else { "closed" }
+}
+
+fn main() -> () {
+  printLine(once(7))
+  printLine(hold(boxed))
+}
+"#;
+    prints(
+        "narrower-generic",
+        &[("app.crag", app)],
+        &["str the text of 7", "closing", "closed"],
+    );
+}
+
+#[test]
+fn a_function_that_returns_more_than_an_ordinary_form_says_does_not_fit_it() {
+    // §4 item 3: "A function may return less than the form says, as a function
+    // value may (§3.13.3)", where "`S`'s result fits `T`'s". Here the result of
+    // the function is the wider one. The table has the rows for resource forms.
+    for (name, form, function, value) in [
+        ("member", "Int", "Int | Str", "1"),
+        ("error", "Int | Bad", "Int | Bad | Worse", "1"),
+        ("parent", "Dog", "Animal", "Animal(name: \"a\")"),
+        ("elements", "List[Int]", "List[Int | Str]", "[1]"),
+    ] {
+        let source = format!(
+            "type Bad(..Error, n: Int)\ntype Worse(..Error, n: Int)\n\
+             type Animal(name: Str)\ntype Dog(..Animal, age: Int)\n\n\
+             form Gives[T] {{\n  give(t: T) -> {form}\n}}\n\n\
+             type Own(n: Int)\n\n\
+             fn give(t: Own) -> {function} {{\n  {value}\n}}\n\n\
+             fn once[T: Gives](t: T) -> {form} {{\n  t.give()\n}}\n\n\
+             fn f() -> () {{\n  let v = once(Own(n: 1))\n}}\n"
+        );
+        let name = format!("wider-{name}");
+        refused_with_exactly(&name, &diagnose(&name, &source), &["E0502"]);
+    }
+}
+
 // ---- Checking programs in a process of their own ----
 
 /// Names, for the child process, the directory of the programs to check.
@@ -2039,7 +2486,7 @@ const ONE_PROGRAM: Duration = Duration::from_secs(60);
 /// stack overflow ends the process it happens in; after one, a new child goes
 /// on with the program that follows. `name` is unique among the tests.
 fn diagnose_apart(name: &str, programs: &[String]) -> Vec<Result<Vec<String>, String>> {
-    common::watchdog(900, "the resource checks hung");
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let dir = common::project(&format!("res-apart-{name}"), &[]);
     for (at, source) in programs.iter().enumerate() {
         std::fs::write(dir.join(format!("{at:04}.crag")), source).unwrap();

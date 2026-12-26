@@ -1,7 +1,7 @@
 // §23.2 rule 3: "Its module defines every function of its forms" and "Each of
 // them is written for the type: its first parameter names it" (ruling 47).
-// `Two` has the `qa` that `Q` asks for, with an Int. The `qa` with a Str is
-// another function of the type (§5.6: several functions may share a name) and
+// `Two` has the `qa` that `Q` asks for, with an Int. The `qa` with a Str is an
+// overload (§5.6.1: "Functions may be overloaded by their full signature") and
 // takes nothing from it.
 form P[T] {
   consume endP(t: T) -> ()

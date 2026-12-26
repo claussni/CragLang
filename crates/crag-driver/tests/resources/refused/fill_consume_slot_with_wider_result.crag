@@ -1,0 +1,9 @@
+// §4 item 3: "A function may return less than the form says" (ruling 48), and
+// this `close` returns more: `Closable` has `consume close(r: T) -> () |
+// CloseError`. So `Two` has no `close` of the form (§23.2 rule 3: "Its module
+// defines every function of its forms"). [E0668]
+opaque type Two(n: Int) is Closable
+
+fn close(t: Two) -> () | CloseError | MakeError {
+  ()
+}
