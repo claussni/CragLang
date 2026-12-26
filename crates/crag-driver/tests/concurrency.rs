@@ -829,7 +829,7 @@ fn main() -> ExitCode {
 /// program then finds in the memory depends on its reuse, which the
 /// tortured run varies.
 fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
-    in_children(name, app, |out, run| {
+    in_children(name, app, &BASELINE, |out, run| {
         let mut lines: Vec<&str> = out.lines().collect();
         let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
         if sorted {
@@ -840,58 +840,113 @@ fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
     });
 }
 
-/// Runs the project's `main` in a child process, first with
-/// `CRAG_TORTURE=1` and then without, asserts that both runs end with exit
-/// status 0, and gives `check` what each printed and which run it was.
-fn in_children(name: &str, app: &str, check: impl Fn(&str, &str)) {
-    common::watchdog(WATCHDOG_SECS, "the concurrency tests hung");
-    for torture in [true, false] {
-        let root = common::project(
-            &format!("conc-child-{name}"),
-            &[
-                (
-                    "package.crag",
-                    "package demo 0.1\nruntime 0.0\nmain demo.app\n",
-                ),
-                (
-                    "app.crag",
-                    &format!("import std.io\nimport std.task\nimport std.time\n\n{app}"),
-                ),
-            ],
-        );
+/// How a child process runs a program.
+#[derive(Clone, Copy, Debug)]
+struct Mode {
+    /// Whether `CRAG_TORTURE` is set, which varies the reuse of memory.
+    torture: bool,
+    /// Whether the optimizing tier compiles the program.
+    optimize: bool,
+}
+
+/// The baseline tier, with torture and without.
+const BASELINE: [Mode; 2] = [
+    Mode {
+        torture: true,
+        optimize: false,
+    },
+    Mode {
+        torture: false,
+        optimize: false,
+    },
+];
+
+/// Both tiers, each with torture and without.
+const ALL_MODES: [Mode; 4] = [
+    BASELINE[0],
+    BASELINE[1],
+    Mode {
+        torture: true,
+        optimize: true,
+    },
+    Mode {
+        torture: false,
+        optimize: true,
+    },
+];
+
+impl Mode {
+    /// `crag run` in this mode.
+    fn command(self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_crag"));
-        command.arg("run").current_dir(&root);
-        if torture {
-            command.env("CRAG_TORTURE", "1");
-        } else {
-            command.env_remove("CRAG_TORTURE");
-        }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_dir_all(&root);
-                panic!("{name} (torture: {torture}) did not finish within 20 seconds");
+        command.arg("run");
+        for (name, on) in [("CRAG_TORTURE", self.torture), ("CRAG_OPT", self.optimize)] {
+            if on {
+                command.env(name, "1");
+            } else {
+                command.env_remove(name);
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        let output = child.wait_with_output().unwrap();
-        let _ = fs::remove_dir_all(&root);
-        let out = String::from_utf8_lossy(&output.stdout);
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{name} (torture: {torture}): {}\n{out}{err}",
-            output.status
-        );
-        check(&out, &format!("{name} (torture: {torture}): {err}"));
+        command
+    }
+}
+
+/// Runs the project's `main` in a child process, once in each of `modes`,
+/// asserts that every run ends with exit status 0, and gives `check` what
+/// each printed and which run it was.
+fn in_children(name: &str, app: &str, modes: &[Mode], check: impl Fn(&str, &str)) {
+    for &mode in modes {
+        match child(name, app, mode) {
+            Ok((out, err)) => check(&out, &format!("{name} ({mode:?}): {err}")),
+            Err(wrong) => panic!("{wrong}"),
+        }
+    }
+}
+
+/// Runs the project's `main` in a child process: what it wrote to its
+/// output and its error output, or what is wrong if it doesn't end with
+/// exit status 0 in time.
+fn child(name: &str, app: &str, mode: Mode) -> Result<(String, String), String> {
+    common::watchdog(WATCHDOG_SECS, "the concurrency tests hung");
+    let root = common::project(
+        &format!("conc-child-{name}"),
+        &[
+            (
+                "package.crag",
+                "package demo 0.1\nruntime 0.0\nmain demo.app\n",
+            ),
+            (
+                "app.crag",
+                &format!("import std.io\nimport std.task\nimport std.time\n\n{app}"),
+            ),
+        ],
+    );
+    let mut child = mode
+        .command()
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&root);
+            return Err(format!(
+                "{name} ({mode:?}) did not finish within 20 seconds"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&root);
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    let err = String::from_utf8_lossy(&output.stderr).into_owned();
+    match output.status.code() {
+        Some(0) => Ok((out, err)),
+        _ => Err(format!("{name} ({mode:?}): {}\n{out}{err}", output.status)),
     }
 }
 
@@ -922,7 +977,7 @@ fn noise(g: Group[()]) -> () {{
 
 {app}"#
     );
-    in_children(name, &app, |out, run| {
+    in_children(name, &app, &BASELINE, |out, run| {
         let mut wrong = Vec::new();
         for round in rounds {
             let prefix = format!("{round}: ");
@@ -1745,9 +1800,10 @@ fn main() {
 
 // ---- Dispose handlers that a trap runs (plan resource-declaration, step 1, second review) ----
 
-/// Runs `app` as `prints` does. Only the order of neighbouring lines that
-/// start with `value ` does not count: the specification does not say in
-/// which order values that go together are disposed of.
+/// Runs `app` as `prints` does, in all four modes. Only the order of
+/// neighbouring lines that start with `value ` does not count: the
+/// specification does not say in which order the elements of a list are
+/// disposed of. That of bindings (§13.1) is tested with `PLACES`.
 fn prints_values(name: &str, app: &str, expected: &[String]) {
     let sorted = |lines: Vec<&str>| -> Vec<String> {
         let mut lines: Vec<String> = lines.into_iter().map(String::from).collect();
@@ -1757,7 +1813,7 @@ fn prints_values(name: &str, app: &str, expected: &[String]) {
         lines
     };
     let expected = sorted(expected.iter().map(String::as_str).collect());
-    in_children(name, app, |out, run| {
+    in_children(name, app, &ALL_MODES, |out, run| {
         assert_eq!(sorted(out.lines().collect()), expected, "{run}");
     });
 }
@@ -2232,29 +2288,27 @@ fn main() {
         ],
     );
     let mut wrong = Vec::new();
-    for torture in [true, false] {
+    for mode in ALL_MODES {
         let mut ratios = Vec::new();
         while ratios.len() < 3 && ratios.iter().all(|&r| r >= 5.0) {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_crag"));
-            command.arg("run").current_dir(&root);
-            if torture {
-                command.env("CRAG_TORTURE", "1");
-            } else {
-                command.env_remove("CRAG_TORTURE");
-            }
-            let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = mode
+                .command()
+                .current_dir(&root)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let lines: Vec<(String, Instant)> = BufReader::new(child.stdout.take().unwrap())
                 .lines()
                 .map(|line| (line.unwrap(), Instant::now()))
                 .collect();
-            assert!(child.wait().unwrap().success(), "torture: {torture}");
+            assert!(child.wait().unwrap().success(), "{mode:?}");
             let texts: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
-            assert_eq!(texts, ["start", "many", "one"], "torture: {torture}");
+            assert_eq!(texts, ["start", "many", "one"], "{mode:?}");
             let took = |i: usize| (lines[i].1 - lines[i - 1].1).as_secs_f64();
             ratios.push(took(2) / took(1));
         }
         if ratios.iter().all(|&r| r >= 5.0) {
-            wrong.push(format!("torture: {torture}: {ratios:.1?}"));
+            wrong.push(format!("{mode:?}: {ratios:.1?}"));
         }
     }
     let _ = fs::remove_dir_all(&root);
@@ -2299,6 +2353,418 @@ fn main() {
     }
   }
   printLine("over")
+}
+"#,
+        &expected,
+    );
+}
+
+// ---- What a dispose handler does to the handlers around it (plan resource-declaration, step 1, third review) ----
+
+/// Where the values of a case live: a function `place`, called with `by`
+/// 0, and the values in the order in which they are disposed of, each with
+/// the block whose signal handler hears it. The values whose names start
+/// with `b` have the dispose handler of the case; at least one more waits
+/// behind each of them.
+struct Place {
+    name: &'static str,
+    code: &'static str,
+    heard: &'static [(&'static str, &'static str)],
+    /// What `place` gives.
+    result: i32,
+    /// Whether each case has a program of its own: a group's trap that a
+    /// handler took is raised again when the task next suspends, which is a
+    /// gap of its own.
+    alone: bool,
+}
+
+const PLACES: [Place; 5] = [
+    Place {
+        name: "function",
+        code: r#"fn place(end: Str, by: Int) -> Int {
+  let text = "the function, {end}"
+  on Trap { t -> -1 }
+  let z = Loud(name: "z", end: "returns")
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let a = Loud(name: "a", end: "returns")
+  let b1 = Loud(name: "b1", end: end)
+  let b2 = Loud(name: "b2", end: end)
+  let c = Loud(name: "c", end: "returns")
+  let r = 100 / by
+  if "{z.name}{a.name}{b1.name}{b2.name}{c.name}" == "" { return 0 }
+  r
+}
+"#,
+        heard: &[
+            ("c", "the function"),
+            ("b2", "the function"),
+            ("b1", "the function"),
+            ("a", "the function"),
+            ("z", "main"),
+        ],
+        result: -1,
+        alone: false,
+    },
+    Place {
+        name: "called",
+        code: r#"fn callee(end: Str, by: Int) -> Int {
+  let text = "the callee, {end}"
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let a1 = Loud(name: "a1", end: "returns")
+  let b1 = Loud(name: "b1", end: end)
+  let c1 = Loud(name: "c1", end: "returns")
+  let r = 100 / by
+  if "{a1.name}{b1.name}{c1.name}" == "" { return 0 }
+  r
+}
+
+fn deep(n: Int, end: Str, by: Int) -> Int {
+  if n == 0 { callee(end, by) } else { deep(n - 1, end, by) + 0 }
+}
+
+fn place(end: Str, by: Int) -> Int {
+  let text = "the caller, {end}"
+  on Trap { t -> -1 }
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let a2 = Loud(name: "a2", end: "returns")
+  let b2 = Loud(name: "b2", end: end)
+  let r = deep(50, end, by)
+  if "{a2.name}{b2.name}" == "" { return 0 }
+  r
+}
+"#,
+        heard: &[
+            ("c1", "the callee"),
+            ("b1", "the callee"),
+            ("a1", "the callee"),
+            ("b2", "the caller"),
+            ("a2", "the caller"),
+        ],
+        result: -1,
+        alone: false,
+    },
+    Place {
+        name: "nested",
+        code: r#"fn place(end: Str, by: Int) -> Int {
+  on Trap { t -> -1 }
+  let z = Loud(name: "z", end: "returns")
+  if by == 0 {
+    let first = "the first block, {end}"
+    on Ping { s -> printLine("{s.name} heard by {first}") }
+    let a1 = Loud(name: "a1", end: "returns")
+    let b1 = Loud(name: "b1", end: end)
+    if by == 0 {
+      let second = "the second block, {end}"
+      on Ping { s -> printLine("{s.name} heard by {second}") }
+      let a2 = Loud(name: "a2", end: "returns")
+      let b2 = Loud(name: "b2", end: end)
+      let r = 100 / by
+      if "{a2.name}{b2.name}" == "" { printLine("{r}") }
+    }
+    if "{a1.name}{b1.name}" == "" { return 0 }
+  }
+  if z.name == "" { return 0 }
+  1
+}
+"#,
+        heard: &[
+            ("b2", "the second block"),
+            ("a2", "the second block"),
+            ("b1", "the first block"),
+            ("a1", "the first block"),
+            ("z", "main"),
+        ],
+        result: -1,
+        alone: false,
+    },
+    Place {
+        name: "trapped-task",
+        code: r#"fn place(end: Str, by: Int) -> Int {
+  let around = "the caller, {end}"
+  on Trap { t -> -1 }
+  on Ping { s -> printLine("{s.name} heard by {around}") }
+  let d = Loud(name: "d", end: "returns")
+  all { g ->
+    g.start { ->
+      let text = "the task, {end}"
+      on Ping { s -> printLine("{s.name} heard by {text}") }
+      let a = Loud(name: "a", end: "returns")
+      let b = Loud(name: "b", end: end)
+      let c = Loud(name: "c", end: "returns")
+      let r = 100 / by
+      if "{a.name}{b.name}{c.name}" == "" { printLine("{r}") }
+    }
+  }
+  if d.name == "" { return 0 }
+  1
+}
+"#,
+        heard: &[
+            ("c", "the task"),
+            ("b", "the task"),
+            ("a", "the task"),
+            ("d", "the caller"),
+        ],
+        result: -1,
+        alone: true,
+    },
+    // The second task's value cancels the first (§10.2.1).
+    Place {
+        name: "cancelled-task",
+        code: r#"fn place(end: Str, by: Int) -> Int {
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      let text = "the task, {end}"
+      on Ping { s -> printLine("{s.name} heard by {text}") }
+      let a = Loud(name: "a", end: "returns")
+      let b = Loud(name: "b", end: end)
+      let c = Loud(name: "c", end: "returns")
+      sleep(millis(60000))
+      if "{a.name}{b.name}{c.name}" == "" { printLine("lost a value") }
+      Empty
+    }
+    g.start { ->
+      sleep(millis(50))
+      by + 7
+    }
+  }
+  if won is Int { won } else { 0 }
+}
+"#,
+        heard: &[("c", "the task"), ("b", "the task"), ("a", "the task")],
+        result: 7,
+        alone: false,
+    },
+];
+
+/// How the dispose handler of a case ends, and what it prints after its
+/// value was heard; `{}` stands for the value's name.
+const ENDINGS: [(&str, &[&str]); 4] = [
+    ("returns", &[]),
+    ("traps", &[]),
+    ("catches", &["{} caught -1"]),
+    (
+        "registers",
+        &[
+            "again {} heard by the dispose handler of {}",
+            "inside {} heard by the dispose handler of {}",
+        ],
+    ),
+];
+
+/// In front of each place: the type `Loud`, whose dispose handler emits
+/// `Ping` with the value's name and then ends as the value says.
+const LOUD: &str = r#"type Ping(..Signal, name: Str)
+
+pub opaque type Loud(name: Str, end: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () {
+  emit Ping(name: l.name)
+  let none: List[Int] = []
+  if l.end == "traps" { printLine("not reached: {none[3]}") }
+  if l.end == "catches" { printLine("{l.name} caught {guarded(0)}") }
+  if l.end == "registers" {
+    let text = "the dispose handler of {l.name}"
+    on Ping { s -> printLine("{s.name} heard by {text}") }
+    let inside = Loud(name: "inside {l.name}", end: "returns")
+    emit Ping(name: "again {l.name}")
+    printLine("not reached: {none[3]} {inside.name}")
+  }
+}
+
+fn divide(by: Int) -> Int { 100 / by }
+
+fn guarded(by: Int) -> Int {
+  on Trap { t -> -1 }
+  divide(by) + 0
+}
+"#;
+
+#[test]
+fn a_dispose_handler_leaves_the_handlers_to_the_values_behind_it() {
+    // §11.3: a signal handler "stays active until every value created under it is
+    // gone, however the block is left: a dispose handler (§13.3) that runs because
+    // of a trap or a cancellation is heard by the same handlers as at the block's
+    // normal end."
+    // §13.3 rule 5: "A trap inside a dispose handler emits a trap signal (§8.3),
+    // and teardown continues."
+    // §13.1: "The bindings of a scope let go of their values in reverse order of
+    // creation, at the scope's normal end as after a trap or a cancellation. A
+    // signal or trap handler of the scope ends at its place in that order
+    // (§11.3)."
+    // So however the dispose handler of one value ends, those behind it are
+    // disposed of, each heard by the handler of its own block, and the original
+    // trap (§8.3.1) or cancellation (§10.4) decides the result.
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = PLACES
+            .iter()
+            .map(|place| scope.spawn(move || wrong_cases(place)))
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} wrong cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The cases of a place, one for each of `ENDINGS`, that go wrong, in all
+/// four modes.
+fn wrong_cases(place: &Place) -> Vec<String> {
+    let cases = if place.alone { 1 } else { ENDINGS.len() };
+    let programs = ENDINGS.chunks(cases);
+    programs.flat_map(|e| wrong_endings(place, e)).collect()
+}
+
+/// As `wrong_cases`, for the `endings` that share a program.
+fn wrong_endings(place: &Place, endings: &[(&str, &[&str])]) -> Vec<String> {
+    let mut app = format!("{LOUD}\n{}\nfn main() {{\n", place.code);
+    app += "  on Ping { s -> printLine(\"{s.name} heard by main\") }\n";
+    for (end, _) in endings {
+        app += &format!("  printLine(\"case {end}\")\n");
+        app += &format!("  printLine(\"result {{place(\"{end}\", 0)}}\")\n");
+    }
+    app += "}\n";
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        let (out, _) = match child(&format!("matrix-{}", place.name), &app, mode) {
+            Ok(printed) => printed,
+            Err(message) => {
+                wrong.push(message);
+                continue;
+            }
+        };
+        let mut found = out.split("case ").skip(1);
+        for (end, prints) in endings {
+            let mut expected = vec![end.to_string()];
+            for (value, by) in place.heard {
+                expected.push(match *by {
+                    "main" => format!("{value} heard by main"),
+                    by => format!("{value} heard by {by}, {end}"),
+                });
+                if value.starts_with('b') {
+                    expected.extend(prints.iter().map(|line| line.replace("{}", value)));
+                }
+            }
+            expected.push(format!("result {}", place.result));
+            let found: Vec<&str> = found.next().unwrap_or("").lines().collect();
+            if found != expected {
+                wrong.push(format!(
+                    "{}, {end} ({mode:?})\n  expected {expected:?}\n  found    {found:?}",
+                    place.name
+                ));
+            }
+        }
+    }
+    wrong
+}
+
+#[test]
+fn a_handler_keeps_what_it_captured_until_a_trap_has_left_its_block() {
+    // §11.3: a signal handler "covers the rest of its block, including everything
+    // called from there [...]. It stays active until every value created under it
+    // is gone, however the block is left". §13.1: "a binding holds its reference
+    // until the end of its scope".
+    // The code that emits the signal always traps after it, so an optimizer that
+    // copies it into the handler's function sees that nothing there needs the
+    // handler any more. The texts of the signal and of the handlers are equally
+    // long but differ, so that a text whose memory was freed and used again shows.
+    let mut expected = Vec::new();
+    for n in 1..=3 {
+        let signal = format!("the signal's next text, number {n}");
+        let own = format!("the handler's own text, number {n}");
+        let second = format!("the second one's words, number {n}");
+        for variant in ["function", "closure", "caller", "several", "blocks"] {
+            expected.push(format!("{signal} heard by {own}"));
+            if variant == "several" || variant == "blocks" {
+                expected.push(format!("{signal} heard by {second}"));
+            }
+            expected.push(format!("{variant} -1"));
+        }
+    }
+    prints_values(
+        "trap-inlined",
+        r#"type Ping(..Signal, name: Str)
+type Pong(..Signal, name: Str)
+
+fn check(n: Int) -> Int {
+  if n > 0 {
+    emit Ping(name: "the signal's next text, number {n}")
+    ???
+  }
+  n
+}
+
+fn checkBoth(n: Int) -> Int {
+  if n > 0 {
+    emit Ping(name: "the signal's next text, number {n}")
+    emit Pong(name: "the signal's next text, number {n}")
+    ???
+  }
+  n
+}
+
+fn inFunction(n: Int) -> Int {
+  let text = "the handler's own text, number {n}"
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  check(n) + 1
+}
+
+fn inClosure(n: Int) -> Int {
+  let text = "the handler's own text, number {n}"
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  let f: (Int) -> Int = { k ->
+    if k > 0 {
+      emit Ping(name: "the signal's next text, number {k}")
+      ???
+    }
+    k
+  }
+  f(n) + 1
+}
+
+fn between(n: Int) -> Int { check(n) + 1 }
+
+fn inCaller(n: Int) -> Int {
+  let text = "the handler's own text, number {n}"
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  between(n) + 1
+}
+
+fn several(n: Int) -> Int {
+  let text = "the handler's own text, number {n}"
+  let words = "the second one's words, number {n}"
+  on Ping { s -> printLine("{s.name} heard by {text}") }
+  on Pong { s -> printLine("{s.name} heard by {words}") }
+  checkBoth(n) + 1
+}
+
+fn blocks(n: Int) -> Int {
+  let words = "the second one's words, number {n}"
+  on Pong { s -> printLine("{s.name} heard by {words}") }
+  if n > 0 {
+    let text = "the handler's own text, number {n}"
+    on Ping { s -> printLine("{s.name} heard by {text}") }
+    printLine("not reached: {checkBoth(n) + 1}")
+  }
+  n
+}
+
+fn caught(f: (Int) -> Int, n: Int) -> Int {
+  on Trap { t -> -1 }
+  f(n) + 0
+}
+
+fn main() {
+  for n in 1..3 {
+    printLine("function {caught(inFunction, n)}")
+    printLine("closure {caught(inClosure, n)}")
+    printLine("caller {caught(inCaller, n)}")
+    printLine("several {caught(several, n)}")
+    printLine("blocks {caught(blocks, n)}")
+  }
 }
 "#,
         &expected,

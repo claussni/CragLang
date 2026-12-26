@@ -17,7 +17,7 @@
 use crag_db::AsId;
 use crag_db::{RootDatabase, Setter};
 use crag_hir::{ItemKind, ModuleId, Owner, Program, SourceFile, owners};
-use crag_mir::{Entry, InstanceKey, Tier, collect_instances, mir};
+use crag_mir::{Entry, InstanceKey, MirBody, Statement, Terminator, Tier, collect_instances, mir};
 
 const PRELUDE: &str = r#"pub type Int
 pub type Int8
@@ -46,6 +46,8 @@ pub fn lessThan(a: Int, b: Int) -> Bool
 pub fn size(s: Str) -> Int
 pub type Oks[X]
 pub type Errs[X]
+pub distinct type Signal
+pub distinct type Trap
 pub type Ref[T]
 pub fn update[T, R](r: Ref[T], f: (T) -> R) -> () | Errs[R]
 "#;
@@ -883,19 +885,19 @@ bb1:
   _15 = overflows Int.add(_8, 1)
   branch _15 bb5 bb6
 bb2:
-  release _1
-  release _3
+  leave _1
+  leave _3
   _7 = TxThrow()
   trap error
 bb3:
   tail call value _3()
 bb4:
-  release _3
+  leave _3
   _14 = TxThrow()
   trap error
 bb5:
-  release _1
-  release _3
+  leave _1
+  leave _3
   trap overflow
 bb6:
   _10 = Int.add(_8, 1)
@@ -1020,7 +1022,7 @@ bb1:
   _8 = overflows Int.add(_4, _5)
   branch _8 bb4 bb5
 bb2:
-  release _2
+  leave _2
   trap overflow
 bb3:
   _4 = Int.add(_1, _3)
@@ -1069,7 +1071,7 @@ bb3:
   _9 = overflows Int.add(_6, _2)
   branch _9 bb6 bb7
 bb4:
-  release _3
+  leave _3
   trap overflow
 bb5:
   _5 = Int.sub(_1, 1)
@@ -1608,7 +1610,7 @@ bb0:
   _7 = overflows Int.add(_2, _1)
   branch _7 bb1 bb2
 bb1:
-  release _0
+  leave _0
   trap overflow
 bb2:
   _3 = Int.add(_2, _1)
@@ -1707,9 +1709,9 @@ bb0:
   _6 = overflows Int.add(_3, 1)
   branch _6 bb1 bb2
 bb1:
-  release _7
-  release _1
-  release _2
+  leave _7
+  leave _1
+  leave _2
   trap overflow
 bb2:
   _4 = Int.add(_3, 1)
@@ -2003,4 +2005,139 @@ bb7 (i0):
     if found != expected {
         panic!("MIR differs; found:\n{found}");
     }
+}
+
+/// The blocks from which every way ends in a trap, whether or not a
+/// handler of the same function takes it.
+fn on_the_way_to_a_trap(body: &MirBody<'_>) -> Vec<bool> {
+    let mut found = vec![false; body.blocks.len()];
+    loop {
+        let before = found.clone();
+        for (b, block) in body.blocks.iter().enumerate() {
+            let next = block.terminator.successors();
+            found[b] = matches!(block.terminator, Terminator::Trap { .. })
+                || !next.is_empty() && next.iter().all(|s| before[s.index()]);
+        }
+        if found == before {
+            return found;
+        }
+    }
+}
+
+/// "A trap unwinding to its handler (§8.3.1) still runs the `Immediate`
+/// handlers of the values it drops" (§13.3 rule 4), and a signal handler
+/// "stays active until every value created under it is gone, however the
+/// block is left" (§11.3). So where every way ends in a trap, a value that
+/// was there before is not released, which could run its dispose handler or
+/// free what a signal handler needs, but left to the trap. That holds for
+/// the code of an inlined call as for the function's own.
+///
+/// Each value of these functions was there before the way to the trap
+/// begins, except the signal, which `emit` takes, and either a signal
+/// handler still needs it there or nothing but the trap follows. MIR does
+/// not ask whether a value has a dispose handler, so strings stand for all.
+#[test]
+fn what_a_trap_drops_is_left_to_it() {
+    let text = r#"type Ping(..Signal, name: Str)
+type Two(a: Str, b: Str)
+
+fn check(n: Int) -> Int {
+  if n == 0 {
+    emit Ping(name: "ping {n}")
+    ???
+  }
+  n
+}
+
+fn heard(n: Int) -> Int {
+  let text = "heard {n}"
+  on Ping { s -> if size(text) == 0 { ??? } }
+  check(n) + 1
+}
+
+fn both(n: Int) -> Int {
+  let first = "first {n}"
+  let second = "second {n}"
+  on Ping { s -> if size(first) == 0 { ??? } }
+  if n < 9 {
+    on Ping { s -> if size(second) == 0 { ??? } }
+    if check(n) == 7 { ??? }
+  }
+  size(first) + size(second)
+}
+
+fn closure(n: Int) -> Int {
+  let text = "closure {n}"
+  on Ping { s -> if size(text) == 0 { ??? } }
+  let f: (Int) -> Int = { k ->
+    if k == 0 {
+      emit Ping(name: "ping {k}")
+      ???
+    }
+    k
+  }
+  f(n) + 1
+}
+
+fn fail(t: Two, n: Int) -> Int {
+  let a = t.a
+  if n == 0 { ??? }
+  size(a) + size(t.b)
+}
+
+fn around(s: Str, n: Int) -> Int {
+  let t = Two(a: "{s} {n}", b: s)
+  fail(t, n) + size(s)
+}
+
+fn caught(s: Str, n: Int) -> Int {
+  on Trap { t -> 0 }
+  let t = Two(a: "{s} {n}", b: s)
+  fail(t, n) + size(s)
+}
+"#;
+    let mut wrong = String::new();
+    for tier in [Tier::Baseline, Tier::Optimizing] {
+        let db = RootDatabase::new();
+        let core = ModuleId::of(&db, "std.core", PRELUDE);
+        let module = ModuleId::of(&db, "app", text);
+        let program = Program::new(&db, vec![core, module], Vec::new());
+        for (_, error) in crag_types::module_type_errors(&db, program, module) {
+            wrong += &format!("error: {}\n", error.kind.message(&db));
+        }
+        // How many references are left, in own code and in inlined code.
+        let mut left = [0, 0];
+        for owner in owners(&db, module) {
+            if matches!(owner, Owner::Item(item) if *item.kind(&db) == ItemKind::Type) {
+                continue;
+            }
+            for key in collect_instances(&db, program, &[InstanceKey::body(&db, owner)], tier) {
+                let body = mir(&db, program, key, tier).as_ref().unwrap();
+                for (_, what) in &body.unsupported {
+                    wrong += &format!("unsupported: {what}\n");
+                }
+                let on_the_way = on_the_way_to_a_trap(body);
+                for (b, block) in body
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(b, _)| on_the_way[*b])
+                {
+                    for statement in &block.statements {
+                        match statement {
+                            Statement::Leave(_) => left[block.inlined.is_some() as usize] += 1,
+                            Statement::Release(l) => {
+                                let name = key_name(&db, key);
+                                wrong += &format!("{tier:?}: {name} releases _{} in bb{b}\n", l.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(left[0] > 0, "{tier:?}: no way out leaves anything");
+        assert_eq!(left[1] > 0, tier == Tier::Optimizing, "{tier:?}: {left:?}");
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }
