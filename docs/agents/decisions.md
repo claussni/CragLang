@@ -1402,3 +1402,10 @@ Format:
 - Alternatives: importing the export now (rejected: `std`, the parser and
   every test are written in the old syntax).
 - By: session, 2026-12-26, for the maintainer to confirm
+
+## 2026-12-26: The order inside one value stays open (ruling 38)
+- Context: §13.1, ruling 36, which orders only the bindings of a scope.
+- Decision: the order in which the parts of one value are disposed of,
+  such as the elements of a list or the fields of a record, is not fixed.
+- Alternatives: reverse order; first to last.
+- By: maintainer, 2026-12-26 (recorded by the session; §13.1)
