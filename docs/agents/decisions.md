@@ -1625,3 +1625,13 @@ Format:
   though never by a trap (ruling 46), and no two live locals may share a
   reference there either.
 - By: the session, from the text of §10.4
+
+## 2026-12-26: The move to the new declarations has no fallbacks (ruling 49)
+- Context: the plan `declarations`; Plan §11.13, whose order reads both
+  syntaxes for a while.
+- Decision: no intermediate fallbacks. The parser reads one syntax at a
+  time, and no step builds something that a later one takes back. A module
+  is reimplemented whole where that is the shorter path. This departs from
+  the order in Plan §11.13.
+- Alternatives: the plan's steps 1a to 2e with both syntaxes side by side.
+- By: maintainer, 2026-12-26 (recorded by the session)
