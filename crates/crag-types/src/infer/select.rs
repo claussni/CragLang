@@ -358,7 +358,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                     match instantiate(db, self.program, function, &args, self.call_site()) {
                         Ok(instance) => instance,
                         Err(fit) => {
-                            self.error(Site::Expr(id), ErrorKind::Unfit(fit));
+                            self.unfit(id, function, fit);
                             return None;
                         }
                     };
@@ -511,7 +511,8 @@ impl<'a, 'db> Infer<'a, 'db> {
 
     /// The marker requirement that alone keeps a call from the candidates
     /// its arguments fit (§4.2): of an access to an `ext` whose type says
-    /// neither `is Resource` nor `is not Resource`, for one (§9.6).
+    /// neither `is Resource` nor `is not Resource`, for one (§9.6). With
+    /// it, the candidate, by its index.
     pub(super) fn marker_obstacle(
         &self,
         candidates: &[Candidate<'db>],
@@ -519,8 +520,8 @@ impl<'a, 'db> Infer<'a, 'db> {
         named: &[(Name<'db>, Arg<'db>)],
         builds_record: bool,
         targs: Option<&[Ty<'db>]>,
-    ) -> Option<FitError<'db>> {
-        candidates.iter().find_map(|c| {
+    ) -> Option<(usize, FitError<'db>)> {
+        candidates.iter().enumerate().find_map(|(i, c)| {
             if c.kind != CandidateKind::Generic {
                 return None;
             }
@@ -531,7 +532,17 @@ impl<'a, 'db> Infer<'a, 'db> {
             if !self.plan_fits(&params, &plan, positional, named) {
                 return None;
             }
-            check_markers(self.db, self.program, c.function, &args, true).err()
+            let fit = check_markers(self.db, self.program, c.function, &args, true).err()?;
+            if !matches!(fit, FitError::ValueParameter { .. }) {
+                return Some((i, fit));
+            }
+            // A resource for a type parameter of value types is the
+            // obstacle when nothing else is.
+            let args: Vec<Ty<'db>> = args.into_iter().collect::<Option<_>>()?;
+            instantiate(self.db, self.program, c.function, &args, self.call_site())
+                .err()
+                .filter(|fit| matches!(fit, FitError::ValueParameter { .. }))
+                .map(|fit| (i, fit))
         })
     }
 

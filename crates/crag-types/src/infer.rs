@@ -61,7 +61,7 @@ use crate::group::{
 };
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{declared_fields, fields_of, is_subtype, join, normalize};
-use crate::resource::resource_cell;
+use crate::resource::{reported_at_type, resource_cell};
 use crate::result::{
     Callee, Dispatch, DispatchArm, ErrorKind, InferenceResult, Iteration, Optional, Site, TypeError,
 };
@@ -218,7 +218,6 @@ pub fn infer_in_group<'db>(
                 body,
                 exprs: &cx.exprs,
                 bindings: &cx.bindings,
-                types: &cx.lower.types,
                 callees: &cx.callees,
                 consumes: &cx.consumes,
                 escapes: &walked.escapes,
@@ -395,6 +394,9 @@ enum Plan {
 
 impl<'a, 'db> Infer<'a, 'db> {
     fn error(&mut self, site: Site, kind: ErrorKind<'db>) {
+        if matches!(&kind, ErrorKind::Unfit(fit) if reported_at_type(self.db, self.program, fit)) {
+            return;
+        }
         self.lower.errors.push(TypeError { site, kind });
     }
 

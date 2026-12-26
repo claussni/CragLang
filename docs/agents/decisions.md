@@ -1341,3 +1341,40 @@ Format:
   (rejected for now: they list slots without identity, and it would cost
   every function).
 - By: implementer, 2026-12-26
+
+## 2026-12-25: One check for resources as type arguments (resource-declaration, steps 2 and 2a, round 2)
+- Context: plan `resource-declaration`, steps 2 and 2a, and the review of
+  both; §4.2, §23.1 item 2, §23.2 rule 3, §23.3.4 rule 7; rulings 25 and
+  28. Replaces points 2 and 5 of the entry "Building step 2a of
+  resource-declaration" where they differ.
+- Decision:
+  1. That a type parameter for value types takes no resource is asked in
+     one function, `resource::refused_arguments`. `generic::instantiate`
+     asks it last, so calls, function values, constructions, `on Dispose`
+     handlers and whatever fills a slot, at any depth, pass it. The other
+     callers are `check_markers` (choice among overloads), `bounds_follow`
+     (a form's function at its type's declaration), `fit_slots` (the
+     arguments of the type that is to fit) and `written_arguments`. The
+     check in the walk over the body is gone, since it saw calls only.
+  2. The error is `FitError::ValueParameter` (E0676), so
+     `ErrorKind::ResourceTypeArgument` is gone. A call refused for it alone
+     keeps its function and result type, so nothing follows from it.
+  3. `written_arguments` lowers the written types itself instead of
+     taking those that inference met.
+  4. A type parameter named in any bound or requirement other than as the
+     `T` of `Ext[T]` stands for value types only; one named there only as
+     that `T` may still stand for any type.
+  5. The result left to inference is asked of what fills a slot too
+     (`resource::refused_by_result`).
+  6. A form that does not fit because the type's module lacks the
+     function is reported at the type alone (E0668), not at the calls that
+     ask for the form.
+  7. The derived `show` that writes an interpolated borrow is built
+     without this check, since showing only reads it. An explicit `show`
+     of a borrow stays E0676 until step 3.
+- Alternatives: 1: a check of `Instance::fillings` in the walk (rejected:
+  one more route to remember, and handlers and declarations are not in the
+  walk). 6: a kind of `FitError` found while the slot is filled (rejected:
+  whether the module defines the function is itself decided by fitting,
+  so it does not end).
+- By: implementer, 2026-12-25

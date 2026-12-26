@@ -700,17 +700,6 @@ pub enum ErrorKind<'db> {
         ty: Ty<'db>,
         consumes: Vec<Name<'db>>,
     },
-    /// A type parameter of a function instantiated with a resource type
-    /// without a resource form that bounds it (ruling 1 of 2026-12-23;
-    /// §23.3.3 rule 3).
-    ResourceTypeArgument {
-        function: ItemId<'db>,
-        param: Name<'db>,
-        arg: Ty<'db>,
-        /// A bound of the parameter that is no resource form, as source
-        /// writes it (ruling 11 of 2026-12-23).
-        other: Option<String>,
-    },
     /// An `ext` initializer whose type has more than one resource member
     /// (ruling 5 of 2026-12-23; §23.3.1).
     ExtInitializerResources {
@@ -875,7 +864,6 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::ExtInitializerElse { .. } => crag_diag::EXT_INITIALIZER_ELSE,
             ErrorKind::DisposeHandlerCall { .. } => crag_diag::DISPOSE_HANDLER_CALL,
             ErrorKind::ResourceBindingCall { .. } => crag_diag::RESOURCE_BINDING_CALL,
-            ErrorKind::ResourceTypeArgument { .. } => crag_diag::RESOURCE_TYPE_ARGUMENT,
             ErrorKind::ExtInitializerResources { .. } => crag_diag::EXT_INITIALIZER_RESOURCES,
             ErrorKind::ResourceWidened { .. } => crag_diag::RESOURCE_ESCAPE,
             ErrorKind::ResourceParent { .. } => crag_diag::RESOURCE_PARENT,
@@ -1455,34 +1443,6 @@ impl<'db> ErrorKind<'db> {
                     ty.display(db)
                 )
             }
-            ErrorKind::ResourceTypeArgument {
-                function,
-                param,
-                arg,
-                other: None,
-            } => format!(
-                "the type parameter `{0}` of `{1}` stands for value types only and does not take \
-                 {2}, which is a resource or may hold one: `{1}` could store it or hand it out. \
-                 It takes a resource when it is required to be one, by `where {0} is Resource` \
-                 or by a resource form as its bound, as `{0}: Closable`",
-                name(param),
-                item(function),
-                arg.display(db)
-            ),
-            ErrorKind::ResourceTypeArgument {
-                function,
-                param,
-                arg,
-                other: Some(other),
-            } => format!(
-                "the type parameter `{0}` of `{1}` is bounded by {2} alone, so it stands for \
-                 value types only and does not take {3}, which is a resource or may hold one; a \
-                 type bounds a resource only beside `where {0} is Resource`",
-                name(param),
-                item(function),
-                other,
-                arg.display(db)
-            ),
             ErrorKind::ExtInitializerResources { resources } => {
                 let resources: Vec<String> = resources.iter().map(|t| t.display(db)).collect();
                 format!(

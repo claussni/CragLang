@@ -37,13 +37,14 @@ use crag_hir::{
 };
 
 use crate::def::{SigParam, TypeLowerer, own_type_params, signature, type_header};
+use crate::derive::derivable;
 use crate::group::result_type;
 use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
 use crate::resource::{
     consume_filler, consume_slot, contains_resource, declares, fills_own, names_resource,
-    resource_form,
+    refused_arguments, refused_by_result, resource_form,
 };
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -239,6 +240,17 @@ pub enum FitError<'db> {
     /// `ty`: a function that fills its slots would receive a resource
     /// (ruling 13 of 2026-12-24; §23.3.3 rules 1 and 2).
     OrdinaryForm { bound: FormBound<'db>, ty: Ty<'db> },
+    /// A resource, or a type that may hold one, given for a type parameter
+    /// of a function or a resource type that stands for value types only
+    /// (§23.1 item 2).
+    ValueParameter {
+        owner: ItemId<'db>,
+        param: Name<'db>,
+        arg: Ty<'db>,
+        /// The named type that alone bounds the parameter, as source
+        /// writes it (ruling 30 of 2026-12-25).
+        other: Option<String>,
+    },
     /// A slot that is not marked `consume` would be filled by a consume
     /// function, of the form `consume` (ruling 14 of 2026-12-24; §23.2
     /// rule 7).
@@ -262,6 +274,7 @@ impl<'db> FitError<'db> {
             FitError::Marker { .. } => crag_diag::MARKER_NOT_MET,
             FitError::NotDeclared { .. } => crag_diag::RESOURCE_FORM_NOT_DECLARED,
             FitError::OrdinaryForm { .. } => crag_diag::RESOURCE_TYPE_ARGUMENT,
+            FitError::ValueParameter { .. } => crag_diag::RESOURCE_TYPE_ARGUMENT,
             FitError::ConsumeFills { .. } => crag_diag::CONSUME_FUNCTION_FILLS_SLOT,
         }
     }
@@ -346,6 +359,34 @@ impl<'db> FitError<'db> {
                 bound.form.name(db).text(db),
                 ty.display(db),
                 bound.form.name(db).text(db)
+            ),
+            FitError::ValueParameter {
+                owner,
+                param,
+                arg,
+                other: None,
+            } => format!(
+                "the type parameter `{0}` of `{1}` stands for value types only and does not take \
+                 {2}, which is a resource or may hold one: `{1}` could store it or hand it out. \
+                 It takes a resource when it is required to be one, by `where {0} is Resource` \
+                 or by a resource form as its bound, as `{0}: Closable`",
+                param.text(db),
+                owner.name(db).text(db),
+                arg.display(db)
+            ),
+            FitError::ValueParameter {
+                owner,
+                param,
+                arg,
+                other: Some(other),
+            } => format!(
+                "the type parameter `{0}` of `{1}` is bounded by {2} alone, so it stands for \
+                 value types only and does not take {3}, which is a resource or may hold one; a \
+                 type bounds a resource only beside `where {0} is Resource`",
+                param.text(db),
+                owner.name(db).text(db),
+                other,
+                arg.display(db)
             ),
             FitError::ConsumeFills {
                 bound,
@@ -751,9 +792,37 @@ fn resource_params(markers: &[MarkerBound]) -> Vec<u32> {
 /// decided from its type argument alone (§4.2), so another that is still
 /// open changes nothing.
 ///
+/// A type parameter that stands for value types only counts as `not
+/// Resource` without saying so (§23.1 item 2), so a resource for one is
+/// refused here too.
+///
 /// `Resource` of a parameter that a resource form bounds is left to the
 /// form with `written`, whose error says that the type does not name it.
 pub(crate) fn check_markers<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+    args: &[Option<Ty<'db>>],
+    written: bool,
+) -> Result<(), FitError<'db>> {
+    check_written_markers(db, program, function, args, written)?;
+    check_value_parameters(db, program, function, args)
+}
+
+/// Whether no type argument gives a resource to a type parameter of
+/// `owner` that stands for value types only.
+fn check_value_parameters<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: ItemId<'db>,
+    args: &[Option<Ty<'db>>],
+) -> Result<(), FitError<'db>> {
+    let refused = refused_arguments(db, program, owner, args);
+    refused.into_iter().next().map_or(Ok(()), Err)
+}
+
+/// The markers that `function` states, as `check_markers` has them.
+fn check_written_markers<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
@@ -906,7 +975,7 @@ fn instantiate_at<'db>(
     at: CallSite<'db>,
     depth: u32,
 ) -> Result<Instance<'db>, FitError<'db>> {
-    if let Err((form, ty)) = crate::derive::derivable(db, program, function, args, at.module) {
+    if let Err((form, ty)) = derivable(db, program, function, args, at.module) {
         return Err(FitError::NotDerived {
             form: form.to_string(),
             ty,
@@ -925,7 +994,7 @@ fn instantiate_at<'db>(
         }
     }
     let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
-    check_markers(db, program, function, &known, true)?;
+    check_written_markers(db, program, function, &known, true)?;
     let mut fillings = Vec::new();
     for bound in &b.forms {
         let bound = bound.subst(db, program, function, args);
@@ -948,6 +1017,8 @@ fn instantiate_at<'db>(
             return Err(FitError::NoneOf { forms: union });
         }
     }
+    // What the bounds ask is reported first, being more precise.
+    check_value_parameters(db, program, function, &known)?;
     Ok(Instance {
         function,
         args: args.to_vec(),
@@ -977,6 +1048,7 @@ pub(crate) fn bounds_follow<'db>(
         !f.args.iter().any(|&t| mentions_any(db, t)) && fits(db, program, f, at, 0).is_ok()
     };
     let names = type_param_names(db, program, function);
+    let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
     asked.types.iter().all(|&(i, bound)| {
         let bound = subst(db, program, bound, function, args);
         args.get(i as usize)
@@ -994,7 +1066,7 @@ pub(crate) fn bounds_follow<'db>(
             .map(|f| f.subst(db, program, function, args))
             .collect();
         given.any_of.contains(&union) || union.iter().any(|f| given.forms.contains(f) || fixed(f))
-    })
+    }) && check_value_parameters(db, program, function, &known).is_ok()
 }
 
 /// Whether a form bound holds where the call is written, with what it
@@ -1118,6 +1190,12 @@ fn fit_slots<'db>(
         let bound = bound.clone();
         return Err(FitError::NotDeclared { bound, ty });
     }
+    // A type that is itself given a resource wrongly has no functions, and
+    // that is what is wrong with it.
+    if let Some(TyKind::Named(item, args)) = nominal.map(|ty| ty.kind(db)) {
+        let args: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
+        check_value_parameters(db, program, *item, &args)?;
+    }
     let own = |filling: &Filling<'db>, slot: ItemId<'db>| {
         nominal.is_none_or(|ty| fills_own(db, program, at.caller, filling, bound.form, slot, ty))
     };
@@ -1208,7 +1286,16 @@ pub fn written_show<'db>(
         return Some(own);
     }
     let derived = crate::derive::derived_function(db, program, crate::derive::Derived::Show)?;
-    let instance = instantiate(db, program, derived, &[ty], at).ok()?;
+    // Showing a borrow only reads it (§23.1 item 2), so the derived
+    // function serves a resource type too, though its `T` is unmarked.
+    derivable(db, program, derived, &[ty], at.module).ok()?;
+    let instance = Instance {
+        function: derived,
+        args: vec![ty],
+        fillings: Vec::new(),
+        parts: Vec::new(),
+    };
+    let instance = with_parts(db, program, instance, at);
     (!instance.parts.is_empty()).then_some(Filling::Function(instance))
 }
 
@@ -1316,7 +1403,10 @@ fn fill<'db>(
             .zip(&sig.params)
             .all(|(&p, q)| fits(p, at_args(q.ty)));
         if accepts
-            && result_type(db, program, f).is_some_and(|given| fits(at_args(given), result))
+            && result_type(db, program, f).is_some_and(|given| {
+                fits(at_args(given), result)
+                    && refused_by_result(db, program, f, &args, given).is_none()
+            })
             && let Ok(instance) = instantiate_at(db, program, f, &args, at, depth + 1)
         {
             found.push((
