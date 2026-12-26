@@ -44,8 +44,8 @@ use crag_types::{
     Builtin, CForm, Callee, DecisionTree, Dispatch, EscapeLevel, Filling, Handler, HandlerCode,
     InferenceResult, Instance, Iteration, ListLen, Position, SigParam, Signature, Step, Ty, TyKind,
     TypeDefKind, Value, body_types, decision_tree, declared_fields, derived_op, dispose_handler,
-    fields_of, is_text, lifecycle_handler, literal_value, prelude_item, result_type, signature,
-    subst, type_def, type_header, value_type,
+    fields_of, is_text, lifecycle_handler, literal_value, module_type_errors, prelude_item,
+    result_type, signature, subst, type_def, type_header, value_type,
 };
 
 use crate::ir::{
@@ -54,6 +54,12 @@ use crate::ir::{
     WIRE,
 };
 use crate::{Entry, InstanceKey};
+
+/// Whether type checking refused any part of the program.
+fn has_type_errors(db: &dyn Db, program: Program) -> bool {
+    let mut modules = program.modules(db).iter();
+    modules.any(|&m| !module_type_errors(db, program, m).is_empty())
+}
 
 /// The graph of an instance: a function, test or module-level value, or
 /// the code of a closure in one, before checks and reference counts are
@@ -596,11 +602,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     fn concrete(&self, instance: &Instance<'db>) -> Option<Instance<'db>> {
         let concrete = |f: &Filling<'db>| match f {
             Filling::Function(i) => self.concrete(i).map(Filling::Function),
-            Filling::Slot(k) => self
-                .fillings
-                .get(*k as usize)
-                .cloned()
-                .map(Filling::Function),
+            Filling::Slot(k) => self.filler(*k).map(Filling::Function),
         };
         let fillings = instance
             .fillings
@@ -624,6 +626,19 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         })
     }
 
+    /// The function that fills a slot of the instance. A program with a type
+    /// error may lack it, and traps where the slot is called. In any other
+    /// it is a mistake of the compiler, never one of the program.
+    fn filler(&self, slot: u32) -> Option<Instance<'db>> {
+        let found = self.fillings.get(slot as usize).cloned();
+        assert!(
+            found.is_some() || has_type_errors(self.db, self.program),
+            "internal error: nothing fills slot {slot} of {:?}, though the program has no type error",
+            self.owner,
+        );
+        found
+    }
+
     /// The function a callee calls, as a concrete instance: a declared
     /// function, an instance of a generic one, or what fills a slot.
     fn callee_instance(&self, callee: &Callee<'db>) -> Option<Instance<'db>> {
@@ -635,7 +650,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 parts: Vec::new(),
             }),
             Callee::Instance(instance) => self.concrete(instance),
-            Callee::Slot(slot) => self.fillings.get(*slot as usize).cloned(),
+            Callee::Slot(slot) => self.filler(*slot),
             _ => None,
         }
     }

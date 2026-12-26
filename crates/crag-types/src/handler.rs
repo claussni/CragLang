@@ -46,9 +46,10 @@ use crag_hir::{
 
 use crate::body_types;
 use crate::def::{TypeDefKind, TypeLowerer, prelude_item, signature, type_def, type_header};
-use crate::generic::{CallSite, Instance, bind, instantiate};
+use crate::generic::{CallSite, Instance, bind, instantiate_handler};
 use crate::group::{function_effects, result_type};
 use crate::relate::{is_subtype, parent, subst};
+use crate::resource::type_parts;
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Ty, TyKind};
 
@@ -203,7 +204,7 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
         let name = *functions[0].name(db);
         let at_type = CallSite {
             module: *item.module(db),
-            caller: None,
+            caller: Some(item),
         };
         let mut fits = Vec::new();
         for &function in &functions {
@@ -282,10 +283,11 @@ pub fn lifecycle_handler<'db>(
             let function_args: Vec<Ty<'db>> = function.args.iter().map(|&t| in_args(t)).collect();
             let at_type = CallSite {
                 module: *item.module(db),
-                caller: None,
+                caller: args.iter().find_map(|&t| param_owner(db, t)),
             };
             let function =
-                instantiate(db, program, function.function, &function_args, at_type).ok()?;
+                instantiate_handler(db, program, function.function, &function_args, at_type)
+                    .ok()?;
             HandlerCode::Function(function)
         }
         HandlerCode::Closure { expr, .. } => HandlerCode::Closure {
@@ -301,6 +303,17 @@ pub fn lifecycle_handler<'db>(
         ty: in_args(handler.ty),
         clause: handler.clause,
     })
+}
+
+/// The declaration whose type parameters a type names, if it names any: in
+/// its body, their slots fill what a handler of the type asks of them.
+fn param_owner<'db>(db: &'db dyn Db, ty: Ty<'db>) -> Option<ItemId<'db>> {
+    match ty.kind(db) {
+        TyKind::Param(owner, ..) => *owner,
+        _ => type_parts(db, ty)
+            .into_iter()
+            .find_map(|t| param_owner(db, t)),
+    }
 }
 
 /// The `Dispose` handler of a type, or of the nearest type it spreads that
@@ -442,7 +455,10 @@ fn fit<'db>(
     if !is_subtype(db, program, ty, member) {
         return None;
     }
-    Some((instantiate(db, program, function, &args, at).ok()?, ty))
+    Some((
+        instantiate_handler(db, program, function, &args, at).ok()?,
+        ty,
+    ))
 }
 
 /// The form of a kind's handlers for a declaring type.

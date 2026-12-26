@@ -70,9 +70,11 @@ use crate::generic::{
     Filling, FitError, FormBound, MarkerBound, bind, bounds, bounds_follow, form_def, mentions,
     mentions_any, slots, type_param_names,
 };
+use crate::group::result_type;
 use crate::handler::{HandlerCode, declaring, dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
+use crate::serving::serving;
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// Whether a form is a resource form: one of its functions is marked
@@ -91,7 +93,11 @@ pub fn resource_form<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) 
 /// functions would leave the rest unreleased (§23.2 rule 3; ruling 31 of
 /// 2026-12-25).
 #[crag_db::tracked(returns(ref))]
-fn resource_forms<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<ItemId<'db>> {
+pub(crate) fn resource_forms<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+) -> Vec<ItemId<'db>> {
     if *item.kind(db) != ItemKind::Type {
         return Vec::new();
     }
@@ -580,8 +586,8 @@ fn defined_with<'db>(
 
 /// Whether `function` is what a resource form asks of a declared type for
 /// `slot`: it takes the type with whatever arguments the declaration
-/// allows, so not `Box[Int]` alone, nor `Box[T]` only for some `T`
-/// (§23.2 rule 3). `ty` is the type with its own type parameters.
+/// allows, so not `Box[Int]` alone, nor `Box[T]` only for some `T`, and
+/// gives what the slot gives (§23.2 rule 3). `ty` is the type with its own type parameters.
 fn defines_for_every<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -593,8 +599,11 @@ fn defines_for_every<'db>(
     let TyKind::Named(item, _) = ty.kind(db) else {
         return false;
     };
-    defined_with(db, program, function, form, slot, ty)
-        .is_some_and(|args| bounds_follow(db, program, function, &args, *item))
+    defined_with(db, program, function, form, slot, ty).is_some_and(|args| {
+        let given = result_type(db, program, function);
+        gives(db, program, (function, &args, given), (form, slot), ty)
+            && bounds_follow(db, program, function, &args, *item)
+    })
 }
 
 /// Whether the module of a declared type defines what a resource form
@@ -607,10 +616,9 @@ fn defined<'db>(
     slot: ItemId<'db>,
 ) -> bool {
     let ty = declaring(db, program, type_identity(db, program, item));
-    item_tree(db, *item.module(db))
-        .items
+    serving(db, program, item)
         .iter()
-        .any(|other| defines_for_every(db, program, other.id, form, slot, ty))
+        .any(|&(s, f)| s == slot && defines_for_every(db, program, f, form, slot, ty))
 }
 
 /// Whether the module of the resource type that `bound` is asked of lacks
@@ -631,22 +639,49 @@ pub(crate) fn lacks_function<'db>(
         && !defined(db, program, *item, bound.form, slot)
 }
 
-/// Whether `function` is the function that the type a resource form is
-/// asked of defines in its own module for `slot`. A resource form is
-/// nominal, so nothing else that happens to be visible where a call is
-/// written stands in for it (§23.2 rules 2 and 3, §23.3.4 rule 7; ruling 12
-/// in `docs/agents/decisions.md`). That of a parent is none (ruling 31 of
-/// 2026-12-25), and a type parameter has none.
-pub(crate) fn own_function<'db>(
+/// The functions that the type a resource form is asked of has for `slot`:
+/// those its own module defines, visible where the form is asked or not. A
+/// resource form is nominal, so nothing else stands in for them (§23.2
+/// rules 2 and 3, §23.3.4 rule 7; ruling 12 in `docs/agents/decisions.md`).
+/// Those of a parent are none (ruling 31 of 2026-12-25), and a type
+/// parameter has none. Of the results only what is written counts here.
+pub(crate) fn own_functions<'db>(
     db: &'db dyn Db,
     program: Program,
-    function: ItemId<'db>,
     bound: &FormBound<'db>,
     slot: ItemId<'db>,
+) -> Vec<ItemId<'db>> {
+    let Some(&ty) = bound.args.first() else {
+        return Vec::new();
+    };
+    let TyKind::Named(item, _) = ty.kind(db) else {
+        return Vec::new();
+    };
+    let own = |f: ItemId<'db>| {
+        let args = defined_with(db, program, f, bound.form, slot, ty)?;
+        let written = signature(db, program, f).result;
+        gives(db, program, (f, &args, written), (bound.form, slot), ty).then_some(f)
+    };
+    serving(db, program, *item)
+        .iter()
+        .filter(|&&(s, _)| s == slot)
+        .filter_map(|&(_, f)| own(f))
+        .collect()
+}
+
+/// Whether what a function gives with its type arguments is what a slot of
+/// a form gives for the type `ty`. A result that is not known is not wrong.
+fn gives<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    (function, args, given): (ItemId<'db>, &[Ty<'db>], Option<Ty<'db>>),
+    (form, slot): (ItemId<'db>, ItemId<'db>),
+    ty: Ty<'db>,
 ) -> bool {
-    bound.args.first().is_some_and(|&ty| {
-        matches!(ty.kind(db), TyKind::Named(item, _) if item.module(db) == function.module(db))
-            && defines(db, program, function, bound.form, slot, ty)
+    let wanted = signature(db, program, slot).result;
+    given.zip(wanted).is_none_or(|(given, wanted)| {
+        let given = subst(db, program, given, function, args);
+        is_subtype(db, program, given, subst(db, program, wanted, form, &[ty]))
     })
 }
 
@@ -1002,6 +1037,18 @@ fn written_arguments<'db>(
     errors
 }
 
+/// The types a type is written with: its arguments, fields, parameters and
+/// result, or members.
+pub(crate) fn type_parts<'db>(db: &'db dyn Db, ty: Ty<'db>) -> Vec<Ty<'db>> {
+    match ty.kind(db) {
+        TyKind::Error | TyKind::Param(..) => Vec::new(),
+        TyKind::Builtin(_, args) | TyKind::Named(_, args) => args.clone(),
+        TyKind::Record { fields, .. } => fields.iter().map(|(_, t)| *t).collect(),
+        TyKind::Fn { params, result, .. } => params.iter().copied().chain([*result]).collect(),
+        TyKind::Union(members) => members.clone(),
+    }
+}
+
 /// The type arguments in a type, at any depth, that `refused_arguments`
 /// refuses.
 pub(crate) fn refused_within<'db>(
@@ -1009,19 +1056,12 @@ pub(crate) fn refused_within<'db>(
     program: Program,
     ty: Ty<'db>,
 ) -> Vec<FitError<'db>> {
-    let parts: Vec<Ty<'db>> = match ty.kind(db) {
-        TyKind::Error | TyKind::Param(..) => Vec::new(),
-        TyKind::Builtin(_, args) | TyKind::Named(_, args) => args.clone(),
-        TyKind::Record { fields, .. } => fields.iter().map(|(_, t)| *t).collect(),
-        TyKind::Fn { params, result, .. } => params.iter().copied().chain([*result]).collect(),
-        TyKind::Union(members) => members.clone(),
-    };
     let mut refused = Vec::new();
     if let TyKind::Named(item, args) = ty.kind(db) {
         let args: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
         refused.extend(refused_arguments(db, program, *item, &args));
     }
-    for part in parts {
+    for part in type_parts(db, ty) {
         refused.extend(refused_within(db, program, part));
     }
     refused

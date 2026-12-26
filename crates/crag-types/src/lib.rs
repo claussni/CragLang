@@ -31,7 +31,6 @@ mod c;
 mod canonical;
 pub use c::{CForm, NON_FINITE};
 mod case;
-mod circle;
 mod decision;
 mod def;
 mod derive;
@@ -47,6 +46,7 @@ mod refine;
 mod relate;
 mod resource;
 mod result;
+mod serving;
 mod transport;
 mod ty;
 
@@ -157,6 +157,5 @@ pub fn module_type_errors<'db>(
         let private = transport::private_type_errors(db, program, owner);
         errors.extend(private.into_iter().map(|e| (owner, e)));
     }
-    errors.extend(circle::circle_errors(db, program, module));
     errors
 }

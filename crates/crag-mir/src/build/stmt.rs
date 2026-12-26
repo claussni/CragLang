@@ -356,7 +356,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     pub(super) fn filled(&self, filling: &Filling<'db>) -> Option<Instance<'db>> {
         match filling {
             Filling::Function(instance) => self.concrete(instance),
-            Filling::Slot(k) => self.fillings.get(*k as usize).cloned(),
+            Filling::Slot(k) => self.filler(*k),
         }
     }
 
