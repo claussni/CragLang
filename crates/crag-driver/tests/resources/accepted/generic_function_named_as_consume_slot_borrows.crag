@@ -1,0 +1,22 @@
+// §23.2 rule 3: "a function that takes a type parameter there, however bounded,
+// is not one" (a consume function). Rule 7: "Every other function of a resource
+// form borrows (§23.3.3). So does any other function with a parameter of the
+// resource type." So the generic `finish` may be called on the borrow of a
+// `Res`; the consume function `finish` is the one written for `Two`.
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Two(n: Int) is Ending
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn finish[U](x: U) -> () where U is Resource {
+  ()
+}
+
+fn f(r: Res) -> () {
+  finish(r)
+}

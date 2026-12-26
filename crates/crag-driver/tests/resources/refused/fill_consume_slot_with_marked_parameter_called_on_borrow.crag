@@ -1,0 +1,14 @@
+// §23.2 rule 3: "A consume function is written for the type: its first
+// parameter names it, so a function that takes a type parameter there, however
+// bounded, is not one." Rule 7: "So does any other function with a parameter of
+// the resource type" (it borrows). So the call in `f` releases nothing and is
+// no fault: the one mistake is that `Two` has no `close` of its own. [E0668]
+opaque type Two(n: Int) is Closable
+
+fn close[U](x: U) -> () | CloseError where U is Resource {
+  ()
+}
+
+fn f(t: Two) -> () | CloseError {
+  t.close()
+}

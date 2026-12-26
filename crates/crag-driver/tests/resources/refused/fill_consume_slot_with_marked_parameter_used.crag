@@ -1,0 +1,23 @@
+// §23.2 rule 3: "A consume function is written for the type: its first
+// parameter names it, so a function that takes a type parameter there, however
+// bounded, is not one." The fault is that of the declaration; ruling 25: "one
+// mistake gives one error", so handing a `Two` to `hold` gives no second one.
+// [E0668]
+opaque type Two(n: Int) is Closable
+
+fn close[U](x: U) -> () | CloseError where U is Resource {
+  ()
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn hold[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  x.close()
+}
+
+fn f() -> () | CloseError {
+  hold(two)
+}

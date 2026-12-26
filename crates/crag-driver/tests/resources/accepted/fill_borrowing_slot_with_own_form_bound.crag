@@ -1,0 +1,29 @@
+// §23.2 rule 3: "The functions that only borrow may be generic, when their type
+// parameter takes a resource (§23.1)." §23.1 item 2: "unless it is required to
+// be a resource, by where T is Resource or by a resource form as its bound".
+// Both types name `Looks` (rule 2: "A type fits it only by naming it with is"),
+// so the one `look` serves both; each has a `finish` of its own.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+opaque type Six(n: Int) is Looks
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn finish(s: Six) -> () {
+  ()
+}
+
+fn look[U: Looks](x: U) -> Int {
+  1
+}
+
+fn f(t: Two, s: Six) -> Int {
+  t.look() + s.look()
+}

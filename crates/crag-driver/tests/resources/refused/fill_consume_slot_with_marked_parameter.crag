@@ -1,0 +1,9 @@
+// §23.2 rule 3: "A consume function is written for the type: its first
+// parameter names it, so a function that takes a type parameter there, however
+// bounded, is not one." The U of this `close` takes a `Two`, but nothing
+// written for `Two` closes it. [E0668]
+opaque type Two(n: Int) is Closable
+
+fn close[U](x: U) -> () | CloseError where U is Resource {
+  ()
+}

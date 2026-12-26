@@ -1,0 +1,9 @@
+// §23.2 rule 3: "A consume function is written for the type: its first
+// parameter names it, so a function that takes a type parameter there, however
+// bounded, is not one." A `close[T](b: Box[T])` would name `Box`; the first
+// parameter of this one is the type parameter alone. [E0668]
+opaque type Box[T](item: T) is Closable
+
+fn close[U](x: U) -> () | CloseError where U is Resource {
+  ()
+}

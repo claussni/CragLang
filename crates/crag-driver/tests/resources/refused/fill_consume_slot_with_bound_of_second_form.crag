@@ -1,0 +1,17 @@
+// §23.2 rule 3: "A consume function is written for the type: its first
+// parameter names it, so a function that takes a type parameter there, however
+// bounded, is not one." `Two` names `Closable` and has its `close`, so the U of
+// `finish` takes a `Two`; still `Two` has no `finish` of its own. [E0668]
+form Ending[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Two(n: Int) is { Closable, Ending }
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn finish[U: Closable](x: U) -> () {
+  ()
+}

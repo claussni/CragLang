@@ -1803,6 +1803,27 @@ fn the_types_own_function_fills_the_slot_beside_a_generic_one() {
     assert_eq!(stdout(&output), "own finish\nlook 2\n");
 }
 
+#[test]
+fn the_types_own_close_runs_beside_a_generic_one_for_resources() {
+    // §23.2 rule 3: "a function that takes a type parameter there, however
+    // bounded, is not one" (a consume function). §23.3.4 rule 7: "The slots
+    // of a resource form are filled only by the type's own functions".
+    // §5.6.1: "A concrete type beats a type parameter." So the binding and
+    // the form both release a `Two` with its own `close`.
+    let body = "opaque type Two(n: Int) is Closable\n\n\
+                fn close(t: Two) -> () | CloseError {\n  printLine(\"own close\")\n}\n\n\
+                fn close[U](x: U) -> () | CloseError where U is Resource {\n  \
+                printLine(\"any close\")\n}\n\n\
+                fn two() -> Two {\n  Two(n: 2)\n}\n\n\
+                fn hold[T: Closable](mk: () -> T) -> () | CloseError {\n  \
+                ext x = mk()\n  x.close()\n}\n\n\
+                fn main() -> () {\n  ext t = two()\n  let first = t.close()\n  \
+                let second = hold(two)\n}\n";
+    let output = run("own-close-beside-marked", body);
+    assert!(output.status.success(), "{}", all_of(&output));
+    assert_eq!(stdout(&output), "own close\nown close\n");
+}
+
 // ---- The must-refuse table (`tests/resources/`) ----
 
 /// The programs of one group of the table, by file name: each is written

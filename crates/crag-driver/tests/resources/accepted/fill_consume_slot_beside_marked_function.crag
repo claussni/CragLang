@@ -1,0 +1,32 @@
+// §23.3.4 rule 7: "The slots of a resource form are filled only by the type's
+// own functions, or by the same slot of a generic caller." §5.6.1: "A concrete
+// type beats a type parameter." `Two` has a `close` of its own, which releases
+// it on the binding and through the form; the generic one, which takes a `Two`
+// too, stands beside it.
+opaque type Two(n: Int) is Closable
+
+fn close(t: Two) -> () | CloseError {
+  ()
+}
+
+fn close[U](x: U) -> () | CloseError where U is Resource {
+  ()
+}
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn hold[T: Closable](mk: () -> T) -> () | CloseError {
+  ext x = mk()
+  x.close()
+}
+
+fn f() -> () | CloseError {
+  ext t = two()
+  t.close()
+}
+
+fn g() -> () | CloseError {
+  hold(two)
+}
