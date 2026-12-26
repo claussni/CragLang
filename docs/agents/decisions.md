@@ -1378,3 +1378,27 @@ Format:
   whether the module defines the function is itself decided by fitting,
   so it does not end).
 - By: implementer, 2026-12-25
+
+## 2026-12-26: A consume function is written for its type (ruling 37)
+- Context: §23.2 rule 3, §23.3.4 rule 7; tests for the review of steps 2
+  and 2a of the plan `resource-declaration`.
+- Decision: the first parameter of a consume function names the resource
+  type. A function that takes a type parameter there, whatever its bound
+  or marker, is no consume function of any type (E0668 at a type that has
+  no other). `close[T](g: Guard[T])` names its type and stays allowed.
+  The functions of a form that only borrow may be generic, when their
+  type parameter takes a resource.
+- Alternatives: one generic consume function for several types of a
+  module.
+- By: maintainer, 2026-12-26 (recorded by the session; §23.2)
+
+## 2026-12-26: The bundled specification stays behind the live one
+- Context: the live specification was at revision 1183 on 2026-12-26. It
+  now has sets (`in`), `has`, forms with fields, `protocol` and record
+  types in braces, and neither parents nor open records.
+- Decision: `spec.md` stays on the state of revision 1050, with ruling 37
+  added, until a plan for the new declarations is approved. Steps 1, 2
+  and 2a are finished against that state.
+- Alternatives: importing the export now (rejected: `std`, the parser and
+  every test are written in the old syntax).
+- By: session, 2026-12-26, for the maintainer to confirm
