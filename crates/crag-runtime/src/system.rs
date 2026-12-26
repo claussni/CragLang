@@ -74,6 +74,47 @@ macro_rules! system_stack_fn {
     };
 }
 
+/// Defines a runtime function as `system_stack_fn!` does, whose body also
+/// learns which frame called it: the context's `call_sp` has the stack
+/// pointer at the function's entry, just below the calling frame's own, and
+/// `call_fp` that frame's frame pointer.
+macro_rules! framed_fn {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block
+    ) => {
+        $(#[$meta])*
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        pub(crate) unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+            std::arch::naked_asm!(
+                "mov [rdi + {call_sp}], rsp",
+                "mov [rdi + {call_fp}], rbp",
+                "push rbx",
+                "mov rbx, rsp",
+                "mov rax, [rdi + {worker}]",
+                "mov rsp, [rax]",
+                "and rsp, -16",
+                "call {entry}",
+                "mov rsp, rbx",
+                "pop rbx",
+                "ret",
+                call_sp = const std::mem::offset_of!($crate::fiber::TaskContext, call_sp),
+                call_fp = const std::mem::offset_of!($crate::fiber::TaskContext, call_fp),
+                worker = const std::mem::offset_of!($crate::fiber::TaskContext, worker),
+                entry = sym $name::entry,
+            )
+        }
+
+        #[doc(hidden)]
+        mod $name {
+            use super::*;
+
+            pub(super) unsafe extern "C" fn entry($($arg: $ty),*) $(-> $ret)? $body
+        }
+    };
+}
+
 /// Defines a runtime function that runs on the system stack, as
 /// `system_stack_fn!` does, and may suspend the fiber: when its body has
 /// called `sched::suspend`, the function leaves a switch frame on the

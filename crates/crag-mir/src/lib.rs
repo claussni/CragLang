@@ -61,7 +61,7 @@ pub use ir::{
     Local, LocalDecl, MirBody, Operand, Place, Rvalue, Statement, TREE, TREE_HASH, Terminator,
     TrapKind, WIRE,
 };
-pub use liveness::{Lent, Liveness, compute_liveness, insert_drops, insert_rc_ops};
+pub use liveness::{Lent, Liveness, compute_liveness, insert_counts};
 pub use reuse::insert_reuse;
 
 /// A function, test or module-level value, or the code of a closure in
@@ -257,8 +257,10 @@ pub fn mir<'db>(
     }
     let lent = borrow::lend(db, program, instance, &mut body);
     let live = compute_liveness(&body, lent.clone());
-    insert_rc_ops(&mut body, &live);
-    insert_drops(&mut body, &live);
+    let types: Vec<_> = body.locals.iter().map(|l| l.ty).collect();
+    insert_counts(&mut body, &live, &|l| {
+        crag_types::may_dispose(db, program, types[l.index()])
+    });
     if tier == Tier::Optimizing {
         insert_reuse(db, program, &mut body);
         elide_rc(db, program, &mut body, &lent);

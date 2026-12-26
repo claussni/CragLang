@@ -53,7 +53,7 @@ use crag_types::{
 
 use crate::build::counted;
 use crate::ir::{BlockId, Local, LocalDecl, MirBody, Place, Rvalue, Statement, Terminator};
-use crate::liveness::holds;
+use crate::liveness::{Leaving, holds};
 
 /// Turns the releases of records into reclaims, with the fields they keep
 /// and the records built in their boxes.
@@ -61,6 +61,7 @@ pub fn insert_reuse<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'
     lift_releases(db, program, body);
     let graph = Graph::of(body);
     let held = holds(body);
+    let leaving = Leaving::of(body);
     let mut tokens = HashSet::new();
     for b in 0..body.blocks.len() {
         let mut i = 0;
@@ -101,9 +102,11 @@ pub fn insert_reuse<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'
                     });
                     // The paths that leave without the record free the box.
                     for e in exits {
-                        body.blocks[e]
-                            .statements
-                            .insert(0, Statement::Release(token));
+                        let free = match leaving.start[e] {
+                            true => Statement::Leave(token),
+                            false => Statement::Release(token),
+                        };
+                        body.blocks[e].statements.insert(0, free);
                     }
                     tokens.insert(token);
                     Some(token)
@@ -373,6 +376,7 @@ fn calls(terminator: &Terminator<'_>) -> bool {
             | Terminator::CallValue { .. }
             | Terminator::TailCall { .. }
             | Terminator::TailCallValue { .. }
+            | Terminator::Deliver { .. }
     )
 }
 

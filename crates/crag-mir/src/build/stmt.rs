@@ -181,11 +181,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 };
                 let op = self.expr(*value);
                 let op = self.typed(op, self.ty(*value));
-                let unit = Ty::unit(self.db);
-                self.assign(
-                    unit,
-                    Rvalue::Intrinsic(Intrinsic::SignalEmit { qualifier }, vec![op]),
-                );
+                self.deliver(Intrinsic::SignalEmit { qualifier }, vec![op]);
             }
             Stmt::On { handler, .. } => {
                 let f = self.expr(*handler);

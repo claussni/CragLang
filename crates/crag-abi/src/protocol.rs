@@ -35,7 +35,7 @@ use crate::{
 
 /// The version of the protocol, raised whenever a message changes, or
 /// the values a message may carry, such as the kinds of traps.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// The longest body a frame may have; a longer length means the stream is
 /// corrupt.
@@ -689,6 +689,7 @@ impl WriteProtocol for Writer {
             w.u8(match h.kind {
                 HandlerKind::Transaction => 0,
                 HandlerKind::Trap => 1,
+                HandlerKind::Dispose => 2,
             });
         });
         self.text(&o.module);
@@ -911,6 +912,7 @@ impl ReadProtocol for Reader<'_> {
                     kind: match r.u8()? {
                         0 => HandlerKind::Transaction,
                         1 => HandlerKind::Trap,
+                        2 => HandlerKind::Dispose,
                         tag => return Err(invalid(format!("a handler kind with the tag {tag}"))),
                     },
                 })

@@ -106,6 +106,10 @@ pub struct TaskContext {
     pub(crate) caught_kind: AtomicU64,
     pub(crate) caught_position: AtomicU64,
     pub(crate) caught_ret: AtomicUsize,
+    /// Where the frame lies that called the `framed_fn!` running: the stack
+    /// pointer at the function's entry, and the frame's frame pointer.
+    pub(crate) call_sp: AtomicUsize,
+    pub(crate) call_fp: AtomicUsize,
     /// What the suspended fiber waits for, as far as a cancellation can
     /// call it off or must pass it on.
     pub(crate) waiting: Mutex<Option<Waiting>>,
@@ -231,6 +235,8 @@ pub struct Fiber {
     /// The boxes it dropped whose dispose handlers have yet to run, while it
     /// is on no worker; the worker's heap has them while it runs.
     disposals: VecDeque<*mut u8>,
+    /// What code that a trap or a rerun left held and has not given up yet.
+    pub(crate) leaving: crate::leave::Leaving,
     /// The dispose handlers that run, innermost last.
     pub(crate) disposing: Vec<Disposing>,
     /// How its code ended, while it runs the dispose handlers of what it
@@ -285,6 +291,8 @@ impl Fiber {
             caught_kind: AtomicU64::new(0),
             caught_position: AtomicU64::new(0),
             caught_ret: AtomicUsize::new(0),
+            call_sp: AtomicUsize::new(0),
+            call_fp: AtomicUsize::new(0),
             waiting: Mutex::new(None),
             pinned: AtomicU64::new(0),
             lazy: Mutex::new(Vec::new()),
@@ -311,6 +319,7 @@ impl Fiber {
             ext: None,
             signals: Default::default(),
             disposals: VecDeque::new(),
+            leaving: Default::default(),
             disposing: Vec::new(),
             ended: None,
             detached: false,
@@ -354,18 +363,17 @@ impl Fiber {
     }
 
     /// Readies the fiber, which has stopped, to call the function at `func`
-    /// with `arg`, on its stack from the top.
+    /// with `arg`, on its stack from the top. The side stack stays as the
+    /// fiber left it: environments there may still be needed (see `leave`).
     ///
     /// # Safety
     ///
     /// As for `new`, with one parameter; and what the fiber left on its
-    /// stacks is dead.
+    /// machine stack is dead.
     pub(crate) unsafe fn restart(&mut self, stub: usize, func: usize, arg: u64) {
         let ctx = &self.ctx;
         ctx.status.store(0, Ordering::Relaxed);
         ctx.raise.store(0, Ordering::Relaxed);
-        ctx.side_ptr.store(0, Ordering::Relaxed);
-        ctx.side_end.store(0, Ordering::Relaxed);
         crate::cancel::waited(ctx);
         self.args = Box::new([arg]);
         self.lay_start(stub, func);

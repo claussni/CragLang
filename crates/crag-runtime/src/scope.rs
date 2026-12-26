@@ -30,7 +30,9 @@
 //! A task that traps cancels the others, and once all are taken the parent
 //! traps with its kind (§10.4). From its start to its end the parent is in
 //! a region where cancellation waits: cancelling it cancels the scope's
-//! tasks instead, and the parent stops at the scope's end (§11.7.4).
+//! tasks instead, and the parent stops at the scope's end (§11.7.4). When
+//! the scope ends by a trap, that goes on, and a handler that takes it runs
+//! no further than to its next check.
 //!
 //! With a limit, a task that would exceed it waits, with the fiber that
 //! started it, until a running one finishes. A task started cancelled
@@ -414,10 +416,12 @@ suspending_fn!(
             } else if state.unfinished == 0 {
                 if let Some((kind, position)) = state.trap {
                     // The parent never reaches the scope's end, so its
-                    // reference ends here.
+                    // reference and the region where cancellation waits
+                    // end here.
                     raise(ctx, kind, position);
                     waited(ctx);
                     Arc::decrement_strong_count(ptr);
+                    cancel::trap_leaves_region(ctx);
                 }
                 Some(Words(SCOPE_DONE, 0))
             } else {

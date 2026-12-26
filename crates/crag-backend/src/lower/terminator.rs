@@ -159,19 +159,17 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let dsts = self.locals[dst.index()].clone();
                 self.layouts[dst.index()].ok_or("values of this type")?;
                 let handlers = handlers(unwind, catch);
-                self.push(match handlers.is_empty() {
-                    true => Inst::CallIndirect {
-                        callee: code,
-                        args,
-                        dsts,
-                    },
-                    false => Inst::TryCallIndirect {
-                        callee: code,
-                        args,
-                        dsts,
-                        handlers,
-                    },
-                });
+                self.call_value(code, args, dsts, handlers);
+                self.end(Term::Jump(block(*target)), None);
+            }
+            Terminator::Deliver {
+                op,
+                args,
+                target,
+                unwind,
+                catch,
+            } => {
+                self.deliver(*op, args, handlers(unwind, catch))?;
                 self.end(Term::Jump(block(*target)), None);
             }
             Terminator::TailCallValue { callee, args, .. } => {
@@ -318,6 +316,25 @@ impl<'a, 'db> Lower<'a, 'db> {
             true => Inst::Call { func, args, dsts },
             false => Inst::TryCall {
                 func,
+                args,
+                dsts,
+                handlers,
+            },
+        });
+    }
+
+    /// Calls the code at an address.
+    pub(super) fn call_value(
+        &mut self,
+        callee: VReg,
+        args: Vec<VReg>,
+        dsts: Vec<VReg>,
+        handlers: Vec<(HandlerKind, LirBlockId)>,
+    ) {
+        self.push(match handlers.is_empty() {
+            true => Inst::CallIndirect { callee, args, dsts },
+            false => Inst::TryCallIndirect {
+                callee,
                 args,
                 dsts,
                 handlers,

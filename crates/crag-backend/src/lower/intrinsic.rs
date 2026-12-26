@@ -870,6 +870,10 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             (Intrinsic::SignalReset, [mark, ..]) => {
                 let mark = word(&self.operand(mark, int)?)?;
+                if self.outlives {
+                    self.unwound(mark);
+                    return Ok(Vec::new());
+                }
                 self.push(Inst::CallRuntime {
                     func: RuntimeFn::SignalReset,
                     args: vec![mark],
@@ -877,8 +881,9 @@ impl<'a, 'db> Lower<'a, 'db> {
                 });
                 Ok(Vec::new())
             }
-            (Intrinsic::Dispose, []) => {
-                self.dispose();
+            (Intrinsic::Unwound, [mark]) => {
+                let mark = word(&self.operand(mark, int)?)?;
+                self.unwound(mark);
                 Ok(Vec::new())
             }
             (Intrinsic::SignalOn, [handler, base]) => {
@@ -907,58 +912,6 @@ impl<'a, 'db> Lower<'a, 'db> {
                     args: vec![code, env, table, packed, base],
                     dsts: Vec::new(),
                 });
-                Ok(Vec::new())
-            }
-            (Intrinsic::SignalEmit { qualifier }, [signal]) => {
-                let signal_ty = self.operand_ty(signal, ty);
-                let signal_layout = layout(self.db, self.program, signal_ty);
-                let boxed = match signal_layout {
-                    Some(Layout::Box) => true,
-                    Some(Layout::Zero | Layout::Tag) => false,
-                    _ => return Err("signals of this type"),
-                };
-                let words = self.operand(signal, signal_ty)?;
-                let info = self.signal_info(signal_ty, boxed);
-                let list = self.cell_list(signal_ty)?;
-                let [w0, w1] = self.pad(words.clone());
-                let qualifier = self.constant(i64::from(qualifier));
-                let held = self.runtime(RuntimeFn::SignalEmit, vec![qualifier, list, w0, w1, info]);
-                let (deliver, done) = (self.new_block(), self.new_block());
-                self.end(
-                    Term::Branch {
-                        cond: held,
-                        then: deliver,
-                        otherwise: done,
-                    },
-                    Some(deliver),
-                );
-                let trapped = self.deliver(w0, info);
-                self.count_words(signal_layout, signal_ty, &words, Self::release)?;
-                self.end(Term::Jump(done), Some(trapped));
-                self.count_words(signal_layout, signal_ty, &words, Self::release)?;
-                self.pass_trap(done);
-                Ok(Vec::new())
-            }
-            (Intrinsic::SignalDrain, []) => {
-                let (head, take, done) = (self.new_block(), self.new_block(), self.new_block());
-                self.end(Term::Jump(head), Some(head));
-                let out = self.scratch();
-                let list = self.runtime(RuntimeFn::SignalNext, vec![out]);
-                let none = self.constant(SIGNAL_NONE as i64);
-                let more = self.cmp(Cond::Ne, list, none);
-                self.end(
-                    Term::Branch {
-                        cond: more,
-                        then: take,
-                        otherwise: done,
-                    },
-                    Some(take),
-                );
-                let w0 = self.load(out, 0);
-                let info = self.load(out, 16);
-                let trapped = self.deliver(w0, info);
-                self.end(Term::Jump(head), Some(trapped));
-                self.pass_trap(done);
                 Ok(Vec::new())
             }
             (Intrinsic::ScopeNew, [limit]) => {

@@ -602,9 +602,12 @@ pub enum Intrinsic<'db> {
     /// Forgets the handlers since the mark; the function values after it,
     /// those handlers, stay live until then.
     SignalReset,
-    /// Runs the dispose handlers of what a trap dropped on its way to the
-    /// handler that takes it (§8.3.1, §13.3).
-    Dispose,
+    /// Gives up what a trap or a rerun left on its way here, `Leave`d
+    /// values of this code included, runs the dispose handlers of it, and
+    /// ends the signal handlers since the mark, each once every value
+    /// created under it is gone (§8.3.1, §11.3, §13.3). It comes before the
+    /// side stack is reset, where the handlers' environments may be.
+    Unwound,
 }
 
 impl Intrinsic<'_> {
@@ -654,7 +657,7 @@ impl Intrinsic<'_> {
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
             | Intrinsic::SignalReset
-            | Intrinsic::Dispose
+            | Intrinsic::Unwound
             | Intrinsic::TestFailure
             | Intrinsic::Site(_) => true,
             Intrinsic::Sleep
@@ -867,7 +870,7 @@ impl Intrinsic<'_> {
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
             | Intrinsic::SignalReset
-            | Intrinsic::Dispose => false,
+            | Intrinsic::Unwound => false,
         }
     }
 }
@@ -890,6 +893,24 @@ pub enum Statement<'db> {
     Retain(Local),
     /// Gives up the local's reference, freeing the value with the last.
     Release(Local),
+    /// Hands the local's reference over to be given up in its turn, once a
+    /// trap or a rerun has left the code: only statements that run no other
+    /// code come between this and the trap, or the `Unwound` where it
+    /// landed. A `Release` there would run dispose handlers in the middle of
+    /// it, and could free what a signal handler still needs (§11.3). What
+    /// was left last goes first, so values are left in the order they were
+    /// made (§13.1).
+    Leave(Local),
+    /// Keeps the locals alive up to here: the function values of signal
+    /// handlers that are still registered where the code traps.
+    Hold(Vec<Local>),
+    /// The value of the local, which may have dispose handlers to run, was
+    /// there before the signal handler just registered and lives on: a trap
+    /// gives it up after that handler (§13.1).
+    Outlive(Local),
+    /// The local's reference is about to be given up or handed on, so what
+    /// `Outlive` said ends.
+    Outlived(Local),
     /// Gives up the reference of a local of a record type as `Release`
     /// does, but a box whose reference it was is taken apart rather than
     /// freed (Plan §11.10.1, Specification §13.4). The `kept` locals hold
@@ -1006,6 +1027,16 @@ pub enum Terminator<'db> {
         inlined: BlockId,
         fallback: BlockId,
     },
+    /// Emits a signal or delivers those an outcome made deliverable:
+    /// `Intrinsic::SignalEmit` or `SignalDrain` with its operands. A signal
+    /// handler may run, so it has the handlers of a call.
+    Deliver {
+        op: Intrinsic<'db>,
+        args: Vec<Operand<'db>>,
+        target: BlockId,
+        unwind: Option<BlockId>,
+        catch: Option<BlockId>,
+    },
     Trap {
         kind: TrapKind,
         site: Option<ExprId>,
@@ -1035,6 +1066,12 @@ impl<'db> Terminator<'db> {
                 ..
             }
             | Terminator::CallValue {
+                target,
+                unwind,
+                catch,
+                ..
+            }
+            | Terminator::Deliver {
                 target,
                 unwind,
                 catch,
@@ -1074,6 +1111,12 @@ impl<'db> Terminator<'db> {
                 unwind,
                 catch,
                 ..
+            }
+            | Terminator::Deliver {
+                target,
+                unwind,
+                catch,
+                ..
             } => [target]
                 .into_iter()
                 .chain(unwind.as_mut())
@@ -1086,6 +1129,21 @@ impl<'db> Terminator<'db> {
             Terminator::TailCall { .. }
             | Terminator::TailCallValue { .. }
             | Terminator::Return(_) => Vec::new(),
+        }
+    }
+}
+
+impl Terminator<'_> {
+    /// Where the code goes on after a trap or a transaction's rerun left it.
+    pub fn landings(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Call { unwind, catch, .. }
+            | Terminator::CallValue { unwind, catch, .. }
+            | Terminator::Deliver { unwind, catch, .. } => {
+                unwind.iter().chain(catch).copied().collect()
+            }
+            Terminator::Trap { catch, .. } => catch.iter().copied().collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -1152,7 +1210,12 @@ impl<'db> Statement<'db> {
                 out.extend(rvalue.locals_mut());
                 out
             }
-            Statement::Retain(l) | Statement::Release(l) => vec![l],
+            Statement::Retain(l)
+            | Statement::Release(l)
+            | Statement::Leave(l)
+            | Statement::Outlive(l)
+            | Statement::Outlived(l) => vec![l],
+            Statement::Hold(locals) => locals.iter_mut().collect(),
             Statement::Reclaim { local, token, kept } => std::iter::once(local)
                 .chain(token.iter_mut())
                 .chain(kept.iter_mut().map(|(_, l)| l))
@@ -1177,7 +1240,7 @@ impl<'db> Terminator<'db> {
                 out.push(dst);
                 out
             }
-            Terminator::TailCall { args, .. } => {
+            Terminator::TailCall { args, .. } | Terminator::Deliver { args, .. } => {
                 args.iter_mut().filter_map(Operand::locals_mut).collect()
             }
             Terminator::CallValue {
@@ -1282,6 +1345,15 @@ fn statement_text<'db>(db: &'db dyn Db, statement: &Statement<'db>) -> String {
         }
         Statement::Retain(local) => format!("retain _{}", local.0),
         Statement::Release(local) => format!("release _{}", local.0),
+        // The code gives the reference up here as well; when it takes
+        // effect is not shown.
+        Statement::Leave(local) => format!("release _{}", local.0),
+        Statement::Hold(locals) => {
+            let locals: Vec<String> = locals.iter().map(|l| format!("_{}", l.0)).collect();
+            format!("hold [{}]", locals.join(", "))
+        }
+        Statement::Outlive(local) => format!("outlive _{}", local.0),
+        Statement::Outlived(local) => format!("outlived _{}", local.0),
         Statement::Reclaim { local, token, kept } => {
             let mut text = format!("reclaim _{}", local.0);
             if let Some(token) = token {
@@ -1486,6 +1558,18 @@ fn terminator_text<'db>(db: &'db dyn Db, terminator: &Terminator<'db>) -> String
         Terminator::TailCallValue { callee, args, .. } => {
             format!("tail call value {}({})", op(callee), ops(args))
         }
+        Terminator::Deliver {
+            op,
+            args,
+            target,
+            unwind,
+            ..
+        } => format!(
+            "{} -> bb{}{}",
+            rvalue_text(db, &Rvalue::Intrinsic(*op, args.clone())),
+            target.0,
+            unwind.map_or(String::new(), |u| format!(", unwind bb{}", u.0))
+        ),
         Terminator::Guard {
             func,
             inlined,

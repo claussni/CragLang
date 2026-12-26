@@ -47,10 +47,10 @@ table! {
         /// `kind` a [`TrapKind`] and `position` the byte offset of the
         /// expression that trapped in its module's source, or [`NO_POSITION`].
         ///
-        /// Called where a check fails, after the frame has released what it
-        /// holds; it never returns. It releases what the frames below hold, as
-        /// their stack maps list it, and ends the fiber (Implementation Plan
-        /// §11.4.14). The functions from here on have the C calling convention,
+        /// Called where a check fails, after the frame has handed over what it
+        /// holds (`Leave`); it never returns. It takes what the frames below
+        /// hold, as their stack maps list it, and ends the fiber
+        /// (Implementation Plan §11.4.14). The functions from here on have the C calling convention,
         /// take the task context first, and run on the system stack.
         Trap = 2 => "rt_trap",
 
@@ -148,8 +148,7 @@ table! {
         /// The queue is the task's. Until the same code calls again, or a trap
         /// leaves it, the handler runs: the boxes behind its own are kept from
         /// the code in it, and a cancellation waits (§10.4). Code that a trap
-        /// leaves does not call this for what it releases; the trap's handler
-        /// does, or the runtime runs the handlers when the task ends.
+        /// leaves calls `rt_leave` instead of releasing what it holds.
         Disposal = 14 => "rt_disposal",
 
         /// `rt_yield(ctx)`.
@@ -576,7 +575,8 @@ table! {
 
         /// `rt_signal_reset(ctx, mark)`.
         ///
-        /// Forgets the handlers registered since the mark.
+        /// Forgets the handlers registered since the mark. A block with
+        /// values named by `Outlive` ends its handlers with `Unwound` instead.
         SignalReset = 72 => "rt_signal_reset",
 
         /// `rt_signal_on(ctx, code, env, types, packed, base)`.
@@ -905,6 +905,44 @@ table! {
         /// operation on the process's budgets (`budget_op`), on side 0, those
         /// it enforces, or 1, those it sends under.
         BudgetOp = 117 => "rt_budget_op",
+
+        /// `rt_leave(ctx, ptr)`.
+        ///
+        /// Hands over a reference to a box that the calling frame holds, right
+        /// before the frame traps or where a trap or a transaction's rerun
+        /// landed in it. The runtime gives it up in its turn, of one frame's
+        /// the last first: signal handlers
+        /// stay active until every value created under them is gone
+        /// (Specification §11.3), and so do their environments.
+        Leave = 118 => "rt_leave",
+
+        /// `rt_unwound(ctx, mark) -> (ptr, code)`.
+        ///
+        /// Gives up what a trap or a rerun left, the innermost first: what the
+        /// frames above held, then what the calling frame handed over with
+        /// `Leave`, ending the signal handlers past `mark` in their turn. When
+        /// a dispose handler comes due it returns the handler's box and code as
+        /// `Disposal` does, and two zeros once all is done. Generated code
+        /// calls it in a loop where a trap or a rerun lands, before it pops the
+        /// side stack. The call of the handler's code has a handler of kind
+        /// `Dispose`, which goes on with the loop: a trap in one dispose
+        /// handler neither stops the others nor replaces the trap that is
+        /// handled (Specification §13.3).
+        Unwound = 119 => "rt_unwound",
+
+        /// `rt_outlive(ctx, ptr)`.
+        ///
+        /// Notes that a value of the calling frame that holds the box was there
+        /// before the signal handler just registered, and lives on: a trap
+        /// gives it up after the handler has ended. Generated code calls it
+        /// only for values that may have dispose handlers to run.
+        Outlive = 120 => "rt_outlive",
+
+        /// `rt_outlived(ctx, ptr)`.
+        ///
+        /// Takes the calling frame's notes about the box back, as it gives up
+        /// or hands on the value.
+        Outlived = 121 => "rt_outlived",
     }
     /// The symbol the loader looks up.
     fn symbol -> &'static str;

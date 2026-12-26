@@ -249,15 +249,26 @@ impl<'a, 'db> Lower<'a, 'db> {
                     // A long chain of boxes is freed between fibers (§13.5).
                     Count::Release if deferred(self.db, self.program, ty) => Self::release_deferred,
                     Count::Release => Self::release,
+                    Count::Leave => Self::leave,
+                    Count::Outlive => |this: &mut Self, ptr| this.tell(RuntimeFn::Outlive, ptr),
+                    Count::Outlived => |this: &mut Self, ptr| this.tell(RuntimeFn::Outlived, ptr),
                 };
                 self.count_words(Some(*l), ty, regs, op)
             }
             Form::Fields(fields) => {
+                let mut parts = Vec::new();
                 let mut at = 0;
                 for (_, t, inner) in fields {
-                    let n = inner.words();
-                    self.count_form(inner, *t, &regs[at..at + n], how)?;
-                    at += n;
+                    parts.push((inner, *t, at..at + inner.words()));
+                    at += inner.words();
+                }
+                // What is left last goes first, and the fields of a record
+                // go in their order.
+                if let Count::Leave = how {
+                    parts.reverse();
+                }
+                for (inner, t, at) in parts {
+                    self.count_form(inner, t, &regs[at], how)?;
                 }
                 Ok(())
             }
@@ -376,6 +387,21 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.release_by(ptr, RuntimeFn::ReleaseDeferred);
     }
 
+    /// Hands a reference to a box over to be given up in its turn, once a
+    /// trap or a rerun has left the code.
+    pub(super) fn leave(&mut self, ptr: VReg) {
+        self.tell(RuntimeFn::Leave, ptr);
+    }
+
+    /// Calls a runtime function that takes a box and gives nothing.
+    fn tell(&mut self, func: RuntimeFn, ptr: VReg) {
+        self.push(Inst::CallRuntime {
+            func,
+            args: vec![ptr],
+            dsts: Vec::new(),
+        });
+    }
+
     fn release_by(&mut self, ptr: VReg, func: RuntimeFn) {
         let (sub, free, done) = (self.new_block(), self.new_block(), self.new_block());
         let counted = self.counted(ptr);
@@ -404,9 +430,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             args: vec![ptr],
             dsts: Vec::new(),
         });
-        if !self.unwinds {
-            self.dispose();
-        }
+        self.dispose();
         self.end(Term::Jump(done), Some(done));
     }
 
@@ -414,9 +438,22 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// left (§11.6.11): after a release that may have freed boxes, so that
     /// each handler runs at the drop, on the fiber that dropped the box.
     pub(super) fn dispose(&mut self) {
+        self.dispose_by(RuntimeFn::Disposal, Vec::new(), &[]);
+    }
+
+    /// Gives up what a trap or a rerun left, and ends the signal handlers
+    /// since the mark in their turn (`RuntimeFn::Unwound`). A trap in a
+    /// dispose handler ends only that one (Specification §13.3).
+    pub(super) fn unwound(&mut self, mark: VReg) {
+        self.dispose_by(RuntimeFn::Unwound, vec![mark], &[HandlerKind::Dispose]);
+    }
+
+    /// Asks the runtime for dispose code and runs it, until there is none.
+    /// What leaves the code for a handler of the `kinds` goes on so too.
+    fn dispose_by(&mut self, func: RuntimeFn, args: Vec<VReg>, kinds: &[HandlerKind]) {
         let (next, run, done) = (self.new_block(), self.new_block(), self.new_block());
         self.end(Term::Jump(next), Some(next));
-        let [ptr, code] = self.runtime2(RuntimeFn::Disposal, Vec::new())[..] else {
+        let [ptr, code] = self.runtime2(func, args)[..] else {
             unreachable!("two words");
         };
         let zero = self.constant(0);
@@ -429,11 +466,8 @@ impl<'a, 'db> Lower<'a, 'db> {
             },
             Some(run),
         );
-        self.push(Inst::CallIndirect {
-            callee: code,
-            args: vec![ptr],
-            dsts: Vec::new(),
-        });
+        let handlers = kinds.iter().map(|&kind| (kind, next)).collect();
+        self.call_value(code, vec![ptr], Vec::new(), handlers);
         self.end(Term::Jump(next), Some(done));
     }
 

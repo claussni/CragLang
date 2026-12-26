@@ -525,6 +525,9 @@ fn keeps_no_state(body: &MirBody<'_>) -> bool {
             Terminator::Call { unwind, catch, .. }
             | Terminator::CallValue { unwind, catch, .. } => unwind.is_none() && catch.is_none(),
             Terminator::Trap { kind, catch, .. } => catch.is_none() && *kind != TrapKind::Rethrow,
+            Terminator::Deliver {
+                op, unwind, catch, ..
+            } => unwind.is_none() && catch.is_none() && !op.keeps_frame_state(),
             _ => true,
         };
         block.catch.is_none() && statements && terminator
@@ -740,6 +743,18 @@ fn copy_in<'db>(
                 dst,
                 target,
                 site,
+                unwind,
+                catch,
+            },
+            (
+                Terminator::Deliver {
+                    op, args, target, ..
+                },
+                _,
+            ) => Terminator::Deliver {
+                op,
+                args,
+                target,
                 unwind,
                 catch,
             },

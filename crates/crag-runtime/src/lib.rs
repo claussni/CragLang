@@ -65,6 +65,7 @@ pub mod heap;
 mod io;
 pub mod key;
 mod lazy;
+mod leave;
 pub mod list;
 pub mod map;
 pub mod meter;
@@ -134,6 +135,10 @@ pub fn runtime_fn_addr(func: RuntimeFn) -> usize {
         RuntimeFn::TextEquals => text::rt_text_equals as *const () as usize,
         RuntimeFn::TextShow => text::rt_text_show as *const () as usize,
         RuntimeFn::Disposal => dispose::rt_disposal as *const () as usize,
+        RuntimeFn::Leave => leave::rt_leave as *const () as usize,
+        RuntimeFn::Unwound => leave::rt_unwound as *const () as usize,
+        RuntimeFn::Outlive => leave::rt_outlive as *const () as usize,
+        RuntimeFn::Outlived => leave::rt_outlived as *const () as usize,
         RuntimeFn::Yield => sched::rt_yield as *const () as usize,
         RuntimeFn::Sleep => io::rt_sleep as *const () as usize,
         RuntimeFn::IoRead => io::rt_io_read as *const () as usize,

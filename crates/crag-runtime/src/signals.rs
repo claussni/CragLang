@@ -45,6 +45,12 @@
 //! handlers its starter sees, which cover it also after their blocks have
 //! ended (Specification §11.3), so it holds a reference to the environment
 //! of each until it stops and its dispose handlers are through.
+//!
+//! A trap, a cancellation or a rerun leaves frames whose handlers stay
+//! registered until every value created under them is gone (Specification
+//! §11.3). So a handler knows how far down the stack the code lies that
+//! registered it, as does a range that is hidden while a handler runs, and
+//! `leave` ends each at its place.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -78,9 +84,22 @@ pub(crate) struct Signals {
     /// a reference to the environment of each. They lie below every mark
     /// it takes, so no reset forgets them. The others are their frames'.
     inherited: usize,
+    /// Boxes that values of a frame hold which were there before it
+    /// registered the handler at the index, and live on after: by handler.
+    /// Generated code names them, and takes them back once they are given
+    /// up, only for values that may run a dispose handler.
+    outlive: Vec<(usize, *mut u8)>,
     /// Ranges of `handlers` hidden while a handler of the lowest one's
     /// block runs, innermost last.
-    hidden: Vec<(usize, usize)>,
+    hidden: Vec<Hidden>,
+}
+
+/// Handlers from `from` to `to` hidden while a handler runs that the code
+/// at `depth` below the top of the stack called.
+struct Hidden {
+    from: usize,
+    to: usize,
+    depth: usize,
 }
 
 struct Held {
@@ -109,6 +128,9 @@ pub(crate) struct Handler {
     words: u64,
     /// Its block, by the number of handlers below it.
     base: usize,
+    /// How far below the top of the stack the code called the runtime that
+    /// registered it; zero for one inherited, which lies below all frames.
+    depth: usize,
 }
 
 impl Handler {
@@ -199,9 +221,9 @@ impl Signals {
         self.depth = u32::from(rerun);
     }
 
-    /// Gives up everything but the handlers inherited, as a task that stops
-    /// does: the dispose handlers it has yet to run may emit, and what they
-    /// emit goes to those handlers.
+    /// Gives up everything but the handlers, as a task that stops does: the
+    /// dispose handlers it has yet to run may emit, and what they emit goes
+    /// to the handlers that `leave` has not ended yet.
     pub(crate) fn clear(&mut self, heap: &mut Heap, types: &Types) {
         self.settle(0, heap, types, |_| false, |_| None);
         for (list, words, _) in self.ready.drain(..) {
@@ -211,12 +233,76 @@ impl Signals {
             release(heap, types, list, words);
         }
         self.depth = 0;
-        self.handlers.truncate(self.inherited);
-        self.hidden.clear();
     }
 
-    /// Gives up the innermost handler inherited, once `clear` left only
-    /// those; whether there was one. What its environment held may have
+    /// How many handlers are registered, and how many ranges hidden.
+    pub(crate) fn state(&self) -> (usize, usize) {
+        (self.handlers.len(), self.hidden.len())
+    }
+
+    /// Ends the handlers past the first `count`, and the hiding past the
+    /// first `hidden` ranges.
+    pub(crate) fn cut(&mut self, count: usize, hidden: usize) {
+        self.handlers.truncate(count);
+        let known = self.outlive.partition_point(|&(k, _)| k < count);
+        self.outlive.truncate(known);
+        self.hidden.truncate(hidden);
+    }
+
+    /// How many handlers code no deeper than `depth` registered.
+    pub(crate) fn registered_by(&self, depth: usize) -> usize {
+        self.handlers.partition_point(|h| h.depth <= depth)
+    }
+
+    /// How many ranges code no deeper than `depth` hid.
+    pub(crate) fn hidden_by(&self, depth: usize) -> usize {
+        self.hidden.partition_point(|h| h.depth <= depth)
+    }
+
+    /// The environment of the handler at `k`, or null.
+    pub(crate) fn env(&self, k: usize) -> *mut u8 {
+        self.handlers[k].env as *mut u8
+    }
+
+    /// Notes that the value of the innermost handler's frame that holds the
+    /// box was there before the handler.
+    pub(crate) fn outlive(&mut self, ptr: *mut u8) {
+        if let Some(k) = self.handlers.len().checked_sub(1) {
+            self.outlive.push((k, ptr));
+        }
+    }
+
+    /// Takes back one note about the box for each of the handlers from
+    /// `first` on.
+    pub(crate) fn forget(&mut self, first: usize, ptr: *mut u8) {
+        let mut last = usize::MAX;
+        for i in (0..self.outlive.len()).rev() {
+            let (k, noted) = self.outlive[i];
+            if k < first {
+                return;
+            }
+            if noted == ptr && k != last {
+                last = k;
+                self.outlive.remove(i);
+            }
+        }
+    }
+
+    /// The outermost handler from `first` on that a value holding the box
+    /// was there before.
+    pub(crate) fn outlived(&self, first: usize, ptr: *mut u8) -> Option<usize> {
+        let from = self.outlive.partition_point(|&(k, _)| k < first);
+        let mut notes = self.outlive[from..].iter();
+        notes.find(|&&(_, noted)| noted == ptr).map(|&(k, _)| k)
+    }
+
+    /// Forgets the handlers that are not inherited, of code that is gone.
+    pub(crate) fn only_inherited(&mut self) {
+        self.cut(self.inherited, 0);
+    }
+
+    /// Gives up the innermost handler inherited, once `only_inherited` left
+    /// only those; whether there was one. What its environment held may have
     /// dispose handlers to run, which see the handlers around it.
     pub(crate) fn give_up_inherited(&mut self, heap: &mut Heap, types: &Types) -> bool {
         self.inherited = self.inherited.saturating_sub(1);
@@ -243,7 +329,11 @@ impl Signals {
                     // block keeps it, or this task its reference.
                     unsafe { retain(handler.env as *mut u8) };
                 }
-                out.push(Handler { base, ..*handler });
+                out.push(Handler {
+                    base,
+                    depth: 0,
+                    ..*handler
+                });
             }
         }
         out
@@ -258,7 +348,7 @@ impl Signals {
     }
 
     fn is_hidden(&self, k: usize) -> bool {
-        self.hidden.iter().any(|&(lo, hi)| (lo..hi).contains(&k))
+        self.hidden.iter().any(|h| (h.from..h.to).contains(&k))
     }
 }
 
@@ -272,8 +362,19 @@ pub(crate) unsafe fn signals_of<'a>(ctx: &TaskContext) -> &'a mut Signals {
     unsafe { &mut (*ctx.fiber.load(Ordering::Relaxed)).signals }
 }
 
-/// Gives up the signals of a task that stopped, but not the handlers it
-/// inherited.
+/// How far below the top of the fiber's stack the call of the `framed_fn!`
+/// running on `ctx` lies.
+///
+/// # Safety
+///
+/// As for `signals_of`.
+unsafe fn call_depth(ctx: &TaskContext) -> usize {
+    // SAFETY: as the caller promises.
+    let top = unsafe { (*ctx.fiber.load(Ordering::Relaxed)).stack.top() };
+    top - ctx.call_sp.load(Ordering::Relaxed)
+}
+
+/// Gives up the signals of a task that stopped, but not its handlers.
 pub(crate) fn stopped(fiber: &mut Fiber, heap: &mut Heap, types: &Types) {
     fiber.signals.clear(heap, types);
 }
@@ -355,11 +456,12 @@ system_stack_fn!(
     fn rt_signal_reset(ctx: *const TaskContext, mark: u64) {
         // SAFETY: as the caller promises.
         let signals = unsafe { signals_of(&*ctx) };
-        signals.handlers.truncate(mark as usize);
+        let hidden = signals.hidden.len();
+        signals.cut(mark as usize, hidden);
     }
 );
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_signal_on(ctx, code, env, types, packed, base)`: see
     /// `crag_abi::RuntimeFn::SignalOn`.
     ///
@@ -377,7 +479,7 @@ system_stack_fn!(
         base: u64,
     ) {
         // SAFETY: as the caller promises.
-        let signals = unsafe { signals_of(&*ctx) };
+        let (signals, depth) = unsafe { (signals_of(&*ctx), call_depth(&*ctx)) };
         signals.handlers.push(Handler {
             code,
             env,
@@ -386,11 +488,12 @@ system_stack_fn!(
             specificity: ((packed >> 8) & 0xff_ffff) as u32,
             words: packed & 0xff,
             base: base as usize,
+            depth,
         });
     }
 );
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_signal_find(ctx, index, out) -> found`: see
     /// `crag_abi::RuntimeFn::SignalFind`.
     ///
@@ -399,7 +502,7 @@ system_stack_fn!(
     /// There is room for three words at `out`.
     fn rt_signal_find(ctx: *const TaskContext, index: u64, out: *mut u64) -> u64 {
         // SAFETY: as the caller promises.
-        let signals = unsafe { signals_of(&*ctx) };
+        let (signals, depth) = unsafe { (signals_of(&*ctx), call_depth(&*ctx)) };
         let index = index as u32;
         let visible = |k: usize| !signals.is_hidden(k);
         let Some(innermost) = (0..signals.handlers.len())
@@ -417,7 +520,11 @@ system_stack_fn!(
             .max_by_key(|&k| (signals.handlers[k].specificity, k))
             .unwrap_or(innermost);
         let handler = signals.handlers[chosen];
-        signals.hidden.push((base, signals.handlers.len()));
+        signals.hidden.push(Hidden {
+            from: base,
+            to: signals.handlers.len(),
+            depth,
+        });
         // SAFETY: as the caller promises.
         unsafe {
             out.cast::<[u64; 3]>()
