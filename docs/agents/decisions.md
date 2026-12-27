@@ -1952,3 +1952,26 @@ Format:
   seen where it was built. Until then it stays an error.
 - Alternatives: building it before the move.
 - By: maintainer, 2026-12-27 (recorded by the session)
+
+## 2026-12-27: Diagnostic code of ruling 52
+- Context: ruling 52; §4 item 3, §19.11, §23.2 rule 3. The tests in
+  `crates/crag-driver/tests/forms.rs`, `opaque.rs` and `resources/` assert the
+  code.
+- Decision:
+  1. E0526, a function that fills a form and can also give an error its
+     signature does not state. It is reported at the use that needs the form,
+     once, with no error that follows from it; the message names the function,
+     its type and the error. The same code for a bound, a derived function
+     called on what holds the part, a function used as a value, and an
+     interpolation.
+  2. A direct call of the function needs no form and has the inferred result.
+     So `let s: Str = x.show()` stays E0301, and an interpolation of the same
+     value is E0526. This replaces E0301 in the entry "Diagnostic codes of
+     ruling 50" for an error that is not stated; one that is stated keeps it.
+  3. For a resource form too the use is the error, not the declaration: by its
+     written signature the function is there, so E0668 does not apply.
+- Alternatives: E0502 and E0668 (rejected: no function is missing), E0505
+  (rejected: it is about the structure), E0301 (rejected: it names two types,
+  not the function), E0518 (rejected: the plan `declarations` names E0518 to
+  E0524).
+- By: test-author, 2026-12-27

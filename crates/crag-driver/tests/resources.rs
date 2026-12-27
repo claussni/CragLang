@@ -2750,9 +2750,10 @@ fn of_chapter_23(code: &str) -> bool {
 /// function takes (E0303), a marker requirement that is not met (E0507),
 /// an effect where it is forbidden (E0601), a binding that escapes
 /// (E0603), a type that must be Solid (E0607), a module-level binding
-/// that is not Solid (E0608) and a requirement on a specific type (E0525).
-const OTHER_CODES: [&str; 8] = [
-    "E0301", "E0303", "E0507", "E0525", "E0601", "E0603", "E0607", "E0608",
+/// that is not Solid (E0608), a requirement on a specific type (E0525) and a
+/// use of a form whose function can give an unstated error (E0526).
+const OTHER_CODES: [&str; 9] = [
+    "E0301", "E0303", "E0507", "E0525", "E0526", "E0601", "E0603", "E0607", "E0608",
 ];
 
 /// Why a table program does not cite its rule as the table asks, if so.

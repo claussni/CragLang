@@ -1,0 +1,32 @@
+// §4 item 3: a function that fills a form "is chosen by its written signature",
+// also where its body can give an error that the signature does not state; "the
+// use that needs the form is an error". So the module of `Two` defines every
+// function of its form (§23.2 rule 3), and a direct call needs no form: it has
+// the result that §8.1 infers.
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn finish(t: Two) -> () {
+  if t.n == 0 { return MakeError(n: 1) }
+  ()
+}
+
+fn look(t: Two) -> Int {
+  if t.n == 0 { return MakeError(n: 1) }
+  t.n
+}
+
+fn f() -> Int | MakeError {
+  ext t = two()
+  let n = t.use { h -> h.look() }
+  let done: () | MakeError = t.finish()
+  n
+}

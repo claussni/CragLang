@@ -17,7 +17,10 @@
 //! The derived `equals`, `compare`, `hash` and `show` and `opaque` types
 //! (Specification §3.9, §18.2, §19.11). Outside its module an opaque type
 //! exposes no fields, so there it fits a form only by a function of its own,
-//! and one that returns more than the form says does not fit (§4 item 3).
+//! and one that states more than the form says does not fit (§4 item 3). One
+//! whose body gives an error that its signature does not state is still the one
+//! chosen, and every use that needs the form is an error, E0526 (ruling 52;
+//! `forms.rs` tests the rule itself).
 //! Interpolation is held to the same rules: "an interpolated value must fit
 //! `Show`" (§19.11, ruling 50).
 
@@ -86,8 +89,8 @@ const OWN: [Own; 4] = [
 ];
 
 impl Own {
-    /// What `Locked` may define that does not fit the form: nothing, a function
-    /// with an error left to inference, and one that states the error.
+    /// What `Locked` may define that serves no use of the form: nothing, a
+    /// function with an error left to inference, and one that states the error.
     fn unfit(&self) -> [(&'static str, String); 3] {
         let Own {
             head,
@@ -134,6 +137,17 @@ const VALUES: [&str; 6] = [
     ": List[Wrap | Int] = [Wrap(l: locked())]",
 ];
 
+/// The code of a use that needs a form of what holds a `Locked` with `what` of
+/// `Own::unfit`: E0526 where the function is chosen by its signature and can
+/// give another error, else `code`, that of a form nothing fills.
+fn unserved(what: &str, code: &'static str) -> &'static str {
+    if what == "an inferred error" {
+        "E0526"
+    } else {
+        code
+    }
+}
+
 fn files<'a>(lib: &'a str, app: &'a str) -> Vec<(&'static str, &'a str)> {
     common::watchdog(900, "the checks of opaque types hung");
     vec![
@@ -156,9 +170,9 @@ fn diagnose(name: &str, lib: &str, app: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Asserts that `crag run` on the two modules succeeds and prints `expected`,
-/// in the baseline tier and in the optimizing one.
-fn prints(name: &str, lib: &str, app: &str, expected: &str) {
+/// What `crag run` on the two modules prints, in the baseline tier and in the
+/// optimizing one. Both runs must succeed.
+fn printed(name: &str, lib: &str, app: &str) -> [String; 2] {
     let dir = common::project(&format!("opaque-run-{name}"), &files(lib, app));
     let outputs = [None, Some(("CRAG_OPT", "1"))].map(|mode| {
         let output = Command::new(env!("CARGO_BIN_EXE_crag"))
@@ -172,15 +186,19 @@ fn prints(name: &str, lib: &str, app: &str, expected: &str) {
         (mode, output)
     });
     let _ = std::fs::remove_dir_all(&dir);
-    for (mode, output) in outputs {
+    outputs.map(|(mode, output)| {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name} {mode:?}: {stderr}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            expected,
-            "{name} {mode:?}: {stderr}"
-        );
-    }
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    })
+}
+
+/// Asserts that `crag run` on the two modules succeeds and prints `expected`,
+/// in both tiers.
+fn prints(name: &str, lib: &str, app: &str, expected: &str) {
+    let [baseline, optimized] = printed(name, lib, app);
+    assert_eq!(baseline, expected, "{name}");
+    assert_eq!(optimized, expected, "{name}, optimized");
 }
 
 fn codes(found: &[(String, String)]) -> Vec<&str> {
@@ -195,8 +213,10 @@ fn a_derived_form_does_not_hold_for_what_holds_an_opaque_type_of_another_module(
     // own makes `Locked` fit, and §4 item 3: "A function may return less than
     // the form says", not more. §19.11: "A union fits a derived form when each of
     // its members does", and a list "whenever `T` does". E0502 is the code of a
-    // bound that does not hold for want of a function. Each value is asked for
-    // the form in a function of its own, so there is one diagnostic for each.
+    // bound that does not hold for want of a function. With an error left to
+    // inference there is one, "and the use that needs the form is an error that
+    // names it" (§4 item 3): E0526. Each value is asked for the form in a function
+    // of its own, so there is one diagnostic for each.
     let mut wrong = Vec::new();
     for own in &OWN {
         for (what, function) in own.unfit() {
@@ -210,7 +230,7 @@ fn a_derived_form_does_not_hold_for_what_holds_an_opaque_type_of_another_module(
                 &format!("{LOCKED}{function}"),
                 &format!("import demo.lib\n\n{GENERIC}{app}"),
             );
-            if codes(&found) != ["E0502"; VALUES.len()] {
+            if codes(&found) != [unserved(what, "E0502"); VALUES.len()] {
                 wrong.push(format!("{} with {what}: {found:?}", own.form));
             }
         }
@@ -224,7 +244,8 @@ fn a_direct_call_does_not_open_an_opaque_type_of_another_module() {
     // E0303 is the code of a call that no function takes, and E0505 that of the
     // derived function used as a value for a type that does not derive the form.
     // `text` is a function of the prelude too, so no function of the name takes
-    // the `Wrap`.
+    // the `Wrap`. The function with an error left to inference is chosen for the
+    // `Locked` in it, so there the use is the error (§4 item 3): E0526.
     let text = "fn text[T: Show](x: T) -> Str { x.show() }\n\n";
     let cases = [
         (0, "", "Wrap(l: locked()).show()", "E0303"),
@@ -246,6 +267,7 @@ fn a_direct_call_does_not_open_an_opaque_type_of_another_module() {
                      fn f() -> () {{\n  let y = {value}\n}}\n"
                 ),
             );
+            let code = unserved(what, code);
             if codes(&found) != [code] {
                 wrong.push(format!("{value} with {what}, not {code}: {found:?}"));
             }
@@ -254,8 +276,8 @@ fn a_direct_call_does_not_open_an_opaque_type_of_another_module() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The two ways to write a value `x` as text: an interpolation is a call of
-/// `show` on it (§19.11), so both are held to the same rules.
+/// The two ways to write a value `x` as text: an interpolation calls `show` on
+/// it (§19.11), so what no `show` takes is refused in both.
 const WRITTEN: [&str; 2] = ["\"{x}\"", "x.show()"];
 
 #[test]
@@ -266,14 +288,21 @@ fn interpolation_does_not_open_an_opaque_type_of_another_module() {
     // so no function takes what holds one: E0303, as for any call. A `show` that
     // may fail does take the `Locked` itself, and a union of it by lifting:
     // "The result type is the union of the chosen overloads' results" (§4.6.1).
-    // That is `Bad | Str` where a `Str` is written: E0301.
+    // That is `Bad | Str` where a `Str` is written: E0301. But an interpolated
+    // value "must fit `Show`", so with an error that is not stated the
+    // interpolation is a use that needs the form, and so is the derived `show` of
+    // what holds the `Locked` (§4 item 3): E0526. A direct call needs no form.
     let mut wrong = Vec::new();
     for (what, function) in OWN[0].unfit() {
         for value in VALUES {
             let taken = !function.is_empty()
                 && [" = locked()", ": Locked | Int = locked()"].contains(&value);
-            let code = if taken { "E0301" } else { "E0303" };
             for written in WRITTEN {
+                let code = match unserved(what, "E0303") {
+                    "E0526" if !taken || written == WRITTEN[0] => "E0526",
+                    _ if taken => "E0301",
+                    code => code,
+                };
                 let found = diagnose(
                     "interpolated",
                     &format!("{LOCKED}{function}"),
@@ -530,10 +559,13 @@ fn a_fitting_function_of_an_opaque_type_serves_what_holds_it() {
 fn an_opaque_type_derives_the_forms_in_its_own_module() {
     // §3.9 hides the fields "outside its module", so in it `Fields` holds and
     // §19.11 applies: "Records and unions fit `Eq`, `Hash`, `Show` and `Ordered`
-    // by their structure". The function that may fail returns more than the form
-    // says, so it is none that makes the type fit (§4 item 3) and does not take
-    // the place of the derived one: "The return type never ranks; it only filters
-    // candidates by the expected type" (§5.6.1).
+    // by their structure". The function that states its error returns more
+    // than the form says, so it is none that makes the type fit (§4 item 3) and
+    // does not take the place of the derived one: "The return type never ranks; it
+    // only filters candidates by the expected type" (§5.6.1). The one with an
+    // error left to inference is chosen, and "no other function takes its place"
+    // (§4 item 3), so each use is an error: E0526.
+    let mut wrong = Vec::new();
     for own in &OWN {
         for (what, function) in own.unfit() {
             let uses: String = VALUES
@@ -546,10 +578,18 @@ fn an_opaque_type_derives_the_forms_in_its_own_module() {
                 &format!("{LOCKED}{function}{GENERIC}{uses}"),
                 "fn main() -> () { () }\n",
             );
-            assert!(found.is_empty(), "{} with {what}: {found:?}", own.form);
+            let expected = if what == "an inferred error" {
+                vec!["E0526"; VALUES.len()]
+            } else {
+                Vec::new()
+            };
+            if codes(&found) != expected {
+                wrong.push(format!("{} with {what}: {found:?}", own.form));
+            }
         }
     }
-    let (_, failing) = &OWN[0].unfit()[1];
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let (_, failing) = &OWN[0].unfit()[2];
     prints(
         "inside",
         &format!(
@@ -561,4 +601,196 @@ fn an_opaque_type_derives_the_forms_in_its_own_module() {
          fn main() -> () {\n  for t in texts() { printLine(t) }\n}\n",
         "Locked(pin: 1234)\nWrap(l: Locked(pin: 1234))\n[Locked(pin: 1234)]\n",
     );
+}
+
+/// `Locked` with functions of its own that its structure would not give: all
+/// values are equal and have one hash, and the greater `pin` comes first.
+/// `Plain` has the same and is not `opaque`.
+const OWN_WAY: &str = r#"pub opaque type Locked(pin: Int)
+
+pub fn locked(n: Int) -> Locked { Locked(pin: n) }
+
+pub fn show(l: Locked) -> Str { "locked" }
+
+pub fn equals(a: Locked, b: Locked) -> Bool { True }
+
+pub fn compare(a: Locked, b: Locked) -> Ordering { compare(b.pin, a.pin) }
+
+pub fn hash(l: Locked) -> Int { 7 }
+
+pub type Plain(pin: Int)
+
+pub fn plain(n: Int) -> Plain { Plain(pin: n) }
+
+pub fn show(p: Plain) -> Str { "plain" }
+
+pub fn equals(a: Plain, b: Plain) -> Bool { True }
+
+pub fn compare(a: Plain, b: Plain) -> Ordering { compare(b.pin, a.pin) }
+
+pub fn hash(p: Plain) -> Int { 7 }
+"#;
+
+/// Four functions that ask for a form of `T` and use it on a value of the type
+/// `$X`, which has a `T` in it. `$N` tells the cases apart.
+const ASKED: &str = r#"fn shown$N[T: Show](x: $X) -> Str { "{x} {x.show()} {[x]}" }
+
+fn same$N[T: Eq](a: $X, b: $X) -> Bool { a == b }
+
+fn order$N[T: Ordered](a: $X, b: $X) -> Ordering { a.compare(b) }
+
+fn digest$N[T: Hash](x: $X) -> Int { x.hash() }
+
+"#;
+
+#[test]
+fn a_union_given_for_a_type_parameter_keeps_the_functions_of_its_members() {
+    // §4.6: "The compiler keeps concrete types through inference and resolves
+    // every call at compile time", so what stands for `T` is known, also where `T`
+    // is a member of a union and is a union itself. §19.11: "A union fits a
+    // derived form when each of its members does", and "A type's own `equals`,
+    // `hash`, `show` or `compare` is more specific than the derived one, so it is
+    // chosen". §18.2: "An `opaque` type exposes no fields to generic code". So the
+    // `pin` is never written, compared or hashed: the two values, with a `pin` of
+    // 5 and of 1234, are equal, have one hash, and the first is the greater.
+    let cases = [
+        // The type of the parameter, what is given for `T`, the value (`$V` is
+        // the `Locked`) and what `show` writes for it.
+        ("T", "$L | Int", "$V", "$S"),
+        ("Option[T]", "$L | Int", "$V", "$S"),
+        ("T | Str", "$L | Int", "$V", "$S"),
+        ("Option[T]", "$L | Int | Str", "$V", "$S"),
+        ("Option[T | Str]", "$L | Int", "$V", "$S"),
+        ("Option[T]", "Option[$L]", "$V", "$S"),
+        ("List[Option[T]]", "$L | Int", "[$V]", "[$S]"),
+        ("Option[List[T]]", "$L | Int", "[$V]", "[$S]"),
+        ("Option[T]", "List[$L | Int]", "[$V]", "[$S]"),
+        ("Option[T]", "List[$L | Int] | Int", "[$V]", "[$S]"),
+        (
+            "Box[Option[T]]",
+            "$L | Int",
+            "Box(item: $V)",
+            "Box(item: $S)",
+        ),
+        (
+            "Option[Box[T]]",
+            "$L | Int",
+            "Box(item: $V)",
+            "Box(item: $S)",
+        ),
+        (
+            "Option[T]",
+            "Wrap$L | Int",
+            "Wrap$L(l: $V)",
+            "Wrap$L(l: $S)",
+        ),
+        (
+            "(a: Option[T], n: Int)",
+            "$L | Int",
+            "(a: $V, n: 1)",
+            "(a: $S, n: 1)",
+        ),
+    ];
+    let mut functions = String::new();
+    let mut lines = String::new();
+    let mut expected = String::new();
+    let types = [("Locked", "locked"), ("Plain", "plain")];
+    let all = types
+        .iter()
+        .flat_map(|of| cases.iter().map(move |c| (of, c)));
+    for (n, ((of, text), (parameter, given, value, shown))) in all.enumerate() {
+        let given = given.replace("$L", of);
+        let made = |pin: u32| {
+            let made = format!("{text}({pin})");
+            value.replace("$L", of).replace("$V", &made)
+        };
+        let (a, b) = (made(5), made(1234));
+        let shown = shown.replace("$L", of).replace("$S", text);
+        functions += &ASKED.replace("$X", parameter).replace("$N", &n.to_string());
+        lines += &format!(
+            "  printLine(shown{n}[{given}]({a}))\n  \
+             printLine(\"{{same{n}[{given}]({a}, {b})}} {{order{n}[{given}]({a}, {b})}} \
+             {{digest{n}[{given}]({a}) == digest{n}[{given}]({b})}}\")\n"
+        );
+        expected += &format!("{shown} {shown} [{shown}]\nTrue Greater True\n");
+    }
+    let app = format!(
+        "import std.io\nimport demo.lib\n\ntype Box[T](item: T)\n\n\
+         type WrapLocked(l: Locked)\n\ntype WrapPlain(l: Plain)\n\n{functions}\
+         fn main() -> () {{\n{lines}}}\n"
+    );
+    prints("union-argument", OWN_WAY, &app, &expected);
+}
+
+#[test]
+fn a_union_inferred_for_a_type_parameter_keeps_the_functions_of_its_members() {
+    // The sentences of the test above, with `T` inferred from a binding whose
+    // type is the union (§3.13.2). The other members are written as before, and
+    // text "as it is, also when it is the member a union value holds" (§19.11).
+    let app = r#"import std.io
+import demo.lib
+
+fn maybe[T: Show](x: Option[T]) -> Str { "{x}" }
+
+fn listed[T: Show](x: Option[T]) -> Str { "{[x]}" }
+
+fn same[T: Eq](a: Option[T], b: Option[T]) -> Bool { a == b }
+
+fn main() -> () {
+  let u: Locked | Int | Str = locked(1234)
+  let v: Locked | Int | Str = locked(5)
+  printLine("{maybe(u)} {listed(u)} {same(u, v)}")
+  let n: Locked | Int | Str = 3
+  printLine("{maybe(n)} {listed(n)} {same(u, n)}")
+  let s: Locked | Int | Str = "s"
+  printLine("{maybe(s)} {listed(s)} {same(s, s)}")
+  let e: Option[Locked | Int] = Empty
+  printLine("{maybe(e)} {listed(e)}")
+}
+"#;
+    prints(
+        "union-inferred",
+        OWN_WAY,
+        app,
+        "locked [locked] True\n3 [3] False\ns [\"s\"] True\nEmpty [Empty]\n",
+    );
+}
+
+#[test]
+fn a_subtype_with_a_function_writes_its_other_parts_by_their_own_show() {
+    // §3.8: a value of a parent type may be one of a subtype. §19.11: "A type's
+    // own … `show` … is more specific than the derived one, so it is chosen", for
+    // the field `q` before a function as after it. How the function itself is
+    // written the specification does not say, so only the text of `q` counts.
+    // Each subtype has a program of its own, where nothing else holds a `Q`.
+    let subtypes = [
+        ("f: F, q: Q", "f: next, q: q", "q: own"),
+        ("q: Q, f: F", "q: q, f: next", "q: own"),
+        ("f: F, q: Q, g: F", "f: next, q: q, g: next", "q: own"),
+        ("f: F, n: Int, q: Q", "f: next, n: 1, q: q", "q: own"),
+        ("f: F, q: List[Q]", "f: next, q: [q]", "q: [own]"),
+    ];
+    let texts = subtypes.map(|(fields, values, part)| {
+        let lib = format!(
+            "type F = (Int) -> Int\n\npub type Base(b: Int)\n\ntype Q(k: Int)\n\n\
+             type Sub(..Base, {fields})\n\n\
+             fn show(q: Q) -> Str {{ \"own\" }}\n\n\
+             fn next(n: Int) -> Int {{ n + 1 }}\n\n\
+             pub fn texts() -> List[Str] {{\n  let q = Q(k: 7)\n  \
+             let b: Base = Sub(b: 1, {values})\n  \
+             [\"{{b}}\", b.show(), \"{{[b]}}\"]\n}}\n"
+        );
+        let app = "import std.io\nimport demo.lib.texts\n\n\
+                   fn main() -> () {\n  for t in texts() { printLine(t) }\n}\n";
+        (fields, part, printed("subtype", &lib, app))
+    });
+    let wrong: Vec<_> = texts
+        .iter()
+        .filter(|(_, part, runs)| {
+            !runs
+                .iter()
+                .all(|text| text.lines().count() == 3 && text.lines().all(|l| l.contains(part)))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

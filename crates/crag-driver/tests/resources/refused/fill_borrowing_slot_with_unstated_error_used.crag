@@ -1,0 +1,34 @@
+// §4 item 3: a function that fills a form "is chosen by its written signature.
+// If its body can also give an error that the signature does not state, it stays
+// chosen, and the use that needs the form is an error that names it". So `Two`
+// has a `look` of the form (§23.2 rule 3), and the declaration is no error, but
+// the call that gives `Two` for a parameter bounded by the form is. [E0526]
+form Looks[T] {
+  consume finish(t: T) -> ()
+  look(t: T) -> Int
+}
+
+opaque type Two(n: Int) is Looks
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn finish(t: Two) -> () {
+  ()
+}
+
+fn look(t: Two) -> Int {
+  if t.n == 0 { return MakeError(n: 1) }
+  t.n
+}
+
+fn hold[T: Looks](make: () -> T) -> () {
+  ext t = make()
+  let n = t.use { h -> h.look() }
+  t.finish()
+}
+
+fn f() -> () {
+  hold(two)
+}

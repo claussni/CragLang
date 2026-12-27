@@ -91,6 +91,42 @@ static CHECKED: Mutex<Vec<Checked>> = Mutex::new(Vec::new());
 /// check that panics takes its database with it. A program with an `embed`,
 /// which reads files, or with files of other kinds has a database of its own.
 pub fn diagnose(name: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<(String, String)>, String> {
+    checked(name, files, found)
+}
+
+/// A diagnostic: the path of its module, its line, counted from 1, its code
+/// and its message.
+pub type Placed = (String, usize, String, String);
+
+/// As `diagnose`, with the place of each diagnostic. It takes text only.
+pub fn diagnose_places(name: &str, files: &[(&str, &str)]) -> Vec<Placed> {
+    let bytes: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
+        .collect();
+    let places = |project: &Project| {
+        check(project)
+            .iter()
+            .map(|d| {
+                let path = &project.file(d.module).shown;
+                let text = files.iter().find(|(p, _)| p == path);
+                let line = text.map_or(0, |(_, text)| {
+                    text[..d.range.start as usize].matches('\n').count() + 1
+                });
+                (path.clone(), line, d.code.to_string(), d.message.clone())
+            })
+            .collect()
+    };
+    checked(name, &bytes, places).unwrap()
+}
+
+/// What `read` finds in the project with the files given, in a database that
+/// may have checked `std` before, or why the project does not load.
+fn checked<R>(
+    name: &str,
+    files: &[(String, Vec<u8>)],
+    read: impl Fn(&Project) -> R,
+) -> Result<R, String> {
     let texts: Option<Vec<(&str, &str)>> = files
         .iter()
         .map(|(path, bytes)| Some((path.as_str(), std::str::from_utf8(bytes).ok()?)))
@@ -106,7 +142,7 @@ pub fn diagnose(name: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<(String, 
     });
     let Some(texts) = shared else {
         let dir = project_of_bytes(name, files);
-        let found = Project::load(&dir).map(|project| found(&project));
+        let found = Project::load(&dir).map(|project| read(&project));
         let _ = fs::remove_dir_all(&dir);
         return found;
     };
@@ -148,7 +184,7 @@ pub fn diagnose(name: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<(String, 
             }
         }
     };
-    let found = found(&checked.project);
+    let found = read(&checked.project);
     CHECKED.lock().unwrap().push(checked);
     Ok(found)
 }

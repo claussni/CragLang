@@ -1,0 +1,29 @@
+// §4 item 3: a function that fills a form "is chosen by its written signature.
+// If its body can also give an error that the signature does not state, it stays
+// chosen, and the use that needs the form is an error that names it". That holds
+// for the function that consumes too: `Two` has its `finish` (§23.2 rule 3), and
+// the call that gives `Two` for a parameter bounded by the form is the error.
+// [E0526]
+form Ends[T] {
+  consume finish(t: T) -> ()
+}
+
+opaque type Two(n: Int) is Ends
+
+fn two() -> Two {
+  Two(n: 2)
+}
+
+fn finish(t: Two) -> () {
+  if t.n == 0 { return MakeError(n: 1) }
+  ()
+}
+
+fn hold[T: Ends](make: () -> T) -> () {
+  ext t = make()
+  t.finish()
+}
+
+fn f() -> () {
+  hold(two)
+}
