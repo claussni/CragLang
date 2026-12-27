@@ -21,7 +21,6 @@
 mod common;
 
 use crag_diag::{DiagEntry, ENTRIES};
-use crag_driver::{Project, check};
 
 const MANIFEST: &str = "package demo 0.1\nruntime 0.0\n";
 
@@ -32,19 +31,7 @@ fn diagnose(name: &str, example: &str) -> Result<Vec<(String, String)>, String> 
     if !files.iter().any(|(path, _)| path == "package.crag") {
         files.push(("package.crag".into(), MANIFEST.into()));
     }
-    let dir = common::project(name, &[]);
-    for (path, bytes) in &files {
-        let path = dir.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
-    }
-    let project = Project::load(&dir)?;
-    let found = check(&project)
-        .iter()
-        .map(|d| (d.code.to_string(), d.message.clone()))
-        .collect();
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(found)
+    common::diagnose(name, &files)
 }
 
 #[test]
@@ -68,50 +55,82 @@ fn every_entry_links_the_specification() {
 
 #[test]
 fn every_entry_has_examples_that_hold() {
-    common::watchdog(600, "the diagnostic examples hung");
+    common::watchdog(240, "the diagnostic examples hung");
     let only: Option<Vec<String>> = std::env::var("CRAG_DIAG")
         .ok()
         .map(|v| v.split(',').map(|c| c.trim().to_uppercase()).collect());
-    let mut problems = Vec::new();
-    for entry in ENTRIES {
-        let code = entry.code.as_str();
-        if only.as_ref().is_some_and(|o| !o.iter().any(|c| c == code)) {
-            continue;
-        }
-        let text = [
-            entry.title,
-            entry.spec,
-            entry.rule,
-            entry.rationale,
-            entry.failing,
-            entry.fixed,
-        ];
-        if text.iter().any(|t| t.contains("TODO")) {
-            problems.push(format!("{code}: not written yet"));
-            continue;
-        }
-        if entry.retired.is_some() {
-            continue;
-        }
-        match diagnose(&format!("diag-{code}-failing"), entry.failing) {
-            Err(why) => problems.push(format!("{code}: the failing example does not load: {why}")),
-            Ok(found) if !found.iter().any(|(c, _)| c == code) => problems.push(format!(
-                "{code}: the failing example does not report it, but {found:?}"
-            )),
-            Ok(_) => {}
-        }
-        match diagnose(&format!("diag-{code}-fixed"), entry.fixed) {
-            Err(why) => problems.push(format!("{code}: the fixed example does not load: {why}")),
-            Ok(found) if !found.is_empty() => {
-                problems.push(format!("{code}: the fixed example reports {found:?}"))
-            }
-            Ok(_) => {}
-        }
-    }
+    let entries: Vec<&DiagEntry> = ENTRIES
+        .iter()
+        .filter(|entry| {
+            let code = entry.code.as_str();
+            only.as_ref().is_none_or(|o| o.iter().any(|c| c == code))
+        })
+        .collect();
+    // The parts run beside each other, each with a database of its own: part
+    // `p` has the entries `p`, `p + PARTS`, and so on.
+    let mut results: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..PARTS)
+            .map(|part| {
+                let entries = entries.iter().enumerate().skip(part).step_by(PARTS);
+                scope.spawn(|| {
+                    entries
+                        .map(|(at, entry)| (at, problems_of(entry)))
+                        .collect()
+                })
+            })
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| -> Vec<_> { part.join().unwrap() })
+            .collect()
+    });
+    results.sort();
+    let checked: Vec<usize> = results.iter().map(|(at, _)| *at).collect();
+    let all: Vec<usize> = (0..entries.len()).collect();
+    assert_eq!(checked, all, "the parts check each entry once");
+    let problems: Vec<String> = results.into_iter().flat_map(|(_, p)| p).collect();
     assert!(
         problems.is_empty(),
         "{} entries fail:\n{}",
         problems.len(),
         problems.join("\n")
     );
+}
+
+/// How many parts of the registry are checked at a time.
+const PARTS: usize = 4;
+
+/// What does not hold of the entry's examples.
+fn problems_of(entry: &DiagEntry) -> Vec<String> {
+    let code = entry.code.as_str();
+    let text = [
+        entry.title,
+        entry.spec,
+        entry.rule,
+        entry.rationale,
+        entry.failing,
+        entry.fixed,
+    ];
+    if text.iter().any(|t| t.contains("TODO")) {
+        return vec![format!("{code}: not written yet")];
+    }
+    if entry.retired.is_some() {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    match diagnose(&format!("diag-{code}-failing"), entry.failing) {
+        Err(why) => problems.push(format!("{code}: the failing example does not load: {why}")),
+        Ok(found) if !found.iter().any(|(c, _)| c == code) => problems.push(format!(
+            "{code}: the failing example does not report it, but {found:?}"
+        )),
+        Ok(_) => {}
+    }
+    match diagnose(&format!("diag-{code}-fixed"), entry.fixed) {
+        Err(why) => problems.push(format!("{code}: the fixed example does not load: {why}")),
+        Ok(found) if !found.is_empty() => {
+            problems.push(format!("{code}: the fixed example reports {found:?}"))
+        }
+        Ok(_) => {}
+    }
+    problems
 }

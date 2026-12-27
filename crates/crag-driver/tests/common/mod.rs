@@ -15,7 +15,8 @@
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
 //! What the integration tests share: a watchdog, the scratch image's
-//! command, a bare REPL and fresh project directories.
+//! command, a bare REPL, fresh project directories and the check of a
+//! program in a database that has checked `std` already.
 
 #![allow(dead_code)]
 
@@ -23,10 +24,10 @@ pub mod client;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
-use crag_driver::{Project, Repl, Scratch};
+use crag_driver::{Project, Repl, Scratch, check};
 use crag_session::ImageCommand;
 
 /// Ends the test process, printing `what`, if its tests take longer than
@@ -67,6 +68,105 @@ pub fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+    root
+}
+
+/// A loaded project that checked a program, and the files it was loaded
+/// with: the text of the manifest, and the paths of the modules.
+struct Checked {
+    files: Vec<(String, Option<String>)>,
+    project: Project,
+}
+
+/// The projects no test is using.
+static CHECKED: Mutex<Vec<Checked>> = Mutex::new(Vec::new());
+
+/// The codes and messages of the diagnostics of the project with the files
+/// given, or why it does not load.
+///
+/// Nearly all of the time a check takes in a new database goes into `std`. So
+/// a project that differs from an earlier one only in the text of its modules
+/// is checked in the database of that one, as after an edit of its files. A
+/// check that panics takes its database with it. A program with an `embed`,
+/// which reads files, or with files of other kinds has a database of its own.
+pub fn diagnose(name: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<(String, String)>, String> {
+    let texts: Option<Vec<(&str, &str)>> = files
+        .iter()
+        .map(|(path, bytes)| Some((path.as_str(), std::str::from_utf8(bytes).ok()?)))
+        .collect();
+    let shared = texts.filter(|texts| {
+        texts.iter().all(|(path, text)| {
+            *path == "package.crag"
+                || (path.ends_with(".crag")
+                    && !path.starts_with('.')
+                    && *path != "sbom.crag"
+                    && !text.contains("embed"))
+        })
+    });
+    let Some(texts) = shared else {
+        let dir = project_of_bytes(name, files);
+        let found = Project::load(&dir).map(|project| found(&project));
+        let _ = fs::remove_dir_all(&dir);
+        return found;
+    };
+    let mut files_of: Vec<(String, Option<String>)> = texts
+        .iter()
+        .map(|(path, text)| {
+            let manifest = *path == "package.crag";
+            (path.to_string(), manifest.then(|| text.to_string()))
+        })
+        .collect();
+    files_of.sort();
+    let earlier = {
+        let mut unused = CHECKED.lock().unwrap();
+        let at = unused.iter().position(|c| c.files == files_of);
+        at.map(|at| unused.swap_remove(at))
+    };
+    let checked = match earlier {
+        Some(mut checked) => {
+            let modules: Vec<_> = checked
+                .project
+                .own()
+                .iter()
+                .map(|file| (file.module, file.shown.clone()))
+                .collect();
+            assert_eq!(modules.len() + 1, texts.len(), "{name}: {modules:?}");
+            for (module, shown) in modules {
+                let (_, text) = texts.iter().find(|(path, _)| *path == shown).unwrap();
+                checked.project.set_source(module, text.to_string());
+            }
+            checked
+        }
+        None => {
+            let dir = project_of_bytes(name, files);
+            let project = Project::load(&dir);
+            let _ = fs::remove_dir_all(&dir);
+            Checked {
+                files: files_of,
+                project: project?,
+            }
+        }
+    };
+    let found = found(&checked.project);
+    CHECKED.lock().unwrap().push(checked);
+    Ok(found)
+}
+
+fn found(project: &Project) -> Vec<(String, String)> {
+    check(project)
+        .iter()
+        .map(|d| (d.code.to_string(), d.message.clone()))
+        .collect()
+}
+
+/// As `project`, for files that need not be text.
+fn project_of_bytes(name: &str, files: &[(String, Vec<u8>)]) -> PathBuf {
+    let root = project(name, &[]);
+    for (path, bytes) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
     root
 }
