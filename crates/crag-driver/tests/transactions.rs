@@ -2127,3 +2127,142 @@ fn leavesIn(ms: Int) -> Bool {
     )];
     assert_right("retry-ext", &format!("{WENT}{REPEATED}"), &cases);
 }
+
+// ---- The programs of the tenth review ----
+
+#[test]
+fn a_value_that_a_later_handler_captures_goes_before_the_handlers_in_front_of_it() {
+    // §13.1: "The bindings of a scope let go of their values in reverse order of
+    // creation, at the scope's normal end as after a trap or a cancellation. A signal or
+    // trap handler of the scope ends at its place in that order (§11.3)." So the later
+    // handler, which captures `v`, ends first, then `v` goes, and only then the first
+    // handler ends, which "stays active until every value created under it is gone,
+    // however the block is left" (§11.3, rulings 34 and 36): it hears `v` in any case,
+    // and the one around never does. In an `atomic` block all of that waits for its end,
+    // in this order (§11.2, ruling 54).
+    let captures: [(&str, &str, &[&str]); 4] = [
+        (
+            "signal",
+            "on Other { o -> printLine(\"$C: other {v.name}\") }\nemit Other",
+            &["other $v"],
+        ),
+        (
+            "part",
+            "let h = Held(t: v, n: 1)\n\
+             on Other { o -> printLine(\"$C: other {h.t.name} {h.n}\") }\nemit Other",
+            &["other $v 1"],
+        ),
+        (
+            "two",
+            "on Other { o -> printLine(\"$C: other {v.name}\") }\n\
+             on Third { o -> printLine(\"$C: third {v.name}\") }\nemit Third\nemit Other",
+            &["third $v", "other $v"],
+        ),
+        // Without a trap, so it only ends.
+        (
+            "trap",
+            "on Trap { t -> printLine(\"$C: trap {v.name}\") }",
+            &[],
+        ),
+    ];
+    // The body of a function that gets 1 in `by`; `@` makes the value and the handlers.
+    let never = "printLine(\"$C: not reached\")";
+    let ways: [(&str, String, &[&str]); 10] = [
+        ("end", "@".into(), &["v"]),
+        (
+            "returns",
+            format!("@\nif by > 0 {{ return () }}\n{never}"),
+            &["v"],
+        ),
+        (
+            "error",
+            format!("@\nif by > 0 {{ return Refused }}\n{never}"),
+            &["v"],
+        ),
+        (
+            "block",
+            "let r = {\n@\nby\n}\nprintLine(\"$C: gave {r}\")".into(),
+            &["v"],
+        ),
+        ("round", "for i in 1..2 {\n@\n}".into(), &["v1", "v2"]),
+        (
+            "returnsInRound",
+            format!("for i in 1..2 {{\n@\nif by > 0 {{ return () }}\n{never}\n}}"),
+            &["v1"],
+        ),
+        ("atomic", "atomic {\n@\n()\n}".into(), &["v"]),
+        (
+            "closure",
+            "ref x = 0\nx.update { n ->\n@\nn + by\n}".into(),
+            &["v"],
+        ),
+        (
+            "task",
+            "all { g ->\ng.start { ->\n@\n()\n}\n}".into(),
+            &["v"],
+        ),
+        (
+            "traps",
+            format!("@\nlet q = 100 / (by - 1)\nif q > 0 {{ {never} }}"),
+            &["v"],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (captured, handler, heard) in captures {
+        for (way, body, values) in &ways {
+            // The value of its handler is no number, it would take the trap, and in an
+            // `atomic` block it could not print (§9.5).
+            let others = ["block", "closure", "traps", "atomic"];
+            if captured == "trap" && others.contains(way) {
+                continue;
+            }
+            let value = if values[0] == "v" { "v" } else { "v{i}" };
+            let made = format!(
+                "on Went {{ s -> printLine(\"$C: inside {{s.name}}\") }}\n\
+                 let v = Tells(name: \"{value}\")\n{handler}"
+            );
+            let name = format!("{captured}_{way}");
+            let result = if *way == "error" {
+                "() | Refused"
+            } else {
+                "()"
+            };
+            let code = format!(
+                r#"
+fn $CIn(by: Int) -> {result} {{
+{body}
+}}
+
+fn $C() -> () {{
+  on Went {{ s -> printLine("$C: around {{s.name}}") }}
+  on Trap {{ t -> printLine("$C: taken") }}
+  let r = $CIn(1)
+  printLine("$C: after")
+}}
+"#
+            )
+            .replace('@', &made)
+            .replace("$C", &name);
+            let mut lines: Vec<String> = Vec::new();
+            for value in *values {
+                lines.extend(heard.iter().map(|line| line.replace("$v", value)));
+                lines.push(format!("inside {value}"));
+            }
+            if *way == "block" {
+                lines.push("gave 1".into());
+            }
+            lines.push(if *way == "traps" { "taken" } else { "after" }.into());
+            cases.push(Case {
+                name,
+                code,
+                lines,
+                loose: Vec::new(),
+                before: 0,
+            });
+        }
+    }
+    let shared = format!(
+        "{WENT}\ntype Other(..Signal)\ntype Third(..Signal)\ntype Held(t: Tells, n: Int)\n"
+    );
+    assert_all_right("captured", &shared, &cases);
+}
