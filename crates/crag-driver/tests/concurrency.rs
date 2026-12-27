@@ -5153,3 +5153,1197 @@ fn main() {{
         wrong.join("\n")
     );
 }
+
+// ---- Every region where a cancellation waits, against every wait in it (§10.4) ----
+
+/// A region where a cancellation waits. In its texts, `$inner` is an expression of
+/// type `Int` that the region runs, `$l` tells the levels of a nest apart, and
+/// `$Type` and `$make` are names of its own. `name` is the case, `what` its wait.
+struct Region {
+    name: &'static str,
+    /// The regions it may be directly in.
+    within: &'static [&'static str],
+    /// An expression of type `Int` that gives 7 when `$inner` does.
+    code: &'static str,
+    /// The declarations it needs.
+    declares: &'static str,
+    /// What it adds to `seen` and to `lock` when it finishes whole.
+    adds: (i64, i64),
+}
+
+/// The regions §10.4 names, but for a foreign call, in which no Crag code waits.
+/// §9.5 keeps a second ref out of an update closure, and §9.6 an `ext` out of all
+/// but a dispose handler, whose refs and `ext`s are its own.
+const REGIONS: [Region; 4] = [
+    Region {
+        name: "atomic",
+        within: &["atomic", "ext", "handler"],
+        code: r#"atomic {
+  let held$l = Loud(name: "{name}: held $l")
+  let o$l = other.use()
+  seen.update { a$l -> a$l + 10 + o$l - o$l }
+  let v$l = $inner
+  seen.update { b$l -> b$l + v$l }
+  if held$l.name == "" { 0 } else { v$l }
+}"#,
+        declares: "",
+        adds: (17, 0),
+    },
+    Region {
+        name: "update",
+        within: &["atomic", "ext", "handler"],
+        code: r#"{
+  seen.update { a$l ->
+    let held$l = Loud(name: "{name}: held $l")
+    let v$l = $inner
+    if held$l.name == "" { a$l } else { a$l + v$l + 20 }
+  }
+  7
+}"#,
+        declares: "",
+        adds: (27, 0),
+    },
+    Region {
+        name: "ext",
+        within: &["handler"],
+        code: r#"{
+  lock.update { a$l ->
+    let held$l = Loud(name: "{name}: held $l")
+    let v$l = $inner
+    if held$l.name == "" { a$l } else { a$l + v$l + 30 }
+  }
+  7
+}"#,
+        declares: "",
+        adds: (0, 37),
+    },
+    Region {
+        name: "handler",
+        within: &["atomic", "update", "ext", "handler"],
+        code: r#"{
+  let d$l = $Type(name: name, what: what, port: port, slow: slow)
+  d$l.port - port + 7
+}"#,
+        declares: r#"
+pub opaque type $Type(name: Str, what: Str, port: Int, slow: Lazy[Int]) is Immediate on Dispose $make
+
+fn $make(d: $Type) -> () {
+  let name = d.name
+  let what = d.what
+  let port = d.port
+  let slow = d.slow
+  ref seen = 0
+  ref other = 0
+  ext lock = 0
+  let held$l = Loud(name: "{name}: held $l")
+  let v$l = $inner
+  printLine("{name}: handler $l gave {v$l}, seen {seen.use()}, lock {lock.use()}")
+  if held$l.name == "" { printLine("lost a name") }
+}
+"#,
+        adds: (0, 0),
+    },
+];
+
+/// A way to wait or to be checked.
+struct Wait {
+    name: &'static str,
+    /// The regions it may be directly in.
+    within: &'static [&'static str],
+    /// An expression of type `Int` that gives 7.
+    code: &'static str,
+    /// What it prints.
+    prints: &'static [&'static str],
+}
+
+const EVERYWHERE: &[&str] = &["atomic", "update", "ext", "handler"];
+
+/// The waits. §9.5: "Nothing that suspends or lets other tasks see an attempt is
+/// allowed" in an atomic block or update closure, but §10.1.1 names the reading of
+/// "a `Lazy` another task is computing", and a dispose handler may do all of it.
+/// In a `conflict`, another task writes what the region's transaction has read.
+const WAITS: [Wait; 9] = [
+    Wait {
+        name: "lazy",
+        within: EVERYWHERE,
+        code: "slow.value",
+        prints: &[],
+    },
+    Wait {
+        name: "call",
+        within: EVERYWHERE,
+        code: "calls(500)",
+        prints: &[],
+    },
+    Wait {
+        name: "loop",
+        within: EVERYWHERE,
+        code: "{\n  var x = 0\n  for i in 1..5000 { x = (x * 31 + i) % 1000003 }\n  \
+               if x < 0 { 0 } else { 7 }\n}",
+        prints: &[],
+    },
+    Wait {
+        name: "drop",
+        within: EVERYWHERE,
+        code: "drops(\"{name}: dropped\")",
+        prints: &["dropped disposed"],
+    },
+    Wait {
+        name: CONFLICT,
+        within: EVERYWHERE,
+        code: "7",
+        prints: &[],
+    },
+    Wait {
+        name: "sleep",
+        within: &["ext", "handler"],
+        code: "{\n  sleep(millis(30))\n  7\n}",
+        prints: &[],
+    },
+    Wait {
+        name: "tasks",
+        within: &["handler"],
+        code: "tasks(port)",
+        prints: &[],
+    },
+    Wait {
+        name: "race",
+        within: &["handler"],
+        code: "races(port)",
+        prints: &[],
+    },
+    Wait {
+        name: "lock",
+        within: &["handler"],
+        code: "locks(port)",
+        prints: &[],
+    },
+];
+
+const CONFLICT: &str = "conflict";
+
+/// What the cases share.
+///
+/// Nobody outside a transaction sees how far it is (§9.5), and a value holds no ref
+/// (§9.2). But a dispose handler may do I/O, so `ask` drops a value whose handler
+/// connects to the `port` of its case, and goes on once it has its answer:
+///
+/// - "mark" says that the region is entered. With `after`, the answer comes once
+///   the task is cancelled, else at once, and the cancellation follows.
+/// - "gate" is answered 20 milliseconds after the task was cancelled and had the
+///   answer to its mark. So the region always ends with the cancellation waiting for
+///   it.
+/// - "lazy" is asked by the `Lazy`, which another task computes: like "gate".
+///
+/// A task that is cancelled together with the region's, after it, tells of that by
+/// the signal of a dispose handler (§11.3). So no expected result depends on how fast
+/// the machine is. Only whether the wait has begun when the cancellation or its end
+/// comes does, for which the region has the 15 or 20 milliseconds: were they too
+/// short, the case would pass without having been met.
+const MATRIX: &str = r#"type Gone(..Signal)
+
+pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () { printLine("{l.name} disposed") }
+
+pub opaque type Slow(name: Str) is Immediate on Dispose slowly
+
+fn slowly(s: Slow) -> () {
+  sleep(millis(30))
+  printLine("{s.name} disposed")
+}
+
+pub opaque type Tells(n: Int) is Immediate on Dispose tells
+
+fn tells(t: Tells) -> () { emit Gone }
+
+pub opaque type Asks(port: Int, what: Str) is Immediate on Dispose asks
+
+fn asks(a: Asks) -> () {
+  case connect(a.port) {
+    c: Connection -> {
+      if c.write(a.what.bytes()) is IoError { printLine("not asked") }
+      let answer = c.read()
+    }
+    _ -> printLine("not connected")
+  }
+}
+
+fn ask(port: Int, what: Str) -> Int {
+  let a = Asks(port: port, what: what)
+  a.port - port + 7
+}
+
+fn await(begun: Ref[Bool]) -> () {
+  for i in 1..5000 { if not begun.use() { sleep(millis(1)) } }
+}
+
+fn calls(n: Int) -> Int { if n == 0 { 7 } else { calls(n - 1) } }
+
+fn drops(name: Str) -> Int {
+  let s = Slow(name: name)
+  if s.name == "" { 0 } else { 7 }
+}
+
+fn tasks(port: Int) -> Int {
+  ref sum = 0
+  all { g ->
+    for i in 1..3 {
+      g.start { ->
+        let got = ask(port, "gate")
+        sum.update { n -> n + got }
+      }
+    }
+  }
+  sum.use() - 14
+}
+
+fn races(port: Int) -> Int {
+  let won = firstResult[Int] { g ->
+    g.start { ->
+      sleep(seconds(60))
+      1
+    }
+    g.start { -> ask(port, "gate") }
+  }
+  if won is Int { won } else { 0 }
+}
+
+fn locks(port: Int) -> Int {
+  ext own = 0
+  ref taken: Bool = False
+  all { g ->
+    g.start { ->
+      own.update { n ->
+        taken.update { x -> True }
+        n + ask(port, "gate")
+      }
+    }
+    g.start { ->
+      await(taken)
+      own.update { n -> n * 2 }
+    }
+  }
+  own.use() - 7
+}
+
+fn plays(
+  name: Str,
+  after: Bool,
+  region: (Int, Lazy[Int]) -> Int,
+  conflict: () -> (),
+  take: () -> (),
+) -> Option[Int] {
+  case listen(0) {
+    l: Listener -> played(name, after, region, conflict, take, l, l.port())
+    _ -> Empty
+  }
+}
+
+fn played(
+  name: Str,
+  after: Bool,
+  region: (Int, Lazy[Int]) -> Int,
+  conflict: () -> (),
+  take: () -> (),
+  l: Listener,
+  port: Int,
+) -> Option[Int] {
+  let slow = lazy { ask(port, "lazy") }
+  ref cancelled: Bool = False
+  ref computing: Bool = False
+  ref entered: Bool = False
+  ref ready: Bool = False
+  ref answered: Bool = False
+  ref marks = 0
+  on Gone { s -> cancelled.update { x -> True } }
+  all { h ->
+    h.start { ->
+      for i in 1..100 {
+        case l.accept() {
+          c: Connection -> {
+            let what = c.read()
+            if what is Bytes {
+              if what == "end".bytes() { return () }
+              h.start { ->
+                if what == "lazy".bytes() { computing.update { x -> True } }
+                if what == "mark".bytes() {
+                  if after {
+                    entered.update { x -> True }
+                    await(cancelled)
+                  }
+                  marks.update { n -> n + 1 }
+                  if marks.use() == 1 { conflict() }
+                  entered.update { x -> True }
+                } else {
+                  await(cancelled)
+                  await(answered)
+                  sleep(millis(20))
+                }
+                if c.write("go".bytes()) is IoError { printLine("not answered") }
+                if what == "mark".bytes() { answered.update { x -> True } }
+              }
+            }
+          }
+          _ -> ()
+        }
+      }
+    }
+    h.start { -> if slow.value != 7 { printLine("{name}: another value") } }
+    h.start { ->
+      await(entered)
+      take()
+    }
+    let won = firstResult[Int] { g ->
+      g.start { ->
+        await(computing)
+        await(ready)
+        let gave = region(port, slow)
+        printLine("{name}: ran on with {gave}")
+        Empty
+      }
+      g.start { ->
+        let t = Tells(n: 1)
+        ready.update { x -> True }
+        sleep(seconds(60))
+        if t.n == 0 { 1 } else { Empty }
+      }
+      g.start { ->
+        await(entered)
+        sleep(millis(15))
+        7
+      }
+    }
+    if ask(port, "end") != 7 { printLine("{name}: not ended") }
+    won
+  }
+}
+"#;
+
+/// Regions in one another, the first outermost.
+type Nest = Vec<&'static Region>;
+
+/// The nests of up to two regions.
+fn nests() -> Vec<Nest> {
+    let mut nests: Vec<Nest> = REGIONS.iter().map(|region| vec![region]).collect();
+    for inner in &REGIONS {
+        let outer = REGIONS.iter().filter(|r| inner.within.contains(&r.name));
+        nests.extend(outer.map(|outer| vec![outer, inner]));
+    }
+    nests
+}
+
+fn name_of(nest: &Nest) -> String {
+    let names: Vec<&str> = nest.iter().map(|region| region.name).collect();
+    names.join("_")
+}
+
+/// The transaction of the nest that another task can conflict with: the refs of a
+/// handler are its own.
+fn transaction(nest: &Nest) -> Option<&'static Region> {
+    nest.iter()
+        .take_while(|region| region.name != "handler")
+        .find(|region| ["atomic", "update"].contains(&region.name))
+        .copied()
+}
+
+/// The waits that the last region of the nest allows.
+fn waits_in(nest: &Nest) -> impl Iterator<Item = &'static Wait> {
+    let innermost = nest[nest.len() - 1].name;
+    let conflicts = transaction(nest).is_some();
+    WAITS
+        .iter()
+        .filter(move |w| w.within.contains(&innermost) && (w.name != CONFLICT || conflicts))
+}
+
+/// The function that runs the nest, and `<nest>Plays`, which runs a case of it.
+fn code_of(nest: &Nest) -> String {
+    let nested = name_of(nest);
+    // One function for all waits, as compiling takes most of the time.
+    let waits = waits_in(nest).fold("0".to_string(), |rest, wait| {
+        format!(
+            "if what == \"{}\" {{ {} }} else {{ {rest} }}",
+            wait.name, wait.code
+        )
+    });
+    let mut region = format!(
+        "{{\n  let mark = ask(port, \"mark\")\n  let w = {waits}\n  \
+         let gate = ask(port, \"gate\")\n  w + mark - gate\n}}"
+    );
+    let mut declares = String::new();
+    for (at, outer) in nest.iter().enumerate().rev() {
+        let text = |text: &str| {
+            text.replace("$Type", &format!("D{nested}{at}"))
+                .replace("$make", &format!("{nested}{at}"))
+                .replace("$l", &(at + 1).to_string())
+                .replace("$inner", &region)
+        };
+        declares += &text(outer.declares);
+        region = text(outer.code);
+    }
+    let conflict = match transaction(nest).map(|region| region.name) {
+        Some("update") => "seen.update { n -> n + 100000 }",
+        Some(_) => "other.update { n -> n + 1 }",
+        None => "()",
+    };
+    format!(
+        r#"{declares}
+fn {nested}Runs(
+  name: Str,
+  what: Str,
+  seen: Ref[Int],
+  other: Ref[Int],
+  lock: Ext[Int],
+  port: Int,
+  slow: Lazy[Int],
+) -> Int {{
+  let kept = Loud(name: "{{name}}: kept")
+  let v = {region}
+  seen.update {{ n -> n + 1000 }}
+  if kept.name == "" {{ 0 }} else {{ v }}
+}}
+
+fn {nested}Plays(what: Str, after: Bool) -> () {{
+  let name = "{nested} {{what}} {{after}}"
+  ref seen = 0
+  ref other = 0
+  ext lock = 0
+  let won = plays(
+    name,
+    after,
+    {{ port, slow -> {nested}Runs(name, what, seen, other, lock, port, slow) }},
+    {{ -> if what == "{CONFLICT}" {{ {conflict} }} }},
+    {{ -> lock.update {{ n -> n + 1 }} }},
+  )
+  if won is Int {{ printLine("{{name}}: gave {{won}}, seen {{seen.use()}}, lock {{lock.use()}}") }}
+}}
+"#
+    )
+}
+
+/// Whether `found` is what a case has to print.
+fn fits(nest: &Nest, wait: &Wait, found: &[&str]) -> Result<(), Vec<String>> {
+    let mut lines: Vec<String> = wait.prints.iter().map(|line| line.to_string()).collect();
+    // What the regions add to the `seen` and `lock` they are at.
+    let (mut seen, mut lock) = (0, 0);
+    for (at, region) in nest.iter().enumerate().rev() {
+        let level = at + 1;
+        if region.name == "handler" {
+            lines.push(format!("handler {level} gave 7, seen {seen}, lock {lock}"));
+            (seen, lock) = (0, 0);
+        }
+        lines.push(format!("held {level} disposed"));
+        seen += region.adds.0;
+        lock += region.adds.1;
+    }
+    lines.push("kept disposed".into());
+    let conflicts = wait.name == CONFLICT;
+    let by_other = match transaction(nest) {
+        Some(region) if conflicts && region.name == "update" => 100_000,
+        _ => 0,
+    };
+    // Another task has taken the lock once.
+    let last = |seen: i64| format!("gave 7, seen {}, lock {}", seen + by_other, lock + 1);
+    let whole = last(seen);
+    let fits = if conflicts {
+        // An attempt that is discarded has run its dispose handlers too, so their
+        // lines only have to be there. The specification doesn't say whether the
+        // block of a cancelled task is rerun, so it may also have written nothing,
+        // but not in an `ext` closure, which finishes in any case.
+        let (end, found) = found.split_last().unwrap_or((&"", &[]));
+        let kept = found.iter().filter(|line| **line == "kept disposed");
+        let ends = if *end == whole {
+            lines.iter().all(|line| found.contains(&line.as_str()))
+        } else {
+            nest[0].name != "ext" && *end == last(0)
+        };
+        ends && kept.count() == 1 && found.iter().all(|f| lines.iter().any(|line| line == f))
+    } else {
+        found
+            .split_last()
+            .is_some_and(|(end, found)| *end == whole && found == lines)
+    };
+    lines.push(whole);
+    if fits { Ok(()) } else { Err(lines) }
+}
+
+/// Runs the cases with `waits`, or with all of them, side by side in one program:
+/// how many there are, and which are wrong in `mode`.
+fn crossed(waits: Option<&str>, mode: Mode) -> Result<(usize, Vec<String>), String> {
+    let mut app = MATRIX.to_string();
+    let mut starts = String::new();
+    let mut cases = Vec::new();
+    for nest in nests() {
+        app += &code_of(&nest);
+        let nested = name_of(&nest);
+        for wait in waits_in(&nest).filter(|w| waits.is_none_or(|name| w.name == name)) {
+            for after in ["False", "True"] {
+                let what = wait.name;
+                starts += &format!("    g.start {{ -> {nested}Plays(\"{what}\", {after}) }}\n");
+                cases.push((format!("{nested} {what} {after}"), nest.clone(), wait));
+            }
+        }
+    }
+    app += &format!("\nfn main() {{\n  all(limit: 40) {{ g ->\n{starts}  }}\n}}\n");
+    let (out, err) = child("crossed", &app, mode).map_err(|message| {
+        // Without what the cases printed.
+        let of_a_case = |line: &str| cases.iter().any(|(name, ..)| line.starts_with(name));
+        let lines: Vec<&str> = message.lines().filter(|line| !of_a_case(line)).collect();
+        lines.join("\n")
+    })?;
+    let mut wrong = Vec::new();
+    for (name, nest, wait) in &cases {
+        let start = format!("{name}: ");
+        let found: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(&start)).collect();
+        if let Err(expected) = fits(nest, wait, &found) {
+            wrong.push(format!(
+                "{name} ({mode:?})\n  expected {expected:?}\n  found    {found:?}"
+            ));
+        }
+    }
+    if !err.is_empty() {
+        wrong.push(format!("{mode:?} wrote errors: {err}"));
+    }
+    Ok((cases.len(), wrong))
+}
+
+#[test]
+fn every_region_finishes_before_a_cancellation_whatever_it_waits_for() {
+    // §10.4: "It waits while the task is inside an atomic block or update closure,
+    // an `ext` closure, a foreign call, or a dispose handler, and takes effect when
+    // that finishes." "A cancelled task never runs on." "Cancellation unwinds the
+    // task as a trap does, running dispose handlers and releasing `ext` locks".
+    // §10.1.1: "reading a `Lazy` another task is computing [...] suspends only that
+    // task". §13.3: each value is disposed of once, in reverse order of creation
+    // (ruling 36).
+    // So the outermost region finishes whole, whatever happens in it, nothing after
+    // it runs, and another task gets the lock.
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        match crossed(None, mode) {
+            Ok((cases, found)) => {
+                assert_eq!(cases, 2 * nests().iter().flat_map(waits_in).count());
+                wrong.extend(found);
+            }
+            Err(message) => {
+                wrong.push(message);
+                // Each wait in a program of its own tells which of them ends it. The
+                // other modes can wait.
+                for wait in &WAITS {
+                    match crossed(Some(wait.name), mode) {
+                        Ok((_, found)) => wrong.extend(found),
+                        Err(message) => wrong.push(format!("only {}: {message}", wait.name)),
+                    }
+                }
+                break;
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+// ---- Refs that live and die in an atomic block (§9.5.1, §13.3) ----
+
+/// A name, declarations with a function of that name, and what is printed for it,
+/// in any order.
+type Lived = (&'static str, &'static str, &'static [&'static str]);
+
+/// The cases of `shared`, whose functions run one after the other in one program:
+/// which are wrong. If the program breaks off, each runs in one of its own instead of
+/// in the other modes, to tell which it was.
+fn wrong_lived(name: &str, shared: &str, cases: &[Lived]) -> Vec<String> {
+    let run = |cases: &[Lived], mode: Mode| -> Result<Vec<String>, String> {
+        let codes: String = cases.iter().map(|case| case.1).collect();
+        let calls: String = cases.iter().map(|c| format!("  {}()\n", c.0)).collect();
+        let app = format!("{shared}{codes}\nfn main() {{\n{calls}}}\n");
+        let (out, err) = child(name, &app, mode)?;
+        let mut wrong = Vec::new();
+        for (case, _, expected) in cases {
+            let start = format!("{case}: ");
+            let mut found: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(&start)).collect();
+            let mut expected = expected.to_vec();
+            found.sort_unstable();
+            expected.sort_unstable();
+            if found != expected {
+                wrong.push(format!(
+                    "{case} ({mode:?})\n  expected {expected:?}\n  found    {found:?}\n{err}"
+                ));
+            }
+        }
+        Ok(wrong)
+    };
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        match run(cases, mode) {
+            Ok(found) => wrong.extend(found),
+            Err(message) => {
+                wrong.push(message);
+                for case in cases {
+                    let found = run(std::slice::from_ref(case), mode);
+                    wrong.extend(found.unwrap_or_else(|m| vec![format!("only {}: {m}", case.0)]));
+                }
+                break;
+            }
+        }
+    }
+    wrong
+}
+
+/// Dispose handlers that run in a block and whose own refs other tasks write. What
+/// a handler prints tells how often the block ran.
+const HANDLED: [Lived; 9] = [
+    (
+        "counts",
+        r#"
+pub opaque type Counts(name: Str) is Immediate on Dispose countsGone
+
+fn countsGone(c: Counts) -> () {
+  ref n = 0
+  all { g -> g.start { -> n.update { x -> x + 1 } } }
+  printLine("{c.name}: counted {n.use()}")
+}
+
+fn counts() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    let c = Counts(name: "counts")
+    if c.name == "" { seen.update { n -> n + 100 } }
+  }
+  printLine("counts: seen {seen.use()}")
+}
+"#,
+        &["counted 1", "seen 1"],
+    ),
+    (
+        "updates",
+        r#"
+pub opaque type Updates(name: Str) is Immediate on Dispose updatesGone
+
+fn updatesGone(u: Updates) -> () {
+  ref n = 0
+  all { g -> g.start { -> n.update { x -> x + 1 } } }
+  printLine("{u.name}: counted {n.use()}")
+}
+
+fn updates() -> () {
+  ref seen = 0
+  seen.update { n ->
+    let u = Updates(name: "updates")
+    if u.name == "" { n } else { n + 1 }
+  }
+  printLine("updates: seen {seen.use()}")
+}
+"#,
+        &["counted 1", "seen 1"],
+    ),
+    // "Resolving it always yields the latest value" (§9.1), also when the handler
+    // has read the ref before.
+    (
+        "again",
+        r#"
+pub opaque type Again(name: Str) is Immediate on Dispose againGone
+
+fn againGone(a: Again) -> () {
+  ref n = 0
+  let before = n.use()
+  all { g -> for i in 1..3 { g.start { -> n.update { x -> x + i } } } }
+  printLine("{a.name}: counted {before}, then {n.use()}")
+}
+
+fn again() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    let a = Again(name: "again")
+    if a.name == "" { seen.update { n -> n + 100 } }
+  }
+  printLine("again: seen {seen.use()}")
+}
+"#,
+        &["counted 0, then 6", "seen 1"],
+    ),
+    // The task sees what the handler wrote, and the handler what the task wrote.
+    (
+        "both",
+        r#"
+pub opaque type Both(name: Str) is Immediate on Dispose bothGone
+
+fn bothGone(b: Both) -> () {
+  ref n = 0
+  n.update { x -> x + 10 }
+  all { g -> g.start { -> n.update { x -> x * 2 } } }
+  n.update { x -> x + 1 }
+  printLine("{b.name}: counted {n.use()}")
+}
+
+fn both() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    let b = Both(name: "both")
+    if b.name == "" { seen.update { n -> n + 100 } }
+  }
+  printLine("both: seen {seen.use()}")
+}
+"#,
+        &["counted 21", "seen 1"],
+    ),
+    // A value with a count of its own.
+    (
+        "texts",
+        r#"
+pub opaque type Texts(name: Str) is Immediate on Dispose textsGone
+
+fn textsGone(t: Texts) -> () {
+  ref text = "{t.name} at first"
+  all { g -> g.start { -> text.update { x -> "{x}, then more" } } }
+  printLine("{text.use()}")
+}
+
+fn texts() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    let t = Texts(name: "texts:")
+    if t.name == "" { seen.update { n -> n + 100 } }
+  }
+  printLine("texts: seen {seen.use()}")
+}
+"#,
+        &["at first, then more", "seen 1"],
+    ),
+    // The value goes in the inner of two blocks, and its handler has one too.
+    (
+        "blocks",
+        r#"
+pub opaque type Blocks(name: Str) is Immediate on Dispose blocksGone
+
+fn blocksGone(b: Blocks) -> () {
+  ref n = 0
+  ref m = 0
+  all { g -> g.start { -> atomic { n.update { x -> x + 1 } } } }
+  atomic {
+    let k = n.use()
+    m.update { x -> x + k + 1 }
+  }
+  printLine("{b.name}: counted {n.use()} and {m.use()}")
+}
+
+fn blocks() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    atomic {
+      let b = Blocks(name: "blocks")
+      if b.name == "" { seen.update { n -> n + 100 } }
+      seen.update { n -> n + 1 }
+    }
+  }
+  printLine("blocks: seen {seen.use()}")
+}
+"#,
+        &["counted 1 and 2", "seen 2"],
+    ),
+    // The handler reads while a task writes.
+    (
+        "meanwhile",
+        r#"
+pub opaque type Meanwhile(name: Str) is Immediate on Dispose meanwhileGone
+
+fn meanwhileGone(m: Meanwhile) -> () {
+  ref n = 0
+  ref back = 0
+  all { g ->
+    g.start { ->
+      for i in 1..400 {
+        n.update { x -> x + 1 }
+        if i % 40 == 0 { sleep(nanos(200000)) }
+      }
+    }
+    var last = 0
+    for i in 1..400 {
+      let now = n.use()
+      if now < last { back.update { x -> x + 1 } }
+      last = now
+      if i % 40 == 0 { sleep(nanos(200000)) }
+    }
+  }
+  printLine("{m.name}: counted {n.use()}, back {back.use()}")
+}
+
+fn meanwhile() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    let m = Meanwhile(name: "meanwhile")
+    if m.name == "" { seen.update { n -> n + 100 } }
+  }
+  printLine("meanwhile: seen {seen.use()}")
+}
+"#,
+        &["counted 400, back 0", "seen 1"],
+    ),
+    // The handler's own blocks read two refs that a task writes together.
+    (
+        "together",
+        r#"
+pub opaque type Together(name: Str) is Immediate on Dispose togetherGone
+
+fn togetherGone(t: Together) -> () {
+  ref a = 0
+  ref b = 0
+  ref apart = 0
+  all { g ->
+    g.start { ->
+      for i in 1..400 {
+        atomic {
+          a.update { x -> x + 1 }
+          b.update { x -> x + 1 }
+        }
+        if i % 40 == 0 { sleep(nanos(200000)) }
+      }
+    }
+    for i in 1..400 {
+      let same = atomic { a.use() == b.use() }
+      if not same { apart.update { x -> x + 1 } }
+      if i % 40 == 0 { sleep(nanos(200000)) }
+    }
+  }
+  printLine("{t.name}: counted {a.use()} and {b.use()}, apart {apart.use()}")
+}
+
+fn together() -> () {
+  ref seen = 0
+  atomic {
+    seen.update { n -> n + 1 }
+    let t = Together(name: "together")
+    if t.name == "" { seen.update { n -> n + 100 } }
+  }
+  printLine("together: seen {seen.use()}")
+}
+"#,
+        &["counted 400 and 400, apart 0", "seen 1"],
+    ),
+    // Here the blocks do conflict, with one another. How often is open, so the
+    // handler only tells of a wrong count.
+    (
+        "contends",
+        r#"
+pub opaque type Contends(name: Str) is Immediate on Dispose contendsGone
+
+fn contendsGone(c: Contends) -> () {
+  ref n = 0
+  all { g -> g.start { -> n.update { x -> x + 1 } } }
+  if n.use() != 1 { printLine("{c.name}: counted {n.use()}") }
+}
+
+fn contends() -> () {
+  ref seen = 0
+  all { g ->
+    for i in 1..4 {
+      g.start { ->
+        for k in 1..5 {
+          atomic {
+            seen.update { n -> n + 1 }
+            let c = Contends(name: "contends")
+            if c.name == "" { seen.update { n -> n + 100 } }
+          }
+        }
+      }
+    }
+  }
+  printLine("contends: seen {seen.use()}")
+}
+"#,
+        &["seen 20"],
+    ),
+];
+
+#[test]
+fn a_block_whose_dispose_handler_waits_for_tasks_commits_once() {
+    // §9.5.1: "a conflict reruns the block". Here nothing outside touches what the
+    // block uses: the refs are the dispose handler's own, and gone with it. So the
+    // block runs and commits once. §10.4 has a dispose handler finish in a block.
+    // §9.1: "resolving it always yields the latest value within the lifetime of the
+    // scope"; §10.1: a scope "awaits all of them before it completes".
+    let wrong = wrong_lived("handled", "", &HANDLED);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Boxes of several sizes, which take the memory of the refs that are gone. `tally`
+/// passes its ref on, so that it stays one.
+const GONE: &str = r#"pub distinct type End
+
+pub type One(a: Int, next: One | End)
+pub type Two(a: Int, b: Int, next: Two | End)
+pub type Three(a: Int, b: Int, c: Int, next: Three | End)
+pub type Four(a: Int, b: Int, c: Int, d: Int, next: Four | End)
+
+type Kept(one: One | End, two: Two | End, three: Three | End, four: Four | End)
+
+fn keep(k: Kept, n: Int) -> Kept {
+  Kept(
+    one: One(a: n, next: k.one),
+    two: Two(a: n, b: n, next: k.two),
+    three: Three(a: n, b: n, c: n, next: k.three),
+    four: Four(a: n, b: n, c: n, d: n, next: k.four),
+  )
+}
+
+fn sum(o: One | End) -> Int { if o is One { o.a + sum(o.next) } else { 0 } }
+
+fn sum(t: Two | End) -> Int { if t is Two { t.a + t.b + sum(t.next) } else { 0 } }
+
+fn sum(t: Three | End) -> Int { if t is Three { t.a + t.b + t.c + sum(t.next) } else { 0 } }
+
+fn sum(f: Four | End) -> Int { if f is Four { f.a + f.b + f.c + f.d + sum(f.next) } else { 0 } }
+
+fn sums(k: Kept) -> Str { "{sum(k.one)} {sum(k.two)} {sum(k.three)} {sum(k.four)}" }
+
+fn none() -> Kept { Kept(one: End, two: End, three: End, four: End) }
+
+fn more(x: Ref[Int], k: Int) -> () { x.update { n -> n + k } }
+
+fn read(x: Ref[Int]) -> Int { x.use() }
+
+fn tally(k: Int) -> Int {
+  ref x = 0
+  more(x, k)
+  read(x)
+}
+
+pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () { printLine(l.name) }
+"#;
+
+/// Blocks that call functions with refs of their own. `ran` tells how often.
+const GONE_BEFORE: [Lived; 7] = [
+    (
+        "written",
+        r#"
+fn written() -> () {
+  ref seen = 0
+  let kept = atomic {
+    let ran = Loud(name: "written: ran")
+    var boxes = none()
+    var total = 0
+    for k in 1..200 {
+      total = total + tally(k)
+      boxes = keep(boxes, k)
+    }
+    seen.update { n -> n + total + ran.name.byteCount() - 12 }
+    boxes
+  }
+  printLine("written: kept {sums(kept)}, seen {seen.use()}")
+}
+"#,
+        &["ran", "kept 20100 40200 60300 80400, seen 20100"],
+    ),
+    // The refs are all gone before the boxes are made.
+    (
+        "first",
+        r#"
+fn first() -> () {
+  ref seen = 0
+  let kept = atomic {
+    let ran = Loud(name: "first: ran")
+    var total = 0
+    for k in 1..200 { total = total + tally(k) }
+    var boxes = none()
+    for k in 1..200 { boxes = keep(boxes, k) }
+    seen.update { n -> n + total + ran.name.byteCount() - 10 }
+    boxes
+  }
+  printLine("first: kept {sums(kept)}, seen {seen.use()}")
+}
+"#,
+        &["ran", "kept 20100 40200 60300 80400, seen 20100"],
+    ),
+    // Only read, so all that is left of a ref is the version that was read.
+    (
+        "reads",
+        r#"
+fn peek(k: Int) -> Int {
+  ref x = k
+  read(x)
+}
+
+fn reads() -> () {
+  ref seen = 0
+  let kept = atomic {
+    let ran = Loud(name: "reads: ran")
+    var boxes = none()
+    var total = 0
+    for k in 1..200 {
+      total = total + peek(k)
+      boxes = keep(boxes, k)
+    }
+    seen.update { n -> n + total + ran.name.byteCount() - 10 }
+    boxes
+  }
+  printLine("reads: kept {sums(kept)}, seen {seen.use()}")
+}
+"#,
+        &["ran", "kept 20100 40200 60300 80400, seen 20100"],
+    ),
+    // Values with a count of their own.
+    (
+        "texts",
+        r#"
+fn longer(t: Ref[Str]) -> () { t.update { x -> "{x} and more" } }
+
+fn text(k: Int) -> Str {
+  ref t = "text {k}"
+  longer(t)
+  t.use()
+}
+
+fn texts() -> () {
+  ref seen: List[Str] = []
+  let kept = atomic {
+    let ran = Loud(name: "texts: ran")
+    var boxes = none()
+    for k in 1..200 {
+      let t = text(k)
+      seen.update { s -> s.append(t) }
+      boxes = keep(boxes, k)
+    }
+    if ran.name == "" { none() } else { boxes }
+  }
+  let all = seen.use()
+  var wrong = 0
+  for k in 1..200 { if all[k - 1] != "text {k} and more" { wrong = wrong + 1 } }
+  printLine("texts: kept {sums(kept)}, seen {all.count()}, wrong {wrong}")
+}
+"#,
+        &["ran", "kept 20100 40200 60300 80400, seen 200, wrong 0"],
+    ),
+    // Each value is disposed of once.
+    (
+        "louds",
+        r#"
+fn renew(l: Ref[Loud], k: Int) -> () { l.update { old -> Loud(name: "louds: new {k}") } }
+
+fn renewed(k: Int) -> Int {
+  ref l = Loud(name: "louds: old {k}")
+  renew(l, k)
+  k
+}
+
+fn louds() -> () {
+  ref seen = 0
+  let kept = atomic {
+    var boxes = none()
+    var total = 0
+    for k in 1..3 {
+      total = total + renewed(k)
+      boxes = keep(boxes, k)
+    }
+    seen.update { n -> n + total }
+    boxes
+  }
+  printLine("louds: kept {sums(kept)}, seen {seen.use()}")
+}
+"#,
+        &[
+            "old 1",
+            "new 1",
+            "old 2",
+            "new 2",
+            "old 3",
+            "new 3",
+            "kept 6 12 18 24, seen 6",
+        ],
+    ),
+    // "An aborted block discards all its ref changes" (§9.5.1), here an inner one
+    // whose refs are gone.
+    (
+        "refused",
+        r#"
+type Refused(..Error)
+
+fn refused() -> () {
+  ref seen = 0
+  let kept = atomic {
+    let ran = Loud(name: "refused: ran")
+    var boxes = none()
+    var total = 0
+    for k in 1..200 {
+      let inner = atomic {
+        let t = tally(k)
+        seen.update { n -> n + t }
+        if k % 2 == 0 { return Refused }
+        t
+      }
+      if inner is Int { total = total + inner }
+      boxes = keep(boxes, k)
+    }
+    seen.update { n -> n + total + ran.name.byteCount() - 12 }
+    boxes
+  }
+  printLine("refused: kept {sums(kept)}, seen {seen.use()}")
+}
+"#,
+        &["ran", "kept 20100 40200 60300 80400, seen 20000"],
+    ),
+    // Blocks that conflict with one another leave the refs of their attempts.
+    (
+        "contends",
+        r#"
+fn contends() -> () {
+  ref seen = 0
+  ref wrong = 0
+  all { g ->
+    for i in 1..4 {
+      g.start { ->
+        for j in 1..10 {
+          let kept = atomic {
+            let before = seen.use()
+            var boxes = none()
+            var total = 0
+            for k in 1..50 {
+              total = total + tally(k)
+              boxes = keep(boxes, k)
+            }
+            seen.update { n -> before + total }
+            boxes
+          }
+          if sums(kept) != "1275 2550 3825 5100" { wrong.update { n -> n + 1 } }
+        }
+      }
+    }
+  }
+  printLine("contends: seen {seen.use()}, wrong {wrong.use()}")
+}
+"#,
+        &["seen 51000, wrong 0"],
+    ),
+];
+
+#[test]
+fn refs_that_are_gone_before_their_block_commits_leave_the_memory_alone() {
+    // §9.1: a ref lives as long as its scope, here a function called in the block.
+    // §9.5.1: "An `atomic` block commits when its value is a success value", and "a
+    // conflict reruns the block": with none, it runs once. §13.1 frees the ref when
+    // the function ends, so its memory belongs to what the block makes next, and the
+    // commit neither writes nor checks it there.
+    let wrong = wrong_lived("gone", GONE, &GONE_BEFORE);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
