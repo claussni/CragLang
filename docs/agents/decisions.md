@@ -2056,3 +2056,18 @@ Format:
   no form); 5: normalizing the parts by all unions around them (rejected: the
   walk meets unions that no part names); 6: a silent walk, as before.
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Corrects what E0526 reports (resource-declaration, steps 2 and 2a, round 7)
+- Context: §4 item 3, §23.2; the entries "An unstated error that the form
+  allows fits", "Diagnostic code of ruling 52" and "Functions of a form are
+  chosen once, and checked afterwards".
+- Decision: replaces point 2 of the last of these, and the part of point 1 of
+  the second that calls every error not stated E0526.
+  `Infer::check_forms` reports a function only for errors that neither its
+  signature states nor the form allows, and the message names only those. What
+  the form allows is the result of the slot, its type arguments in place; for
+  the derived forms, an interpolation and `for` over a range or a map, what
+  their function gives there. Which function is chosen does not change. A call
+  through the form gets the function's whole result, converted to the form's.
+- Alternatives: reporting every error that is not stated, as before.
+- By: implementer, 2026-12-27

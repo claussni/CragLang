@@ -34,7 +34,7 @@ use crag_hir::{ItemId, ItemKind, ModuleId, Owner, Resolution, SESSION, item_tree
 use crag_mir::{InstanceKey, Tier, mir};
 use crag_session::RunResult;
 use crag_syntax::{TokenKind, lex};
-use crag_types::{CallSite, EffectSet, Ty, TypeDefKind, Written, type_def, written_show};
+use crag_types::{Builtin, CallSite, EffectSet, Ty, TypeDefKind, Written, type_def, written_show};
 
 use crate::debug::{Pause, Resume};
 use crate::diagnostics::{Located, check, error_kind, locate_error, render_at};
@@ -977,10 +977,12 @@ impl Repl {
         };
         // `()` shows nothing, and a type's own `show` writes its value, as
         // those of its parts write them. The image writes any other, also
-        // one that does not fit `Show` or whose `show` may give an error it
-        // doesn't state.
+        // one that does not fit `Show` or whose `show` may give an error.
         let own = match written_show(db, self.project.program, ty, at) {
-            Written::By(show) => show.unstated(db, self.project.program).is_none(),
+            Written::By(show) => {
+                let text = Ty::builtin(db, Builtin::Str);
+                show.unstated(db, self.project.program, text).is_none()
+            }
             Written::Walked | Written::Unfit => false,
         };
         let ran = if ty == Ty::unit(db) {

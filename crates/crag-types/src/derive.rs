@@ -203,8 +203,8 @@ type Parts<'db> = (Vec<(Part<'db>, Filling<'db>)>, Option<ModuleId>);
 /// that fits. This is the one place that says which function writes or
 /// compares a part; what it names none for, MIR walks into. As for any form,
 /// a function is taken by its signature (§4 item 3): one that states more
-/// than the form says is passed over, and one that can give an error it
-/// doesn't state is taken, which `Infer::check_forms` reports.
+/// than the form says is passed over, and one that can give an error that
+/// neither states is taken, which `Infer::check_forms` reports.
 ///
 /// A type asked for while it is being asked has no parts here: it is the
 /// one around it (`Asked`).

@@ -84,8 +84,8 @@ pub fn infer<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> Infer
     infer_in_group(db, program, owner, &[])
 }
 
-/// As `infer`, with the check that what fills a form gives no error its
-/// signature does not state (`Infer::check_forms`). That needs the errors
+/// As `infer`, with the check that what fills a form gives no error
+/// that neither its signature states nor the form allows (`Infer::check_forms`). That needs the errors
 /// that every function leaves to inference, and those need `infer` of its
 /// body, so only the final types of a body ask for them.
 pub fn infer_checked<'db>(
@@ -432,7 +432,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// Reports each use of a form that a function fills which can also give
-    /// an error its signature does not state (§4 item 3).
+    /// an error neither its signature states nor the form allows (§4 item 3).
     fn check_forms(&mut self) {
         let (db, program) = (self.db, self.program);
         let mut uses = Vec::new();
@@ -450,15 +450,22 @@ impl<'a, 'db> Infer<'a, 'db> {
         for (id, instance) in &self.built {
             uses.push((*id, instance.unstated(db, program)));
         }
+        let text = self.builtin(Builtin::Str);
         for (id, show) in &self.shows {
-            uses.push((*id, show.unstated(db, program)));
+            uses.push((*id, show.unstated(db, program, text)));
         }
         for (id, iteration) in &self.iterations {
+            let never = Ty::never(db);
             let functions = match iteration {
-                Iteration::Stepped { next, compare } => vec![next, compare],
-                Iteration::Listed(list) => vec![list],
+                Iteration::Stepped { next, compare } => {
+                    let range = self.exprs[id.index()];
+                    let element = range.and_then(|ty| self.range_element(ty));
+                    vec![(next, element.unwrap_or(never)), (compare, never)]
+                }
+                Iteration::Listed(list) => vec![(list, never)],
             };
-            uses.extend(functions.iter().map(|f| (*id, f.unstated(db, program))));
+            let functions = functions.into_iter();
+            uses.extend(functions.map(|(f, allowed)| (*id, f.unstated(db, program, allowed))));
         }
         let mut found: Vec<(ExprId, Unstated<'db>)> = Vec::new();
         for (id, unstated) in uses {

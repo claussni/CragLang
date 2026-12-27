@@ -204,26 +204,36 @@ pub fn part_of<'a, 'db, F>(
     find(of).or_else(|| find(None)).map(|(_, by)| by)
 }
 
-/// A function chosen for a form that can also give an error its signature
-/// does not state (§4 item 3).
+/// A function chosen for a form that can also give an error neither its
+/// signature states nor the form allows (§4 item 3).
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct Unstated<'db> {
     pub function: ItemId<'db>,
     /// The function's type, by its signature.
     pub ty: Ty<'db>,
+    /// Those errors alone.
     pub errors: Ty<'db>,
 }
 
 impl<'db> Filling<'db> {
     /// The first function here or among what fills its slots and writes its
-    /// parts that gives an error its signature does not state.
-    pub fn unstated(&self, db: &'db dyn Db, program: Program) -> Option<Unstated<'db>> {
+    /// parts that gives an error neither its signature states nor its form
+    /// allows. `allowed` is what the form gives here.
+    pub fn unstated(
+        &self,
+        db: &'db dyn Db,
+        program: Program,
+        allowed: Ty<'db>,
+    ) -> Option<Unstated<'db>> {
         let Filling::Function(instance) = self else {
             return None;
         };
         let function = instance.function;
         let at_args = |t: Ty<'db>| subst(db, program, t, function, &instance.args);
-        let errors = unstated_errors(db, program, function);
+        let errors = at_args(unstated_errors(db, program, function)).members(db);
+        let beyond = errors.into_iter();
+        let beyond = beyond.filter(|&e| !is_subtype(db, program, e, allowed));
+        let errors = normalize(db, program, beyond.collect()).0;
         if errors.is_never(db) {
             return instance.unstated(db, program);
         }
@@ -236,7 +246,7 @@ impl<'db> Filling<'db> {
         Some(Unstated {
             function,
             ty: Ty::new(db, kind),
-            errors: at_args(errors),
+            errors,
         })
     }
 }
@@ -245,9 +255,16 @@ impl<'db> Instance<'db> {
     /// As `Filling::unstated`, for a call of the instance: its own result is
     /// the caller's to handle.
     pub fn unstated(&self, db: &'db dyn Db, program: Program) -> Option<Unstated<'db>> {
-        let parts = self.parts.iter().map(|(_, by)| by);
-        let mut functions = self.fillings.iter().chain(parts);
-        functions.find_map(|f| f.unstated(db, program))
+        let mut slots = slots(db, program, self.function).iter().zip(&self.fillings);
+        let filled = slots.find_map(|(slot, by)| {
+            let allowed = subst(db, program, slot.result, self.function, &self.args);
+            by.unstated(db, program, allowed)
+        });
+        filled.or_else(|| {
+            let allowed = signature(db, program, self.function).result?;
+            let mut parts = self.parts.iter();
+            parts.find_map(|(_, by)| by.unstated(db, program, allowed))
+        })
     }
 }
 
@@ -1472,7 +1489,7 @@ pub enum Written<'db> {
 }
 
 /// How a value of a type is written where `at` is. The function chosen may
-/// give an error that it does not state (`Filling::unstated`).
+/// give an error that is no `Str` (`Filling::unstated`).
 pub fn written_show<'db>(
     db: &'db dyn Db,
     program: Program,
