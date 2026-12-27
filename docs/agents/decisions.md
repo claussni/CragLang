@@ -1765,3 +1765,14 @@ Format:
   which a marker of a specific type gives today (rejected: a type stands there
   and `Solid` stands in a requirement, so neither rule is broken).
 - By: test-author, 2026-12-26
+
+## 2026-12-27: Diagnostic codes of ruling 50
+- Context: ruling 50; §4.6.1, §19.11. `crates/crag-driver/tests/opaque.rs`
+  took E0303 or E0505 for an interpolated value that does not fit `Show`.
+- Decision: an interpolation is a call of `show` on the value, so it gives
+  the code of that call, once. E0303 when no `show` takes the value, an
+  unbounded type parameter included. E0301 when one takes it but may also
+  give an error, itself or by lifting over a union, since a `Str` is written.
+- Alternatives: E0505 (rejected: it is about the derived function used as a
+  value); E0502 (rejected: the interpolation has no bound of its own).
+- By: test-author, 2026-12-27

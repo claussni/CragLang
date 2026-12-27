@@ -18,6 +18,8 @@
 //! (Specification §3.9, §18.2, §19.11). Outside its module an opaque type
 //! exposes no fields, so there it fits a form only by a function of its own,
 //! and one that returns more than the form says does not fit (§4 item 3).
+//! Interpolation is held to the same rules: "an interpolated value must fit
+//! `Show`" (§19.11, ruling 50).
 
 mod common;
 
@@ -154,23 +156,31 @@ fn diagnose(name: &str, lib: &str, app: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Asserts that `crag run` on the two modules succeeds and prints `expected`.
+/// Asserts that `crag run` on the two modules succeeds and prints `expected`,
+/// in the baseline tier and in the optimizing one.
 fn prints(name: &str, lib: &str, app: &str, expected: &str) {
     let dir = common::project(&format!("opaque-run-{name}"), &files(lib, app));
-    let output = Command::new(env!("CARGO_BIN_EXE_crag"))
-        .arg("run")
-        .current_dir(&dir)
-        .env("CRAG_HOME", dir.join("home"))
-        .output()
-        .unwrap();
+    let outputs = [None, Some(("CRAG_OPT", "1"))].map(|mode| {
+        let output = Command::new(env!("CARGO_BIN_EXE_crag"))
+            .arg("run")
+            .current_dir(&dir)
+            .env("CRAG_HOME", dir.join("home"))
+            .env_remove("CRAG_OPT")
+            .envs(mode)
+            .output()
+            .unwrap();
+        (mode, output)
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{name}: {stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected,
-        "{name}: {stderr}"
-    );
+    for (mode, output) in outputs {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name} {mode:?}: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{name} {mode:?}: {stderr}"
+        );
+    }
 }
 
 fn codes(found: &[(String, String)]) -> Vec<&str> {
@@ -244,32 +254,246 @@ fn a_direct_call_does_not_open_an_opaque_type_of_another_module() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The two ways to write a value `x` as text: an interpolation is a call of
+/// `show` on it (§19.11), so both are held to the same rules.
+const WRITTEN: [&str; 2] = ["\"{x}\"", "x.show()"];
+
 #[test]
 fn interpolation_does_not_open_an_opaque_type_of_another_module() {
     // §19.11: "Interpolation writes a `Str` or a `CodePoint` as it is … and every
-    // other value through `show`". Outside its module there is no derived `show`
-    // for an opaque type (§18.2), and one that may fail does not give the `Str`
-    // that is written. Neither the specification nor the catalogue says whether
-    // this is a call that no function takes (E0303) or a type that does not
-    // derive `Show` (E0505), so either is taken.
+    // other value through `show` … So an interpolated value must fit `Show`".
+    // Outside its module there is no derived `show` for an opaque type (§18.2),
+    // so no function takes what holds one: E0303, as for any call. A `show` that
+    // may fail does take the `Locked` itself, and a union of it by lifting:
+    // "The result type is the union of the chosen overloads' results" (§4.6.1).
+    // That is `Bad | Str` where a `Str` is written: E0301.
     let mut wrong = Vec::new();
     for (what, function) in OWN[0].unfit() {
         for value in VALUES {
-            let found = diagnose(
-                "interpolated",
-                &format!("{LOCKED}{function}"),
-                &format!(
-                    "import demo.lib\n\ntype Wrap(l: Locked)\n\n\
-                     fn f() -> Str {{\n  let x{value}\n  \"{{x}}\"\n}}\n"
-                ),
-            );
-            let codes = codes(&found);
-            if codes.is_empty() || codes.iter().any(|c| !["E0303", "E0505"].contains(c)) {
-                wrong.push(format!("`let x{value}` with {what}: {found:?}"));
+            let taken = !function.is_empty()
+                && [" = locked()", ": Locked | Int = locked()"].contains(&value);
+            let code = if taken { "E0301" } else { "E0303" };
+            for written in WRITTEN {
+                let found = diagnose(
+                    "interpolated",
+                    &format!("{LOCKED}{function}"),
+                    &format!(
+                        "import demo.lib\n\ntype Wrap(l: Locked)\n\n\
+                         fn f() -> Str {{\n  let x{value}\n  let s: Str = {written}\n  s\n}}\n"
+                    ),
+                );
+                if codes(&found) != [code] {
+                    wrong.push(format!(
+                        "{written} of `let x{value}` with {what}, not {code}: {found:?}"
+                    ));
+                }
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn interpolation_asks_show_of_a_type_parameter() {
+    // §19.11: "So an interpolated value must fit `Show`, and a type parameter
+    // needs the bound (§4.2)." §4.2: "Bounds on type parameters must always be
+    // written out; the compiler never infers a bound." Another bound is not
+    // this one. What holds a `T` fits when the `T` does: "A union fits a derived
+    // form when each of its members does", a record "by their structure", a list
+    // "whenever `T` does". Without the bound no `show` takes the value (E0303),
+    // once for each program; with it the same program is accepted.
+    let cases = [
+        ("[T]", "(x: T) -> Str { \"{x}\" }"),
+        ("[T: Eq]", "(x: T) -> Str { \"{x}\" }"),
+        ("[T]", "(x: List[T]) -> Str { \"{x}\" }"),
+        ("[T]", "(x: Option[T]) -> Str { \"{x}\" }"),
+        ("[T]", "(x: T | Str) -> Str { \"{x}\" }"),
+        ("[T]", "(x: (a: T, n: Int)) -> Str { \"{x}\" }"),
+        ("[T]", "(x: Box[T]) -> Str { \"{x}\" }"),
+        // In a closure, over the parameter of the function and its own.
+        (
+            "[T]",
+            "(x: T) -> List[Str] { [1].map({ n -> \"{n}{x}\" }) }",
+        ),
+        (
+            "[T]",
+            "(xs: List[T]) -> List[Str] { xs.map({ x -> \"{x}\" }) }",
+        ),
+        // In a nested string: the inner one is a `Str`, so only `x` is wrong.
+        ("[T]", "(x: T) -> Str { \"a {\"b {x}\"}\" }"),
+    ];
+    let checked = |params: &str, rest: &str| {
+        let app = format!("type Box[T](item: T)\n\nfn f{params}{rest}\n");
+        diagnose("parameter", "", &app)
+    };
+    let mut wrong = Vec::new();
+    for (params, rest) in cases {
+        let found = checked(params, rest);
+        if codes(&found) != ["E0303"] {
+            wrong.push(format!("fn f{params}{rest}, not E0303: {found:?}"));
+        }
+        let found = checked("[T: Show]", rest);
+        if !found.is_empty() {
+            wrong.push(format!("fn f[T: Show]{rest}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn interpolation_refuses_what_does_not_fit_show() {
+    // §3.11: "A negated marker, `is not F`, forbids a form. The type never fits
+    // `F` … and subtypes inherit the ban." §19.11: "A type that is `not Show` …
+    // never fits through a field that forbids it. A union fits a derived form
+    // when each of its members does. Function types fit none of the four, so a
+    // record holding one derives none of them". A `Str` beside such a member
+    // does not make the union fit. So no `show` takes any of these: E0303, in a
+    // string as in a call.
+    let lib = format!("{LOCKED}pub type Hid(n: Int)\n  is not Show\n");
+    let types = [
+        "Hid",
+        "Mine",
+        "Sub",
+        "HoldsHid",
+        "List[Hid]",
+        "Hid | Int",
+        "Hid | Str",
+        "(Int) -> Int",
+        "Job",
+        "(f: (Int) -> Int, n: Int)",
+        "List[Job]",
+        "Job | Int",
+        "Job | Str",
+        "Locked | Str",
+    ];
+    let mut wrong = Vec::new();
+    for ty in types {
+        for written in WRITTEN {
+            let found = diagnose(
+                "unfit",
+                &lib,
+                &format!(
+                    "import demo.lib\n\ntype Mine(n: Int)\n  is not Show\n\n\
+                     type Sub(..Hid, m: Int)\n\ntype HoldsHid(h: Hid)\n\n\
+                     type Job(name: Str, run: (Int) -> Int)\n\n\
+                     fn f(x: {ty}) -> Str {{\n  {written}\n}}\n"
+                ),
+            );
+            if codes(&found) != ["E0303"] {
+                wrong.push(format!("{written} of a `{ty}`, not E0303: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn interpolation_writes_a_value_through_the_show_that_makes_it_fit() {
+    // §19.11: "A type's own … `show` … is more specific than the derived one, so
+    // it is chosen", in the module of an opaque type and outside it; a record
+    // that holds a function "can declare its own". The app gives `Plain`,
+    // opaque in the library, a `show` that only the app sees, so there it fits
+    // (§4 item 3), and in the library its structure is written.
+    let lib = format!(
+        "{LOCKED}{}\n\
+         pub opaque type Plain(n: Int)\n\npub fn plain() -> Plain {{ Plain(n: 5) }}\n\n\
+         pub fn inside() -> Str {{ \"{{locked()}} {{[locked()]}} {{plain()}}\" }}\n",
+        OWN[0].fitting()
+    );
+    let app = "import std.io\nimport demo.lib\n\n\
+               type Job(name: Str, run: (Int) -> Int)\n\n\
+               fn show(j: Job) -> Str { \"job {j.name}\" }\n\n\
+               fn show(p: Plain) -> Str { \"plain\" }\n\n\
+               fn main() -> () {\n  \
+               printLine(inside())\n  \
+               printLine(\"{locked()} {[locked()]}\")\n  \
+               let u: Locked | Str = locked()\n  \
+               printLine(\"{u}\")\n  \
+               let j = Job(name: \"a\", run: { n -> n })\n  \
+               printLine(\"{j} {[j]}\")\n  \
+               printLine(\"{plain()} {[plain()]}\")\n}\n";
+    prints(
+        "own",
+        &lib,
+        app,
+        "locked [locked] Plain(n: 5)\nlocked [locked]\nlocked\njob a [job a]\nplain [plain]\n",
+    );
+}
+
+#[test]
+fn an_interpolated_type_parameter_is_written_by_the_caller_s_show() {
+    // §4.6: "A form's functions are looked up where the call that fixes the type
+    // argument is written, so a caller's own `show` for its type fills `Show[T]`
+    // in a library's generic code. A library's other calls follow its own
+    // imports". The bound may stand in brackets, in a `where` clause (§4.4) or
+    // in an alias (§4.2), and holds in a closure and a nested string too.
+    let lib = "pub type P(x: Int)\n\nform Text[T] where Show[T] {}\n\n\
+               pub fn bounded[T: Show](x: T) -> Str { \"<{x}>\" }\n\n\
+               pub fn required[T](x: T) -> Str where Show[T] { \"<{x}>\" }\n\n\
+               pub fn aliased[T: Text](x: T) -> Str { \"<{x}>\" }\n\n\
+               pub fn listed[T: Show](x: T) -> Str { \"{[x]}\" }\n\n\
+               pub fn either[T: Show](x: T | Int) -> Str { \"<{x}>\" }\n\n\
+               pub fn closure[T: Show](x: T) -> Str {\n  \
+               [1, 2].map({ n -> \"{n}{x}\" }).join(\" \")\n}\n\n\
+               pub fn nested[T: Show](x: T) -> Str { \"a {\"b {x}\"}\" }\n\n\
+               pub fn own() -> Str { \"{P(x: 1)}\" }\n";
+    let calls = [
+        ("bounded(P(x: 2))", "<p2>"),
+        ("required(P(x: 2))", "<p2>"),
+        ("aliased(P(x: 2))", "<p2>"),
+        ("listed(P(x: 2))", "[p2]"),
+        ("either[P](P(x: 2))", "<p2>"),
+        ("either[P](3)", "<3>"),
+        ("closure(P(x: 2))", "1p2 2p2"),
+        ("nested(P(x: 2))", "a b p2"),
+        // A type that fits only by the caller's function.
+        ("bounded(Job(run: { n -> n }))", "<job>"),
+        ("listed(Job(run: { n -> n }))", "[job]"),
+        ("own()", "P(x: 1)"),
+    ];
+    let lines: String = calls
+        .iter()
+        .map(|(call, _)| format!("  printLine({call})\n"))
+        .collect();
+    let expected: String = calls.iter().map(|(_, text)| format!("{text}\n")).collect();
+    let app = format!(
+        "import std.io\nimport demo.lib\n\ntype Job(run: (Int) -> Int)\n\n\
+         fn show(p: P) -> Str {{ \"p{{p.x}}\" }}\n\n\
+         fn show(j: Job) -> Str {{ \"job\" }}\n\n\
+         fn main() -> () {{\n{lines}}}\n"
+    );
+    prints("caller", lib, &app, &expected);
+}
+
+#[test]
+fn interpolation_writes_text_as_it_is() {
+    // §19.11: "Interpolation writes a `Str` or a `CodePoint` as it is, also when
+    // it is the member a union value holds, and every other value through `show`
+    // … Only the value itself counts, not its parts: `\"{[\"a\"]}\"` writes
+    // `[\"a\"]`." That the value has the type of a type parameter changes
+    // nothing: "The compiler keeps concrete types through inference" (§4.6).
+    let app = "import std.io\n\n\
+               type P(x: Int)\n\n\
+               fn show(p: P) -> Str { \"p{p.x}\" }\n\n\
+               fn bounded[T: Show](x: T) -> Str { \"<{x}>\" }\n\n\
+               fn listed[T: Show](x: T) -> Str { \"{[x]}\" }\n\n\
+               fn main() -> () {\n  \
+               let s = \"s\"\n  \
+               let c: CodePoint = 'c'\n  \
+               printLine(\"{s} {c}\")\n  \
+               printLine(\"{[s]} {[c]}\")\n  \
+               let us: List[P | Str | CodePoint] = [P(x: 1), s, c]\n  \
+               for u in us { printLine(\"{u}\") }\n  \
+               printLine(\"{us}\")\n  \
+               printLine(bounded(s))\n  \
+               printLine(bounded(c))\n  \
+               printLine(listed(s))\n}\n";
+    prints(
+        "text",
+        "",
+        app,
+        "s c\n[\"s\"] ['c']\np1\ns\nc\n[p1, \"s\", 'c']\n<s>\n<c>\n[\"s\"]\n",
+    );
 }
 
 #[test]
