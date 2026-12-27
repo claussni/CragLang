@@ -4375,3 +4375,781 @@ fn {name}Cancelled(by: Int) -> () {{
         same_lines(out, &expected, run);
     });
 }
+
+// ---- A cancellation that waits for an atomic block or update closure (§9.5, §10.4) ----
+
+/// A name, the function of that name, whose task is cancelled while it is in an
+/// atomic block or update closure, what is printed for it, and whether the order
+/// of these lines counts. `seen` counts what the function did.
+type Whole = (&'static str, &'static str, &'static [&'static str], bool);
+
+/// The cancellation comes while the dispose handler of a `Slow` runs, which
+/// takes 400 milliseconds, 100 milliseconds after the function was called.
+const WHOLE: [Whole; 17] = [
+    (
+        "block",
+        r#"fn block(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "block: kept")
+  atomic {
+    seen.update { n -> n + 10 }
+    if rounds > 0 {
+      let s = Slow(name: "block: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 1 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 11"],
+        true,
+    ),
+    // `held` lives to the end of the block (§13.1), which is reached.
+    (
+        "holds",
+        r#"fn holds(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "holds: kept")
+  atomic {
+    let held = Loud(name: "holds: held")
+    if rounds > 0 {
+      let s = Slow(name: "holds: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + held.name.byteCount() }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &[
+            "slow disposed",
+            "held disposed",
+            "kept disposed",
+            "gave 7, seen 11",
+        ],
+        true,
+    ),
+    // The value goes at the end of the block, after its last update.
+    (
+        "end",
+        r#"fn end(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "end: kept")
+  atomic {
+    let s = Slow(name: "end: slow")
+    seen.update { n -> n + s.name.byteCount() }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 9"],
+        true,
+    ),
+    (
+        "closure",
+        r#"fn closure(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "closure: kept")
+  seen.update { n ->
+    if rounds > 0 {
+      let s = Slow(name: "closure: slow")
+      if s.name == "" { return n }
+    }
+    n + 11
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 11"],
+        true,
+    ),
+    // The inner block ends inside the outer one, which goes on to its end.
+    (
+        "inner",
+        r#"fn inner(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "inner: kept")
+  atomic {
+    seen.update { n -> n + 10 }
+    atomic {
+      if rounds > 0 {
+        let s = Slow(name: "inner: slow")
+        if s.name == "" { seen.update { n -> n + 100 } }
+      }
+      seen.update { n -> n + 1 }
+    }
+    seen.update { n -> n + 20 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 31"],
+        true,
+    ),
+    // The inner block has ended, and the outer one still counts.
+    (
+        "outer",
+        r#"fn outer(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "outer: kept")
+  atomic {
+    atomic { seen.update { n -> n + 10 } }
+    if rounds > 0 {
+      let s = Slow(name: "outer: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 1 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 11"],
+        true,
+    ),
+    (
+        "called",
+        r#"fn adds(seen: Ref[Int], rounds: Int) -> () {
+  seen.update { n -> n + 10 }
+  if rounds > 0 {
+    let s = Slow(name: "called: slow")
+    if s.name == "" { seen.update { n -> n + 100 } }
+  }
+  seen.update { n -> n + 1 }
+}
+
+fn called(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "called: kept")
+  atomic {
+    adds(seen, rounds)
+    seen.update { n -> n + 20 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 31"],
+        true,
+    ),
+    // The block is in a dispose handler, which goes on after it to its own end.
+    (
+        "handler",
+        r#"pub opaque type Books(name: Str) is Immediate on Dispose books
+
+fn books(b: Books) -> () {
+  ref n = 0
+  atomic {
+    n.update { x -> x + 10 }
+    if b.name != "" {
+      let s = Slow(name: "handler: slow")
+      if s.name == "" { n.update { x -> x + 100 } }
+    }
+    n.update { x -> x + 1 }
+  }
+  printLine("{b.name} counted {n.use()}")
+}
+
+fn handler(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "handler: kept")
+  if rounds > 0 {
+    let b = Books(name: "handler: books")
+    if b.name == "" { return 0 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &[
+            "slow disposed",
+            "books counted 11",
+            "kept disposed",
+            "gave 7, seen 0",
+        ],
+        true,
+    ),
+    // The same handler, run in a block that goes on after it.
+    (
+        "both",
+        r#"pub opaque type Pages(name: Str) is Immediate on Dispose pages
+
+fn pages(p: Pages) -> () {
+  let s = Slow(name: "{p.name} slow")
+  ref n = 0
+  atomic { n.update { x -> x + s.name.byteCount() } }
+  if n.use() == 0 { printLine("lost a name") }
+}
+
+fn both(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "both: kept")
+  atomic {
+    seen.update { n -> n + 10 }
+    if rounds > 0 {
+      let p = Pages(name: "both: pages")
+      if p.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 1 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["pages slow disposed", "kept disposed", "gave 7, seen 11"],
+        true,
+    ),
+    // The cancellation waits already when the second value goes.
+    (
+        "twice",
+        r#"fn twice(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "twice: kept")
+  atomic {
+    if rounds > 0 {
+      let s = Slow(name: "twice: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 10 }
+    if rounds > 0 {
+      let l = Loud(name: "twice: next")
+      if l.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 1 }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &[
+            "slow disposed",
+            "next disposed",
+            "kept disposed",
+            "gave 7, seen 11",
+        ],
+        true,
+    ),
+    // "A trap aborts it and continues to the nearest trap handler" (§9.5.1). The
+    // block has finished then, and "a cancelled task never runs on" (§10.4).
+    (
+        "traps",
+        r#"fn traps(seen: Ref[Int], rounds: Int) -> Int {
+  let zero = seen.use()
+  let kept = Loud(name: "traps: kept")
+  on Trap { t ->
+    seen.update { n -> n + 1000 }
+    0
+  }
+  atomic {
+    seen.update { n -> n + 10 }
+    if rounds > 0 {
+      let s = Slow(name: "traps: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    let q = 100 / zero
+    seen.update { n -> n + q }
+  }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+        true,
+    ),
+    (
+        "breaks",
+        r#"fn breaks(seen: Ref[Int], rounds: Int) -> Int {
+  let zero = seen.use()
+  let kept = Loud(name: "breaks: kept")
+  on Trap { t ->
+    seen.update { n -> n + 1000 }
+    0
+  }
+  seen.update { n ->
+    if rounds > 0 {
+      let s = Slow(name: "breaks: slow")
+      if s.name == "" { return n }
+    }
+    n + 100 / zero
+  }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+        true,
+    ),
+    // The trap is handled inside the block (§8.3.1), which goes on.
+    (
+        "catches",
+        r#"fn catches(seen: Ref[Int], rounds: Int) -> Int {
+  let zero = seen.use()
+  let kept = Loud(name: "catches: kept")
+  atomic {
+    seen.update { n -> n + 10 }
+    if rounds > 0 {
+      let s = Slow(name: "catches: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    let q = {
+      on Trap { t -> 5 }
+      100 / zero
+    }
+    seen.update { n -> n + q }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 15"],
+        true,
+    ),
+    // "Aborts when its value is an error value" (§9.5.1).
+    (
+        "fails",
+        r#"type Refused(..Error)
+
+fn fails(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "fails: kept")
+  let r = atomic {
+    seen.update { n -> n + 10 }
+    if rounds > 0 {
+      let s = Slow(name: "fails: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    if rounds > 0 { return Refused }
+    seen.update { n -> n + 1 }
+  }
+  seen.update { n -> n + 1000 }
+  if r is Refused { 0 } else { kept.name.byteCount() }
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 0"],
+        true,
+    ),
+    // The block writes a value with a dispose handler. The specification doesn't
+    // say in which order those of a ref go.
+    (
+        "writes",
+        r#"fn writes(seen: Ref[Int], rounds: Int) -> Int {
+  ref cell = Loud(name: "writes: old")
+  atomic {
+    seen.update { n -> n + 10 }
+    cell.update { l -> Loud(name: "writes: new") }
+    if rounds > 0 {
+      let s = Slow(name: "writes: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 1 }
+  }
+  seen.update { n -> n + 1000 }
+  cell.use { l -> l.name.byteCount() }
+}"#,
+        &[
+            "slow disposed",
+            "old disposed",
+            "new disposed",
+            "gave 7, seen 11",
+        ],
+        false,
+    ),
+    (
+        "discards",
+        r#"fn discards(seen: Ref[Int], rounds: Int) -> Int {
+  let zero = seen.use()
+  ref cell = Loud(name: "discards: old")
+  on Trap { t ->
+    seen.update { n -> n + 1000 }
+    0
+  }
+  atomic {
+    seen.update { n -> n + 10 }
+    cell.update { l -> Loud(name: "discards: new") }
+    if rounds > 0 {
+      let s = Slow(name: "discards: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    let q = 100 / zero
+    seen.update { n -> n + q }
+  }
+  seen.update { n -> n + 1000 }
+  cell.use { l -> l.name.byteCount() }
+}"#,
+        &[
+            "slow disposed",
+            "old disposed",
+            "new disposed",
+            "gave 7, seen 0",
+        ],
+        false,
+    ),
+    // One block after the other: the first is whole, the second never starts.
+    (
+        "next",
+        r#"fn next(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "next: kept")
+  atomic {
+    if rounds > 0 {
+      let s = Slow(name: "next: slow")
+      if s.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 11 }
+  }
+  atomic { seen.update { n -> n + 1000 } }
+  kept.name.byteCount()
+}"#,
+        &["slow disposed", "kept disposed", "gave 7, seen 11"],
+        true,
+    ),
+];
+
+/// The cancellation comes while the function computes, in `rounds` calls of
+/// `spin`, which take about 400 milliseconds.
+const COMPUTING: [Whole; 5] = [
+    (
+        "computes",
+        r#"fn computes(seen: Ref[Int], rounds: Int) -> Int {
+  atomic {
+    seen.update { n -> n + 10 }
+    let x = spins(rounds)
+    seen.update { n -> n + 1 + x - x }
+  }
+  seen.update { n -> n + 1000 }
+  1
+}"#,
+        &["gave 7, seen 11"],
+        true,
+    ),
+    (
+        "updates",
+        r#"fn updates(seen: Ref[Int], rounds: Int) -> Int {
+  seen.update { n ->
+    let x = spins(rounds)
+    n + 11 + x - x
+  }
+  seen.update { n -> n + 1000 }
+  1
+}"#,
+        &["gave 7, seen 11"],
+        true,
+    ),
+    // The loop is in the block itself.
+    (
+        "loops",
+        r#"fn loops(seen: Ref[Int], rounds: Int) -> Int {
+  atomic {
+    var x = 0
+    for i in 1..rounds { x = (x + spin(i)) % 1000003 }
+    seen.update { n -> n + 11 + x - x }
+  }
+  seen.update { n -> n + 1000 }
+  1
+}"#,
+        &["gave 7, seen 11"],
+        true,
+    ),
+    // No handler runs when the cancellation comes, but one ran before and one
+    // runs after.
+    (
+        "between",
+        r#"fn between(seen: Ref[Int], rounds: Int) -> Int {
+  let kept = Loud(name: "between: kept")
+  atomic {
+    if rounds > 0 {
+      let a = Loud(name: "between: first")
+      if a.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 10 }
+    let x = spins(rounds)
+    if rounds > 0 {
+      let b = Loud(name: "between: second")
+      if b.name == "" { seen.update { n -> n + 100 } }
+    }
+    seen.update { n -> n + 1 + x - x }
+  }
+  seen.update { n -> n + 1000 }
+  kept.name.byteCount()
+}"#,
+        &[
+            "first disposed",
+            "second disposed",
+            "kept disposed",
+            "gave 7, seen 11",
+        ],
+        true,
+    ),
+    (
+        "overflows",
+        r#"fn overflows(seen: Ref[Int], rounds: Int) -> Int {
+  let zero = seen.use()
+  let kept = Loud(name: "overflows: kept")
+  on Trap { t ->
+    seen.update { n -> n + 1000 }
+    0
+  }
+  atomic {
+    seen.update { n -> n + 10 }
+    let q = (spins(rounds) + 1) / zero
+    seen.update { n -> n + q }
+  }
+  kept.name.byteCount()
+}"#,
+        &["kept disposed", "gave 7, seen 0"],
+        true,
+    ),
+];
+
+/// The types and functions of the cases. A signal of a dispose handler in an
+/// atomic block waits for the commit (§11.2), so it can't tell that the handler
+/// runs. `paced` gives how many calls of `spin` take about 50 milliseconds.
+const WAITING: &str = r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn loud(l: Loud) -> () { printLine("{l.name} disposed") }
+
+pub opaque type Slow(name: Str) is Immediate on Dispose slow
+
+fn slow(s: Slow) -> () {
+  sleep(millis(400))
+  printLine("{s.name} disposed")
+}
+
+fn spin(n: Int) -> Int {
+  var x = n
+  for i in 1..10000 { x = (x * 31 + i) % 1000003 }
+  x
+}
+
+fn spins(rounds: Int) -> Int {
+  var x = 0
+  for i in 1..rounds { x = (x + spin(i)) % 1000003 }
+  x
+}
+
+fn paced() -> Int {
+  let counted = firstResult[Int] { g ->
+    ref over: Bool = False
+    g.start { ->
+      var rounds = 1
+      for i in 1..1000000 {
+        if over.use() { return rounds }
+        rounds = rounds + 1 + spin(i) / 1000003
+      }
+      rounds
+    }
+    g.start { ->
+      sleep(millis(50))
+      over.update { x -> True }
+      Empty
+    }
+  }
+  if counted is Int { counted } else { 1 }
+}
+
+fn await(begun: Ref[Bool]) -> () {
+  for i in 1..5000 { if not begun.use() { sleep(millis(1)) } }
+}
+"#;
+
+/// The program of the cases: those of `WHOLE` side by side, for they sleep,
+/// then those of `COMPUTING` one by one.
+fn waiting_program() -> String {
+    let mut app = String::from(WAITING);
+    let mut calls = [String::new(), String::new()];
+    for (cases, calls) in [&WHOLE[..], &COMPUTING[..]].into_iter().zip(&mut calls) {
+        for (name, code, _, _) in cases {
+            app += &format!(
+                r#"
+{code}
+
+fn {name}Cancelled(rounds: Int) -> () {{
+  ref seen = 0
+  ref begun: Bool = False
+  let won = firstResult[Int] {{ g ->
+    g.start {{ ->
+      begun.update {{ x -> True }}
+      let gave = {name}(seen, rounds)
+      printLine("{name}: ran on with {{gave}}")
+      Empty
+    }}
+    g.start {{ ->
+      await(begun)
+      sleep(millis(100))
+      7
+    }}
+  }}
+  if won is Int {{ printLine("{name}: gave {{won}}, seen {{seen.use()}}") }}
+}}
+"#
+            );
+            *calls += &format!("{name}Cancelled(rounds)\n");
+        }
+    }
+    let [whole, computing] = calls;
+    let starts: String = whole
+        .lines()
+        .map(|call| format!("    g.start {{ -> {call} }}\n"))
+        .collect();
+    let computing: String = computing.lines().map(|c| format!("  {c}\n")).collect();
+    app + &format!(
+        "\nfn main() {{\n  let rounds = paced() * 8\n  all {{ g ->\n{starts}  }}\n{computing}}}\n"
+    )
+}
+
+#[test]
+fn a_cancellation_never_splits_an_atomic_block_or_update_closure() {
+    // §10.4: "It waits while the task is inside an atomic block or update closure,
+    // an `ext` closure, a foreign call, or a dispose handler, and takes effect when
+    // that finishes. Code whose changes must happen together already uses `atomic`
+    // (§9.5), which cancellation never splits." "A cancelled task never runs on."
+    // So a dispose handler that ends in the block doesn't end the wait: the block
+    // commits, or aborts by its own error or trap (§9.5.1), and nothing after it
+    // runs. §13.3: each value is disposed of once.
+    let app = waiting_program();
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        let (out, err) = match child("whole", &app, mode) {
+            Ok(printed) => printed,
+            Err(message) => {
+                wrong.push(message);
+                continue;
+            }
+        };
+        for (name, _, expected, ordered) in WHOLE.iter().chain(&COMPUTING) {
+            let start = format!("{name}: ");
+            let mut found: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(&start)).collect();
+            let mut expected = expected.to_vec();
+            if !ordered {
+                found.sort_unstable();
+                expected.sort_unstable();
+            }
+            if found != expected {
+                wrong.push(format!(
+                    "{name} ({mode:?})\n  expected {expected:?}\n  found    {found:?}\n{err}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_block_that_conflicts_after_a_cancellation_ends_and_is_never_split() {
+    // §10.4: "`atomic` (§9.5), which cancellation never splits"; §9.5.1: "a
+    // conflict reruns the block". The specification doesn't say whether a
+    // cancelled task's block is rerun or given up at the conflict, so both count:
+    // `a` and `b` are updated together, once or not at all, and the lines of the
+    // dispose handlers in the block, one for each attempt, are only checked to be
+    // there. In `once`, a single write conflicts with the attempt in which the
+    // cancellation comes; in `often`, another task writes until the block has
+    // ended.
+    let app = format!(
+        r#"{WAITING}
+fn told(name: Str, a: Int, b: Int, won: Option[Int]) -> () {{
+  printLine("{{name}}: together {{a == b}}, at most once {{a < 2}}")
+  if won is Int {{ printLine("{{name}}: gave {{won}}") }}
+}}
+
+fn once() -> () {{
+  ref a = 0
+  ref b = 0
+  ref other = 0
+  ref begun: Bool = False
+  let won = firstResult[Int] {{ g ->
+    g.start {{ ->
+      let kept = Loud(name: "once: kept")
+      begun.update {{ x -> True }}
+      atomic {{
+        let o = other.use()
+        a.update {{ n -> n + 1 }}
+        if o >= 0 {{
+          let s = Slow(name: "once: tried")
+          if s.name == "" {{ a.update {{ n -> n + 100 }} }}
+        }}
+        b.update {{ n -> n + 1 }}
+      }}
+      printLine("{{kept.name}} ran on")
+      Empty
+    }}
+    g.start {{ ->
+      await(begun)
+      sleep(millis(100))
+      other.update {{ n -> n + 1 }}
+      7
+    }}
+  }}
+  told("once", a.use(), b.use(), won)
+}}
+
+fn often(rounds: Int) -> () {{
+  ref a = 0
+  ref b = 0
+  ref other = 0
+  ref begun: Bool = False
+  ref over: Bool = False
+  all {{ h ->
+    h.start {{ ->
+      for i in 1..60000 {{
+        if not over.use() {{
+          other.update {{ n -> n + 1 }}
+          sleep(millis(1))
+        }}
+      }}
+    }}
+    h.start {{ ->
+      let won = firstResult[Int] {{ g ->
+        g.start {{ ->
+          let kept = Loud(name: "often: kept")
+          begun.update {{ x -> True }}
+          atomic {{
+            let o = other.use()
+            a.update {{ n -> n + 1 }}
+            let x = spins(rounds)
+            if o >= 0 {{
+              let l = Loud(name: "often: tried")
+              if l.name == "" {{ a.update {{ n -> n + 100 }} }}
+            }}
+            b.update {{ n -> n + 1 + x - x }}
+          }}
+          printLine("{{kept.name}} ran on")
+          Empty
+        }}
+        g.start {{ ->
+          await(begun)
+          sleep(millis(70))
+          7
+        }}
+      }}
+      over.update {{ x -> True }}
+      told("often", a.use(), b.use(), won)
+    }}
+  }}
+}}
+
+fn main() {{
+  let rounds = paced()
+  once()
+  often(rounds)
+}}
+"#
+    );
+    let mut wrong = Vec::new();
+    for mode in ALL_MODES {
+        let (out, err) = match child("conflicts", &app, mode) {
+            Ok(printed) => printed,
+            Err(message) => {
+                wrong.push(message);
+                continue;
+            }
+        };
+        for name in ["once", "often"] {
+            let start = format!("{name}: ");
+            let (tried, found): (Vec<&str>, Vec<&str>) = out
+                .lines()
+                .filter_map(|l| l.strip_prefix(&start))
+                .partition(|l| *l == "tried disposed");
+            let expected = [
+                "kept disposed",
+                "together True, at most once True",
+                "gave 7",
+            ];
+            if tried.is_empty() || found != expected {
+                wrong.push(format!(
+                    "{name} ({mode:?}), {} attempts\n  expected {expected:?}\n  \
+                     found    {found:?}\n{err}",
+                    tried.len()
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
