@@ -22,13 +22,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
-use crag_abi::{FuncId, SlotKey};
+use crag_abi::{FuncId, Shape, Shapes, SlotKey};
 use crag_backend::{func_id, shapes};
 use crag_codegen::{CodeObject, CodegenSettings};
+use crag_hir::ModuleId;
 use crag_mir::InstanceKey;
 use crag_runtime::Trap;
 use crag_session::{ImageCommand, ImageKind, Message, RunResult, Session, ShippedFunction, TierUp};
-use crag_types::Ty;
+use crag_types::{Ty, hidden_types};
 
 use crate::exec::{
     Compiled, Function, Sources, bundle, compile, constants, entry_stubs, receives, report,
@@ -238,18 +239,22 @@ impl Scratch {
     }
 
     /// Ships a root without parameters and runs it in the image, which
-    /// shows its result, of type `ty`, and releases it; with `text`, a
-    /// `Str` as it is.
+    /// shows its result, of type `ty`, and releases it: as the module `at`
+    /// may see it, without the fields of another module's opaque types
+    /// (§3.9), or without a module, a `Str` as it is.
     pub fn show(
         &mut self,
         project: &Project,
         root: InstanceKey,
         ty: Ty,
-        text: bool,
+        at: Option<ModuleId>,
     ) -> Result<RunResult, String> {
         let compiled = compile(project, &[root])?;
         self.ship_to(ImageKind::Scratch, project, &compiled, &[root], true)?;
-        let (shapes, shape) = shapes(&project.db, project.program, ty);
+        let (mut shapes, shape) = shapes(&project.db, project.program, ty);
+        if let Some(at) = at {
+            close(project, &mut shapes, ty, at);
+        }
         let mut hot = Hot {
             project,
             instances: &compiled.instances,
@@ -257,7 +262,7 @@ impl Scratch {
         };
         let tier = tiers_up().then_some(&mut hot as &mut dyn TierUp);
         self.session
-            .show_with(func_id(root), &shapes, shape, text, tier)
+            .show_with(func_id(root), &shapes, shape, at.is_none(), tier)
             .map_err(|e| e.to_string())
     }
 
@@ -279,6 +284,23 @@ impl Scratch {
     /// A trap in shipped code as the user sees it.
     pub fn report(&self, sources: &dyn Sources, trap: &Trap) -> String {
         report(sources, &self.scratch.functions, trap)
+    }
+}
+
+/// Makes the shapes of the opaque types that `at` does not see into those
+/// of values with nothing to show but their type. A shape has its type's
+/// name only, so another type of the same name is closed too.
+fn close(project: &Project, shapes: &mut Shapes, ty: Ty, at: ModuleId) {
+    let db = &project.db;
+    let hidden = hidden_types(db, project.program, ty, at);
+    let hidden: Vec<&String> = hidden.iter().map(|i| i.name(db).text(db)).collect();
+    for shape in &mut shapes.shapes {
+        if let Shape::Record { name, .. } | Shape::Inline { name, .. } = shape
+            && let Some(name) = name.clone().filter(|n| hidden.contains(&n))
+        {
+            let words = shape.words();
+            *shape = Shape::Opaque { name, words };
+        }
     }
 }
 

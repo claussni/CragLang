@@ -341,7 +341,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
     fn requirements(&mut self, node: &SyntaxNode) {
         if let Some(clause) = child(node, S::WhereClause) {
             for entry in clause.children() {
-                if self.marker_requirements(&entry) {
+                if self.marker_requirements(&entry, &[]) {
                     continue;
                 }
                 let ty = self.type_node(&entry);
@@ -356,22 +356,33 @@ impl<'a, 'db> Lowerer<'a, 'db> {
 
     /// A `where` entry that requires a type parameter to carry or lack
     /// markers, `T is Solid` or `T is { Solid, not Secret }` (§4.2): its
-    /// requirements, one per marker. False for any other entry.
-    fn marker_requirements(&mut self, entry: &SyntaxNode) -> bool {
+    /// requirements, one per marker. One that asks it of a type instead is
+    /// a requirement on that type, which the checker refuses (§4.4). False
+    /// for any other entry.
+    fn marker_requirements(&mut self, entry: &SyntaxNode, fields: &[FieldDecl<'db>]) -> bool {
         if entry.kind() != S::IsExpr {
             return false;
         }
         let mut nodes = entry.children();
-        let Some(token) = nodes
-            .next()
-            .filter(|n| n.kind() == S::NameRef)
-            .and_then(|n| ident(&n))
-        else {
+        let Some(subject) = nodes.next() else {
             return false;
         };
-        let name = self.name(token.text());
-        let Some(&(_, param)) = self.type_scopes.iter().rev().find(|(n, _)| *n == name) else {
-            return false;
+        let name = ident(&subject)
+            .filter(|_| subject.kind() == S::NameRef)
+            .map(|token| self.name(token.text()));
+        let mut params = self.type_scopes.iter().rev();
+        let Some(&(_, param)) = params.find(|(n, _)| Some(*n) == name) else {
+            // A field hides a type of its name in a condition (§3.10).
+            if !self.names_type(&subject) || fields.iter().any(|f| Some(f.name) == name) {
+                return false;
+            }
+            let ty = self.type_node(&subject);
+            self.body.requirements.push(Requirement {
+                param: None,
+                ty,
+                marker: Some(Polarity::Carries),
+            });
+            return true;
         };
         let markers = match nodes.next() {
             Some(clause) if clause.kind() == S::IsClause => clause
@@ -584,7 +595,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
                 // entries are conditions (§3.10).
                 S::WhereClause => {
                     for entry in clause.children() {
-                        if self.marker_requirements(&entry) {
+                        if self.marker_requirements(&entry, &decl.fields) {
                             continue;
                         }
                         let form = entry.kind() == S::BracketExpr
@@ -659,17 +670,23 @@ impl<'a, 'db> Lowerer<'a, 'db> {
     /// Whether a `where` entry applies a form, `F[T]`, rather than states a
     /// condition.
     fn names_form(&self, entry: &SyntaxNode) -> bool {
-        if entry.kind() != S::BracketExpr {
-            return false;
-        }
-        let Some(callee) = entry.children().next().filter(|n| n.kind() == S::NameRef) else {
-            return false;
+        entry.kind() == S::BracketExpr && matches!(self.head(entry), Some(Resolution::Form(_)))
+    }
+
+    /// Whether what a `where` entry asks a marker of is a type, not a value.
+    fn names_type(&self, subject: &SyntaxNode) -> bool {
+        matches!(self.head(subject), Some(Resolution::Type(_)))
+    }
+
+    /// What the name refers to that a node is, or that it applies to
+    /// arguments in brackets.
+    fn head(&self, node: &SyntaxNode) -> Option<&Resolution<'db>> {
+        let name = match node.kind() {
+            S::BracketExpr => node.children().next()?,
+            _ => node.clone(),
         };
-        let Some(token) = ident(&callee) else {
-            return false;
-        };
-        let name = self.name(token.text());
-        matches!(self.scope.resolve(name), Some(Resolution::Form(_)))
+        let token = ident(&name).filter(|_| name.kind() == S::NameRef)?;
+        self.scope.resolve(self.name(token.text()))
     }
 
     /// Whether an `is` clause among a node's children marks it `Pure`;

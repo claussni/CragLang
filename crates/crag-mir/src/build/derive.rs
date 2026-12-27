@@ -32,8 +32,8 @@
 use crag_db::Db;
 use crag_hir::{ItemId, ItemKind, Name, Owner, PRELUDE, Program, item_tree, module_index};
 use crag_types::{
-    Builtin, Derived, Instance, Step, Ty, TyKind, TypeDefKind, derived_parts, fields_of, parent,
-    prelude_item, record_subtypes, subst, type_def,
+    Builtin, Derived, Filling, Instance, Step, Ty, TyKind, TypeDefKind, derived_op, derived_parts,
+    fields_of, parent, prelude_item, record_subtypes, subst, type_def,
 };
 
 use super::{MirBuilder, Start, int};
@@ -134,7 +134,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             Owner::Item(item),
             vec![ty],
             Vec::new(),
-            self.instance.parts(self.db).clone(),
+            self.walk_parts(),
             Entry::Body,
         );
         let result = self.derived_result(op);
@@ -142,13 +142,50 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     }
 
     /// The function of its own a part of a type has where the derived
-    /// function was called. One that may give more than its form says, an
-    /// error, is none.
-    fn own_part(&self, op: Derived, ty: Ty<'db>) -> Option<Instance<'db>> {
+    /// function was called, which inference says (`crag_types::derive`).
+    fn own_part(&self, ty: Ty<'db>) -> Option<Instance<'db>> {
+        let mut parts = self.instance.parts(self.db).iter();
+        parts.find(|(t, _)| *t == ty).map(|(_, own)| own.clone())
+    }
+
+    /// The parts of the instance, as its walk carries them. Where a part's
+    /// own function comes back to the type itself, as the `show` of
+    /// `Box[T]` in `type Tree(kid: Option[Box[Tree]])`, inference names the
+    /// derived function without its parts. These are its parts.
+    fn walk_parts(&self) -> Vec<(Ty<'db>, Instance<'db>)> {
+        fn tie<'db>(i: &Instance<'db>, whole: &Instance<'db>) -> Instance<'db> {
+            // Within one that has its parts, the name is that one's.
+            if i.function == whole.function && i.args == whole.args {
+                return match i.parts.is_empty() {
+                    true => whole.clone(),
+                    false => i.clone(),
+                };
+            }
+            let tied = |f: &Filling<'db>| match f {
+                Filling::Function(i) => Filling::Function(tie(i, whole)),
+                Filling::Slot(k) => Filling::Slot(*k),
+            };
+            Instance {
+                fillings: i.fillings.iter().map(tied).collect(),
+                parts: i.parts.iter().map(|(ty, f)| (*ty, tied(f))).collect(),
+                ..i.clone()
+            }
+        }
         let (db, program) = (self.db, self.program);
-        let (_, own) = self.instance.parts(db).iter().find(|(t, _)| *t == ty)?;
-        let given = self.instance_signature(own).result?;
-        crag_types::is_subtype(db, program, given, self.form_result(op)).then(|| own.clone())
+        let parts = self.instance.parts(db);
+        let whole = match *self.instance.owner(db) {
+            Owner::Item(function) if derived_op(db, program, function).is_some() => Instance {
+                function,
+                args: self.instance.args(db).clone(),
+                fillings: Vec::new(),
+                parts: parts
+                    .iter()
+                    .map(|(ty, i)| (*ty, Filling::Function(i.clone())))
+                    .collect(),
+            },
+            _ => return parts.clone(),
+        };
+        parts.iter().map(|(ty, i)| (*ty, tie(i, &whole))).collect()
     }
 
     /// What a type's own function gives by its form.
@@ -182,7 +219,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             if seen.contains(&part) {
                 continue;
             }
-            if self.own_part(op, part).is_some() {
+            if self.own_part(part).is_some() {
                 return true;
             }
             seen.push(part);
@@ -194,7 +231,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// What the walk gives for a part: by its type's own function, else as
     /// for the whole.
     fn part(&mut self, op: Derived, ty: Ty<'db>, values: Vec<Operand<'db>>) -> Operand<'db> {
-        match self.own_part(op, ty) {
+        match self.own_part(ty) {
             Some(own) => self.own(op, &own, ty, values),
             None => self.derived(op, ty, values),
         }
@@ -329,7 +366,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                         cases.sort_by_key(key);
                         cases.push(ty);
                         self.by_case(op, ty, &cases, values, |b, op, case, values| {
-                            match b.own_part(op, case).filter(|_| case != ty) {
+                            match b.own_part(case).filter(|_| case != ty) {
                                 Some(own) => b.own(op, &own, case, values),
                                 None => b.fields(op, case, values),
                             }
@@ -461,7 +498,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let db = self.db;
         if let TyKind::Named(item, _) = case.kind(db)
             && let TypeDefKind::Tag = type_def(db, self.program, *item).kind
-            && self.own_part(op, case).is_none()
+            && self.own_part(case).is_none()
         {
             return match op {
                 Derived::Show => Operand::Const(Constant::Str(item.name(db).text(db).clone())),

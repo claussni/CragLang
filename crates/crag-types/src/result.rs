@@ -404,6 +404,11 @@ pub enum ErrorKind<'db> {
     },
     /// Type arguments that do not fit the bounds of a generic function.
     Unfit(FitError<'db>),
+    /// A `where` clause asks a form or a marker of a type that is no type
+    /// parameter of the declaration (§4.4).
+    SpecificRequirement {
+        ty: Ty<'db>,
+    },
     /// A `where` entry that names no form (§4.4).
     NotAForm {
         ty: Ty<'db>,
@@ -809,6 +814,7 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::PassOutsideCase { .. } => crag_diag::PASS_OUTSIDE_CASE,
             ErrorKind::UninferredTypeArg { .. } => crag_diag::UNINFERRED_TYPE_ARG,
             ErrorKind::NotAForm { .. } => crag_diag::NOT_A_FORM,
+            ErrorKind::SpecificRequirement { .. } => crag_diag::SPECIFIC_REQUIREMENT,
             ErrorKind::MixedBound { .. } => crag_diag::MIXED_BOUND,
             ErrorKind::NoErrors { .. } => crag_diag::NO_ERRORS,
             ErrorKind::MissingCombined { .. } => crag_diag::MISSING_COMBINED,
@@ -1043,6 +1049,11 @@ impl<'db> ErrorKind<'db> {
             ),
             ErrorKind::Unfit(fit) => fit.message(db),
             ErrorKind::NotAForm { ty } => format!("{} is not a form", ty.display(db)),
+            ErrorKind::SpecificRequirement { ty } => format!(
+                "a `where` clause requires something of a type parameter of the declaration, \
+                 and {} is none: call its functions without a requirement",
+                ty.display(db)
+            ),
             ErrorKind::NotSolid { ty, why } => why.message(db, *ty),
             ErrorKind::PureCapture { name, ty, why } => format!(
                 "an `is Pure` closure captures only Solid values, and `{}` is not: {}",

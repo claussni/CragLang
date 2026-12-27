@@ -81,7 +81,8 @@ pub struct Body<'db> {
 /// A requirement on type parameters: a bound `T: B` in brackets, of the
 /// type parameter at `param`, an entry of a `where` clause, which names
 /// its types itself, or a marker the type parameter at `param` must carry
-/// or lack, `where T is M` (§4.2).
+/// or lack, `where T is M` (§4.2). Of a marker asked of a type that is no
+/// type parameter, `ty` is that type.
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct Requirement {
     pub param: Option<u32>,

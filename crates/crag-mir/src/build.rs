@@ -703,13 +703,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let rest = crag_types::normalize(db, program, rest).0;
         let part = self.coerce(Operand::Local(value), ty, rest);
         let shown = match self.types.show(e).cloned() {
-            Some(filling) if self.writes_text(Some(&filling)) => {
-                match self.call_filled(&filling, vec![(part, rest)], e) {
-                    Some((text, text_ty)) => self.coerce(Operand::Local(text), text_ty, str_ty),
-                    None => return self.trap(TrapKind::Error, Some(e)),
-                }
-            }
-            _ => {
+            Some(filling) => match self.call_filled(&filling, vec![(part, rest)], e) {
+                Some((text, text_ty)) => self.coerce(Operand::Local(text), text_ty, str_ty),
+                None => return self.trap(TrapKind::Error, Some(e)),
+            },
+            None => {
                 let part = Operand::Local(self.materialize(part, rest));
                 self.assign(str_ty, Rvalue::Concat(vec![part]))
             }
@@ -718,17 +716,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.terminate(Terminator::Jump(join));
         self.switch_to(join);
         Operand::Local(out)
-    }
-
-    /// Whether a type's own `show` gives a plain `Str`, so it writes the
-    /// value; one that may fail leaves it to the derived `show`.
-    fn writes_text(&self, show: Option<&Filling<'db>>) -> bool {
-        let (db, program) = (self.db, self.program);
-        let Some(instance) = show.and_then(|f| self.filled(f)) else {
-            return false;
-        };
-        let result = result_type(db, program, instance.function);
-        result.is_some_and(|t| matches!(t.as_builtin(db), Some((Builtin::Str, _))))
     }
 
     /// The signature of a concrete instance, its type arguments in place,

@@ -34,7 +34,7 @@ use crag_hir::{ItemId, ItemKind, ModuleId, Owner, Resolution, SESSION, item_tree
 use crag_mir::{InstanceKey, Tier, mir};
 use crag_session::RunResult;
 use crag_syntax::{TokenKind, lex};
-use crag_types::{CallSite, EffectSet, Ty, TypeDefKind, type_def, written_show};
+use crag_types::{CallSite, EffectSet, Ty, TypeDefKind, Written, type_def, written_show};
 
 use crate::debug::{Pause, Resume};
 use crate::diagnostics::{Located, check, error_kind, locate_error, render_at};
@@ -974,18 +974,22 @@ impl Repl {
         let at = CallSite {
             module: self.session.module,
             caller: None,
+            settled: true,
         };
         // `()` shows nothing, and a type's own `show` writes its value, as
-        // those of its parts write them.
+        // those of its parts write them. The image writes any other, also
+        // one that does not fit `Show`.
+        let shown = written_show(db, self.project.program, ty, at);
         let ran = if ty == Ty::unit(db) {
             self.scratch.execute(&self.project, key)
-        } else if written_show(db, self.project.program, ty, at).is_some() {
+        } else if matches!(shown, Written::By(_)) {
             self.wrap = Wrap::OwnShow;
             self.apply();
             let (key, text) = root(&self.project, self.session.module, SHOWN);
-            self.scratch.show(&self.project, key, text, true)
+            self.scratch.show(&self.project, key, text, None)
         } else {
-            self.scratch.show(&self.project, key, ty, false)
+            self.scratch
+                .show(&self.project, key, ty, Some(self.session.module))
         };
         Ok(match ran.map_err(|e| format!("error: {e}\n"))? {
             RunResult::Finished(_) => EvalOutput::Value(None),

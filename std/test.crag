@@ -27,7 +27,7 @@ pub fn assert(condition: Bool, message: Str = "") -> () | AssertionFailed {
   AssertionFailed(message: if message == "" { "the condition does not hold" } else { message })
 }
 
-pub fn assertEqual[T](actual: T, expected: T) -> () | AssertionFailed {
+pub fn assertEqual[T](actual: T, expected: T) -> () | AssertionFailed where Eq[T], Show[T] {
   if actual == expected { return () }
   let a = actual.show()
   let e = expected.show()
@@ -56,7 +56,7 @@ fn commonPrefix(a: List[CodePoint], b: List[CodePoint]) -> Int {
   n
 }
 
-pub fn assertNotEqual[T](actual: T, unexpected: T) -> () | AssertionFailed {
+pub fn assertNotEqual[T](actual: T, unexpected: T) -> () | AssertionFailed where Eq[T], Show[T] {
   if actual != unexpected { return () }
   AssertionFailed(message: "expected anything but {unexpected.show()}")
 }

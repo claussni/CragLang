@@ -37,7 +37,7 @@ use crag_hir::{
 };
 
 use crate::def::{SigParam, TypeLowerer, own_type_params, signature, type_header};
-use crate::derive::derivable;
+use crate::derive::{Asked, Derived, derive, derived_function, derived_op};
 use crate::group::result_type;
 use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
 use crate::overload::{Ranked, most_specific};
@@ -60,18 +60,6 @@ impl<'db> FormBound<'db> {
     pub fn display(&self, db: &'db dyn Db) -> String {
         let args: Vec<String> = self.args.iter().map(|t| t.display(db)).collect();
         format!("{}[{}]", self.form.name(db).text(db), args.join(", "))
-    }
-
-    /// Whether a requirement asks a resource form of a declared type, as
-    /// `where Looks[Two]`. The declaration of the type answers it for all
-    /// arguments, and its own functions are called as they are, so it brings
-    /// a function no slots and asks for none to be filled. So what fills a
-    /// slot never leads back to the type it is a function of.
-    fn of_declared(&self, db: &'db dyn Db, program: Program) -> bool {
-        matches!(
-            self.args.first().map(|t| t.kind(db)),
-            Some(TyKind::Named(..))
-        ) && resource_form(db, program, self.form)
     }
 
     pub(crate) fn subst(
@@ -475,8 +463,42 @@ fn form_bound<'db>(
     Some(FormBound { form, args })
 }
 
-/// Lowers a requirement, reporting what is wrong with it.
+/// Lowers an entry of a `where` clause or a bound in brackets, reporting
+/// what is wrong with it. What a `where` clause requires, it requires of a
+/// type parameter of the declaration: the first type of a form, or the
+/// subject of a marker (§4.4; ruling 42 of 2026-12-26). A requirement on
+/// another type is refused and counts as absent.
 fn requirement<'db>(lower: &mut TypeLowerer<'_, 'db>, req: &Requirement) -> Option<Req<'db>> {
+    let db = lower.db;
+    if req.param.is_none() && req.marker.is_some() {
+        let ty = lower.lower(req.ty);
+        specific(lower, req.ty, ty);
+        return None;
+    }
+    let lowered = lowered_requirement(lower, req)?;
+    if let (Req::Form(bound), None) = (&lowered, req.param)
+        && let Some(&ty) = bound.args.first()
+        && !matches!(ty.kind(db), TyKind::Param(o, ..) if *o == lower.owner)
+    {
+        specific(lower, req.ty, ty);
+        return None;
+    }
+    Some(lowered)
+}
+
+/// Reports a requirement on a type that is no type parameter.
+fn specific<'db>(lower: &mut TypeLowerer<'_, 'db>, at: TypeRefId, ty: Ty<'db>) {
+    if !ty.is_error(lower.db) {
+        lower.error(Site::Type(at), ErrorKind::SpecificRequirement { ty });
+    }
+}
+
+/// As `requirement`, whatever type a form is asked of: a form may stand
+/// for another with any types.
+fn lowered_requirement<'db>(
+    lower: &mut TypeLowerer<'_, 'db>,
+    req: &Requirement,
+) -> Option<Req<'db>> {
     let db = lower.db;
     // `T is M` names a marker, never a form or a type (§4.2).
     if req.marker.is_some()
@@ -571,19 +593,25 @@ pub fn form_def<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) -> Fo
             marker: None,
         });
     let mut written = Vec::new();
-    for req in body.requirements.iter().chain(&alias) {
-        match requirement(&mut lower, req) {
+    let mut requirements: Vec<_> = body
+        .requirements
+        .iter()
+        .map(|req| (requirement(&mut lower, req), req.ty))
+        .collect();
+    requirements.extend(alias.map(|req| (lowered_requirement(&mut lower, &req), req.ty)));
+    for (req, site) in requirements {
+        match req {
             Some(Req::Form(bound)) => {
-                written.push((bound.clone(), req.ty));
+                written.push((bound.clone(), site));
                 def.requires.push(bound);
             }
             Some(Req::AnyOf(bounds)) => {
-                written.extend(bounds.iter().map(|b| (b.clone(), req.ty)));
+                written.extend(bounds.iter().map(|b| (b.clone(), site)));
                 def.any_of.push(bounds);
             }
             Some(Req::Type(..)) => {
                 let kind = ErrorKind::Unsupported("named types as bounds of forms");
-                lower.error(Site::Type(req.ty), kind);
+                lower.error(Site::Type(site), kind);
             }
             Some(Req::Marker(bound)) => def.markers.push(bound),
             None => {}
@@ -904,15 +932,11 @@ fn param_bound_cycle<'db>(
 }
 
 /// The slots of a generic function: for each form of its bounds, each of
-/// the form's functions with the bound's type arguments. A requirement that
-/// a declaration answers has none (`FormBound::of_declared`).
+/// the form's functions with the bound's type arguments.
 #[crag_db::tracked(returns(ref))]
 pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<Slot<'db>> {
     let mut slots = Vec::new();
     for (i, bound) in bounds(db, program, item).forms.iter().enumerate() {
-        if bound.of_declared(db, program) {
-            continue;
-        }
         for &function in &form_def(db, program, bound.form).slots {
             let sig = signature(db, program, function);
             let at = |t: Ty<'db>| subst(db, program, t, bound.form, &bound.args);
@@ -935,37 +959,17 @@ pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<S
     slots
 }
 
-/// What a name may call in the body of `item` beside `named`, which it
-/// refers to there: the functions that stand for those of its slots that a
-/// bound asks of a declared type (`FormBound::of_declared`), visible there
-/// or not, each once.
-pub(crate) fn declared_functions<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    item: ItemId<'db>,
-    named: &[ItemId<'db>],
-) -> Vec<ItemId<'db>> {
-    let mut found = Vec::new();
-    let forms = bounds(db, program, item).forms.iter();
-    for bound in forms.filter(|b| b.of_declared(db, program)) {
-        let slots = &form_def(db, program, bound.form).slots;
-        for &slot in slots.iter().filter(|s| named.contains(s)) {
-            for own in own_functions(db, program, bound, slot) {
-                if !named.contains(&own) && !found.contains(&own) {
-                    found.push(own);
-                }
-            }
-        }
-    }
-    found
-}
-
 /// Where a call is written: the module whose functions fill slots, and the
 /// generic function, if any, whose own slots may.
 #[derive(Clone, Copy, Debug)]
 pub struct CallSite<'db> {
     pub module: ModuleId,
     pub caller: Option<ItemId<'db>>,
+    /// Whether the errors that functions leave to inference are known. They
+    /// aren't while a body is inferred: the function that fills a slot may
+    /// be the one the body belongs to, so what it gives is what it writes.
+    /// `Infer::settle` asks again once they are.
+    pub settled: bool,
 }
 
 /// How deep generic functions may fill each other's slots.
@@ -973,7 +977,7 @@ const MAX_DEPTH: u32 = 8;
 
 /// What a lookup is made for.
 #[derive(Clone, Copy, Default)]
-struct Within {
+pub(crate) struct Within<'a, 'db> {
     /// How many generic functions are being fitted around it.
     depth: u32,
     /// Only whether bounds hold is asked, for the declaration of a resource
@@ -984,6 +988,20 @@ struct Within {
     /// type then, and of its slots only those of resource forms are known
     /// there: what fills them, the type argument itself says.
     dying: bool,
+    /// The types a derived form is being asked of around it.
+    pub(crate) asked: Option<&'a Asked<'a, 'db>>,
+}
+
+impl<'a, 'db> Within<'a, 'db> {
+    /// For the parts of a type that a derived form is asked of. That ends
+    /// with the types met, so what fits a part is as deep as it is.
+    pub(crate) fn asking(self, asked: &'a Asked<'a, 'db>) -> Within<'a, 'db> {
+        Within {
+            depth: 0,
+            asked: Some(asked),
+            ..self
+        }
+    }
 }
 
 /// The instance of a generic function with these type arguments, if they
@@ -996,7 +1014,6 @@ pub fn instantiate<'db>(
     at: CallSite<'db>,
 ) -> Result<Instance<'db>, FitError<'db>> {
     instantiate_at(db, program, function, args, at, Within::default())
-        .map(|i| with_parts(db, program, i, at))
 }
 
 /// As `instantiate`, for a function that a lifecycle handler names: `at` is
@@ -1012,38 +1029,20 @@ pub(crate) fn instantiate_handler<'db>(
         dying: true,
         ..Within::default()
     };
-    instantiate_at(db, program, function, args, at, within).map(|i| with_parts(db, program, i, at))
+    instantiate_at(db, program, function, args, at, within)
 }
 
 /// How `fill` looks a function up.
 #[derive(Clone, Copy)]
 enum Lookup<'a, 'db> {
-    /// For a call: a derived function the lookup chooses gets its parts.
+    /// For a call: every function of the name is a candidate.
     Call,
     /// For this function of a resource form, asked of this type: as for a
     /// call, but only a declared type's own functions are candidates, and for
     /// a type parameter the same slot of the caller (§23.3.4 rule 7).
     Own(ItemId<'db>, &'a FormBound<'db>),
-    /// For a function of a type's own: one that writes its parts through
-    /// itself is looked up in its own body, before its errors are known,
-    /// so its written success type counts; a derived one needs no parts.
-    Body,
-}
-
-/// The instance with the parts of its type argument, when it is one of
-/// the prelude's derived functions.
-fn with_parts<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    mut instance: Instance<'db>,
-    at: CallSite<'db>,
-) -> Instance<'db> {
-    if let Some(op) = crate::derive::derived_op(db, program, instance.function)
-        && let [ty] = instance.args[..]
-    {
-        instance.parts = crate::derive::own_parts(db, program, op, ty, at);
-    }
-    instance
+    /// For a function of a type's own: the derived one is no candidate.
+    Part,
 }
 
 fn instantiate_at<'db>(
@@ -1052,13 +1051,14 @@ fn instantiate_at<'db>(
     function: ItemId<'db>,
     args: &[Ty<'db>],
     at: CallSite<'db>,
-    within: Within,
+    within: Within<'_, 'db>,
 ) -> Result<Instance<'db>, FitError<'db>> {
-    if let Err((form, ty)) = derivable(db, program, function, args, at.module) {
-        return Err(FitError::NotDerived {
-            form: form.to_string(),
-            ty,
-        });
+    let mut parts = Vec::new();
+    if let Some(op) = derived_op(db, program, function)
+        && let Some(&ty) = args.first()
+    {
+        let form = op.form().to_string();
+        parts = derive(db, program, op, ty, at, within).ok_or(FitError::NotDerived { form, ty })?;
     }
     let b = bounds(db, program, function);
     for &(i, bound) in &b.types {
@@ -1078,12 +1078,7 @@ fn instantiate_at<'db>(
     // Without all of them, the instance has none (`Instance::fillings`).
     let mut lacks = false;
     for bound in &b.forms {
-        let answered = bound.of_declared(db, program);
         let bound = bound.subst(db, program, function, args);
-        if answered {
-            fits(db, program, &bound, at, within)?;
-            continue;
-        }
         match fit_slots(db, program, &bound, at, within)? {
             Some(more) => fillings.extend(more),
             None => lacks = true,
@@ -1113,7 +1108,7 @@ fn instantiate_at<'db>(
         function,
         args: args.to_vec(),
         fillings,
-        parts: Vec::new(),
+        parts,
     })
 }
 
@@ -1137,6 +1132,7 @@ pub(crate) fn bounds_follow<'db>(
     let at = CallSite {
         module: *owner.module(db),
         caller: Some(owner),
+        settled: true,
     };
     let within = Within {
         declared: true,
@@ -1178,7 +1174,7 @@ fn fits<'db>(
     program: Program,
     bound: &FormBound<'db>,
     at: CallSite<'db>,
-    within: Within,
+    within: Within<'_, 'db>,
 ) -> Result<(), FitError<'db>> {
     let mut forms = Vec::new();
     let mut any_of = Vec::new();
@@ -1305,7 +1301,7 @@ fn fit_slots<'db>(
     program: Program,
     bound: &FormBound<'db>,
     at: CallSite<'db>,
-    within: Within,
+    within: Within<'_, 'db>,
 ) -> Result<Option<Vec<Filling<'db>>>, FitError<'db>> {
     let holds = |ty: Ty<'db>| contains_resource(db, program, ty);
     if let Some(refused) = ordinary_of_resource(db, program, bound, &holds) {
@@ -1391,43 +1387,53 @@ pub fn function_at<'db>(
 ) -> Option<Filling<'db>> {
     let name = Name::new(db, name.to_string());
     let within = Within::default();
+    let at = CallSite {
+        settled: true,
+        ..at
+    };
     fill(db, program, name, params, result, at, within, Lookup::Call).ok()
 }
 
-/// The `show` that a value of `ty` is written by where `at` is, unless the
-/// runtime's walk writes it: the type's own, or the derived one when the
-/// value has parts with a `show` of their own there (§19.11).
+/// How a value of a type is written where `at` is (§19.11).
+pub enum Written<'db> {
+    /// By this `show`: the type's own, or the derived one when the value
+    /// has parts with a `show` of their own there.
+    By(Filling<'db>),
+    /// By the runtime's walk of its structure.
+    Walked,
+    /// Not at all: the type does not fit `Show`.
+    Unfit,
+}
+
 pub fn written_show<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
     at: CallSite<'db>,
-) -> Option<Filling<'db>> {
-    if ty.is_error(db) {
-        return None;
-    }
+) -> Written<'db> {
     let text = Ty::new(db, TyKind::Builtin(Builtin::Str, Vec::new()));
-    if let Some(own) = own_filling(db, program, "show", &[ty], text, at) {
-        return Some(own);
+    let within = Within::default();
+    if let Some(own) = own_filling(db, program, "show", &[ty], text, at, within) {
+        return Written::By(own);
     }
-    let derived = crate::derive::derived_function(db, program, crate::derive::Derived::Show)?;
     // Showing a borrow only reads it (§23.1 item 2), so the derived
     // function serves a resource type too, though its `T` is unmarked.
-    derivable(db, program, derived, &[ty], at.module).ok()?;
-    let instance = Instance {
-        function: derived,
-        args: vec![ty],
-        fillings: Vec::new(),
-        parts: Vec::new(),
+    let Some(parts) = derive(db, program, Derived::Show, ty, at, within) else {
+        return Written::Unfit;
     };
-    let instance = with_parts(db, program, instance, at);
-    (!instance.parts.is_empty()).then_some(Filling::Function(instance))
+    match derived_function(db, program, Derived::Show) {
+        Some(function) if !parts.is_empty() => Written::By(Filling::Function(Instance {
+            function,
+            args: vec![ty],
+            fillings: Vec::new(),
+            parts,
+        })),
+        _ => Written::Walked,
+    }
 }
 
 /// The function of the name that these parameter and result types call
-/// where `at` is, when it is not the prelude's derived one (§19.11). A
-/// function that writes its parts through itself is looked up in its own
-/// body, before its errors are known: its written success type counts.
+/// where `at` is, beside the prelude's derived one (§19.11).
 pub(crate) fn own_filling<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -1435,22 +1441,10 @@ pub(crate) fn own_filling<'db>(
     params: &[Ty<'db>],
     result: Ty<'db>,
     at: CallSite<'db>,
+    within: Within<'_, 'db>,
 ) -> Option<Filling<'db>> {
     let name = Name::new(db, name.to_string());
-    let within = Within::default();
-    let filling = fill(db, program, name, params, result, at, within, Lookup::Body).ok()?;
-    let derived = match &filling {
-        Filling::Function(instance) => {
-            let f = instance.function;
-            f.module(db).path(db) == crag_hir::PRELUDE
-                && crate::def::signature(db, program, f)
-                    .params
-                    .first()
-                    .is_some_and(|p| matches!(p.ty.kind(db), TyKind::Param(..)))
-        }
-        Filling::Slot(_) => false,
-    };
-    (!derived).then_some(filling)
+    fill(db, program, name, params, result, at, within, Lookup::Part).ok()
 }
 
 /// The function that fills a slot with these parameter and result types:
@@ -1465,15 +1459,13 @@ fn fill<'db>(
     params: &[Ty<'db>],
     result: Ty<'db>,
     at: CallSite<'db>,
-    within: Within,
+    within: Within<'_, 'db>,
     lookup: Lookup<'_, 'db>,
 ) -> Result<Filling<'db>, Vec<ItemId<'db>>> {
     let fits = |s: Ty<'db>, t: Ty<'db>| is_subtype(db, program, s, t);
-    let result_type = |db: &'db dyn Db, program: Program, f: ItemId<'db>| match lookup {
-        Lookup::Body => signature(db, program, f)
-            .result
-            .or_else(|| result_type(db, program, f)),
-        _ => result_type(db, program, f),
+    let result_type = |db: &'db dyn Db, program: Program, f: ItemId<'db>| {
+        let written = signature(db, program, f).result.filter(|_| !at.settled);
+        written.or_else(|| result_type(db, program, f))
     };
     let mut found: Vec<(Filling<'db>, Ranked<'db>)> = Vec::new();
     let ranked = |function: ItemId<'db>, module: ModuleId, params: &[SigParam<'db>]| Ranked {
@@ -1493,7 +1485,9 @@ fn fill<'db>(
     // the result of one that calls through the form depend on itself.
     let answered = matches!(lookup, Lookup::Own(..)) && functions.len() == 1;
     for f in functions {
-        if *f.kind(db) != ItemKind::Function {
+        if *f.kind(db) != ItemKind::Function
+            || matches!(lookup, Lookup::Part) && derived_op(db, program, f).is_some()
+        {
             continue;
         }
         let inner = Within {
@@ -1574,12 +1568,7 @@ fn fill<'db>(
     }
     let ranks: Vec<Ranked<'db>> = found.iter().map(|(_, r)| r.clone()).collect();
     match most_specific(db, program, &ranks).as_slice() {
-        [one] => Ok(match found.swap_remove(*one).0 {
-            Filling::Function(instance) if !matches!(lookup, Lookup::Body) => {
-                Filling::Function(with_parts(db, program, instance, at))
-            }
-            filling => filling,
-        }),
+        [one] => Ok(found.swap_remove(*one).0),
         _ => Err(ranks.into_iter().map(|r| r.function).collect()),
     }
 }

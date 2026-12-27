@@ -428,12 +428,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                             ops.push(part);
                         }
                         // A value whose type has a `show` of its own is
-                        // written by it (§19.11).
-                        StrPart::Expr(e) if self.writes_text(self.types.show(*e)) => {
-                            let filling = self.types.show(*e).cloned().expect("a show");
+                        // written by it (§19.11). A type parameter may stand
+                        // for text, which is written as it is.
+                        StrPart::Expr(e)
+                            if let Some(filling) = self.types.show(*e)
+                                && !crag_types::is_text(db, self.program, self.ty(*e)) =>
+                        {
                             let op = self.expr(*e);
                             let args = vec![(op, self.ty(*e))];
-                            match self.call_filled(&filling, args, *e) {
+                            match self.call_filled(filling, args, *e) {
                                 Some((text, text_ty)) => {
                                     ops.push(self.coerce(Operand::Local(text), text_ty, ty))
                                 }
