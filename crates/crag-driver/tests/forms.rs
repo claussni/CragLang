@@ -652,3 +652,626 @@ fn uses(o: Over) -> () {{
     );
     refused_where_stated("over", &[("app.crag", &app)], &["slim", "Over", "Odd"]);
 }
+
+/// A cycle of two functions: `function` fills a form for `P`, and calls `told`,
+/// which reaches it again only through the form. In the texts, `@F` and `@T` are
+/// the results of the two, `@E` and `@G` a place for a first statement, and the
+/// comments `@link`, `@close`, `@f`, `@t` and `@pure` name their lines.
+struct Cycle {
+    name: &'static str,
+    function: &'static str,
+    /// The type of what the function takes.
+    of: &'static str,
+    result: &'static str,
+    text: &'static str,
+    /// What `told` does to reach the function, in the place of `$C`.
+    close: &'static str,
+    told: &'static str,
+    uses: &'static str,
+    /// The numbers the first statements of the two ask.
+    asked: [&'static str; 2],
+    /// What `told` gives for 2, as a program prints it.
+    main: &'static str,
+    prints: &'static str,
+}
+
+const TOLD: &str = "fn told(p: P)@T {\n@G  $C\n}\n\n";
+
+const SHOWS: Cycle = Cycle {
+    name: "interpolation",
+    function: "show",
+    of: "P",
+    result: "Str",
+    text: "fn show(p: P)@F {\n@E  if p.n == 0 { \"end\" } else {\n    told(p) // @link\n  }\n}\n\n",
+    close: "\"{P(n: p.n - 1)}\" // @close",
+    told: TOLD,
+    uses: "fn uses(p: P) -> () {\n  let s: Str = show(p) // @f\n  let t: Str = told(p) // @t\n}\n\n",
+    asked: ["p.n", "p.n"],
+    main: "printLine(told(P(n: 2)))",
+    prints: "end\n",
+};
+
+const EQUALS: Cycle = Cycle {
+    name: "==",
+    function: "equals",
+    result: "Bool",
+    // `p.n == 0` would call `equals` too, and compare its overloads (§3.13.1).
+    text: "fn equals(p: P, q: P)@F {\n@E  if p.n < 1 { True } else {\n    told(p) // @link\n  }\n}\n\n",
+    close: "Wrap(p: P(n: p.n - 1)) == Wrap(p: P(n: p.n - 1)) // @close",
+    uses: "fn uses(p: P) -> () {\n  let s: Bool = equals(p, p) // @f\n  \
+           let t: Bool = told(p) // @t\n}\n\n",
+    main: "printLine(\"{told(P(n: 2))}\")",
+    prints: "True\n",
+    ..SHOWS
+};
+
+const COMPARES: Cycle = Cycle {
+    name: "<",
+    function: "compare",
+    result: "Ordering",
+    text: "fn compare(p: P, q: P)@F {\n@E  if p.n == 0 { Less } else {\n    \
+           told(p) // @link\n  }\n}\n\n",
+    close: "if Wrap(p: P(n: p.n - 1)) < Wrap(p: P(n: p.n - 1)) { // @close\n    Less\n  \
+            } else { Greater }",
+    uses: "fn uses(p: P) -> () {\n  let s: Ordering = compare(p, p) // @f\n  \
+           let t: Ordering = told(p) // @t\n}\n\n",
+    main: "printLine(\"{told(P(n: 2))}\")",
+    prints: "Less\n",
+    ..SHOWS
+};
+
+/// The ways to close the cycle.
+const CYCLES: [Cycle; 10] = [
+    SHOWS,
+    Cycle {
+        name: "bound",
+        close: "shown(P(n: p.n - 1)) // @close",
+        ..SHOWS
+    },
+    Cycle {
+        name: "part",
+        close: "Wrap(p: P(n: p.n - 1)).show() // @close",
+        prints: "Wrap(p: Wrap(p: end))\n",
+        ..SHOWS
+    },
+    Cycle {
+        name: "value",
+        close: "[P(n: p.n - 1)].map(shown).join(\"\") // @close",
+        ..SHOWS
+    },
+    Cycle {
+        name: "module",
+        close: "shownThere(P(n: p.n - 1)) // @close",
+        ..SHOWS
+    },
+    EQUALS,
+    Cycle {
+        name: "== of lists",
+        close: "[P(n: p.n - 1)] == [P(n: p.n - 1)] // @close",
+        ..EQUALS
+    },
+    COMPARES,
+    Cycle {
+        name: "min",
+        close: "case [P(n: p.n - 1)].min() { // @close\n    least: P -> Less\n    Empty -> Greater\n  }",
+        ..COMPARES
+    },
+    // A resource form (§23.2). What `hold` does with its `ext` is I/O (§3.14).
+    Cycle {
+        name: "resource",
+        function: "close",
+        of: "Conn",
+        result: "()",
+        text: "opaque type Conn(n: Int) is Closable\n\n\
+               fn hold[T: Closable](make: () -> T) -> () | CloseError {\n  \
+               ext c = make()\n  c.close()\n}\n\n\
+               fn close(c: Conn)@F {\n@E  if c.n == 0 { () } else {\n    \
+               told(c.n - 1) // @link\n  }\n}\n\n",
+        close: "let x = hold({ -> Conn(n: n) }) // @close\n  printLine(\"closed {n}\")",
+        told: "fn told(n: Int)@T {\n@G  $C\n}\n\n",
+        uses: "fn uses() -> () {\n  let t: () = told(3) // @t\n}\n\n",
+        asked: ["c.n", "n"],
+        main: "told(2)",
+        prints: "closed 0\nclosed 1\nclosed 2\n",
+    },
+];
+
+/// What the functions of the cycles share, and the module `lib`.
+const SHARED: &str = "import std.io\nimport std.resource\nimport demo.lib\n\n\
+                      type Odd(..Error, n: Int)\n\ntype P(n: Int)\n\ntype Wrap(p: P)\n\n\
+                      fn shown[T: Show](x: T) -> Str { x.show() }\n\n";
+const LIB: &str = "pub fn shownThere[T: Show](x: T) -> Str { x.show() }\n";
+
+impl Cycle {
+    /// The two functions with the results that are `written`, and with the
+    /// statements `firsts` at their starts.
+    fn functions(&self, written: [bool; 2], firsts: [&str; 2]) -> [String; 2] {
+        let result = format!(" -> {}", self.result);
+        let results = written.map(|written| if written { result.as_str() } else { "" });
+        [
+            self.text.replace("@F", results[0]).replace("@E", firsts[0]),
+            self.told
+                .replace("$C", self.close)
+                .replace("@T", results[1])
+                .replace("@G", firsts[1]),
+        ]
+    }
+
+    /// The first statement of the function `at`, by which it gives an `Odd`.
+    fn gives(&self, at: usize) -> String {
+        format!("  if {} == 5 {{ return Odd(n: {at}) }}\n", self.asked[at])
+    }
+
+    fn name(&self, what: &str) -> String {
+        let name: String = self.name.chars().filter(|c| c.is_alphabetic()).collect();
+        let at = CYCLES.iter().position(|c| c.name == self.name);
+        format!("cycle-{}-{name}-{what}", at.unwrap_or_default())
+    }
+}
+
+/// The program with the functions in both orders of declaration, and the
+/// lines named in `marks` stating their codes.
+fn both_orders(functions: &[String; 2], rest: &str, marks: &[(&str, &str)]) -> [String; 2] {
+    let [f, told] = functions;
+    [[f, told], [told, f]].map(|[first, second]| {
+        let mut app = format!("{SHARED}{first}{second}{rest}");
+        for (mark, code) in marks {
+            app = app.replace(&format!("// @{mark}\n"), &format!("// !{code}\n"));
+        }
+        app
+    })
+}
+
+/// What is wrong with a program that has one error, that the functions
+/// `missing` state no result, at the line named `link` or the one named `close`.
+fn wrong_group(name: &str, app: &str, missing: &[&str]) -> Option<String> {
+    let modules = [("app.crag", app), ("lib.crag", LIB)];
+    let found = common::diagnose_places(&format!("forms-{name}"), &files(&modules));
+    let right = match &found[..] {
+        [(path, line, code, message)] => {
+            let text = app.lines().nth(line.saturating_sub(1)).unwrap_or("");
+            // "…, so `a` and `b` must state their success types"
+            let after = message.rsplit(", so ").next().unwrap_or("");
+            path == "app.crag"
+                && code == "E0472"
+                && (text.contains("// @link") || text.contains("// @close"))
+                && ["show", "equals", "compare", "close", "told"]
+                    .iter()
+                    .all(|name| after.contains(&format!("`{name}`")) == missing.contains(name))
+        }
+        _ => false,
+    };
+    (!right).then(|| format!("{name}: missing {missing:?}, found {found:?}"))
+}
+
+#[test]
+fn a_cycle_through_a_form_with_written_results_is_a_correct_program() {
+    // §3.13.1: "A recursive function, and each member of a group of mutually
+    // recursive functions, states its success type." Here each does, so nothing is
+    // to be inferred, however the cycle is closed.
+    let mut wrong = Vec::new();
+    let mut correct = Vec::new();
+    for cycle in &CYCLES {
+        let rest = format!("fn main() -> () {{ {} }}\n", cycle.main);
+        let functions = cycle.functions([true, true], ["", ""]);
+        for (at, app) in both_orders(&functions, &rest, &[]).into_iter().enumerate() {
+            let name = cycle.name(&format!("written-{at}"));
+            let modules = [("app.crag", app.as_str()), ("lib.crag", LIB)];
+            match wrong_places(&name, &modules, &[]) {
+                None => correct.push((name, app, cycle.prints)),
+                refused => wrong.extend(refused),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (name, app, expected) in correct {
+        prints(&name, &[("app.crag", &app), ("lib.crag", LIB)], expected);
+    }
+}
+
+#[test]
+fn each_member_of_a_cycle_through_a_form_states_its_success_type() {
+    // §3.13.1, as above: "each member states its success type, even where one
+    // written type would already break the cycle; the diagnostic names every member
+    // missing one and the call that links them." The catalogue: "Call cycles between
+    // functions are E0472." A form's function is called through the form, and an
+    // interpolation writes a value "through `show`" (§19.11). Which call of the
+    // cycle is named is not said.
+    let mut wrong = Vec::new();
+    for cycle in &CYCLES {
+        for written in [[false, false], [false, true], [true, false]] {
+            let missing: Vec<&str> = [cycle.function, "told"]
+                .into_iter()
+                .zip(written)
+                .filter_map(|(name, written)| (!written).then_some(name))
+                .collect();
+            let functions = cycle.functions(written, ["", ""]);
+            for (at, app) in both_orders(&functions, "", &[]).iter().enumerate() {
+                let name = cycle.name(&format!("{}-{at}", missing.join("-")));
+                wrong.extend(wrong_group(&name, app, &missing));
+            }
+        }
+        // The function that reaches itself, with nothing between.
+        if cycle.of == "P" {
+            let [text, _] = cycle.functions([false, true], ["", ""]);
+            let app = format!("{SHARED}{}", text.replace("told(p) // @link", cycle.close));
+            let name = cycle.name("itself");
+            wrong.extend(wrong_group(&name, &app, &[cycle.function]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_unstated_error_in_a_cycle_reaches_every_member_that_passes_it_on() {
+    // §3.13.2: the error unions of a recursive group "start empty and grow by the
+    // errors the bodies produce until nothing changes". The form's function returns
+    // what `told` gives, so it has the errors of both, and the use of the form in
+    // `told` is an error (§4 item 3) whichever has one. `told` has only its own:
+    // the call through the form gives what the form says.
+    let mut wrong = Vec::new();
+    for cycle in &CYCLES {
+        for (what, gives) in [
+            ("function", [true, false]),
+            ("told", [false, true]),
+            ("both", [true, true]),
+        ] {
+            let firsts: [String; 2] = [0, 1].map(|at| {
+                if gives[at] {
+                    cycle.gives(at)
+                } else {
+                    String::new()
+                }
+            });
+            let functions = cycle.functions([true, true], [&firsts[0], &firsts[1]]);
+            let mut marks = vec![("close", "E0526"), ("f", "E0301")];
+            if gives[1] {
+                marks.push(("t", "E0301"));
+            }
+            for (at, app) in both_orders(&functions, cycle.uses, &marks)
+                .iter()
+                .enumerate()
+            {
+                wrong.extend(wrong_places(
+                    &cycle.name(&format!("error-{what}-{at}")),
+                    &[("app.crag", app), ("lib.crag", LIB)],
+                    &[cycle.function, cycle.of, "Odd"],
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_effect_in_a_cycle_reaches_a_pure_function() {
+    // §3.14: "A function's effects are the union of its body's effects, including
+    // those of everything it calls", and §3.13.2: "The effects of a recursive group
+    // are inferred the same way". Only the form's function prints, and `told`
+    // reaches it only through the form. The resource closes with I/O of its own, so
+    // it is not among these.
+    let mut wrong = Vec::new();
+    for cycle in CYCLES.iter().filter(|cycle| cycle.of == "P") {
+        let rest = format!(
+            "fn pure(p: P) -> {} is Pure {{\n  told(p) // @pure\n}}\n",
+            cycle.result
+        );
+        for (what, first, marks) in [
+            ("silent", "", &[][..]),
+            ("prints", "  printLine(\"x\")\n", &[("pure", "E0601")][..]),
+        ] {
+            let functions = cycle.functions([true, true], [first, ""]);
+            for (at, app) in both_orders(&functions, &rest, marks).iter().enumerate() {
+                wrong.extend(wrong_places(
+                    &cycle.name(&format!("{what}-{at}")),
+                    &[("app.crag", app), ("lib.crag", LIB)],
+                    &[],
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_effect_of_a_function_of_a_form_reaches_a_pure_function() {
+    // §3.14, as above, without a cycle.
+    let mut wrong = Vec::new();
+    for (at, slot) in SLOTS.iter().filter(|slot| slot.form != "Named").enumerate() {
+        let calls: &[&str] = match slot.form {
+            "Show" => &["\"{p}\"", "\"{[p]}\"", "Wrap(p: p).show()", "bounded(p)"],
+            "Eq" => &["Wrap(p: p) == Wrap(p: p)", "[p] == [p]", "bounded(p)"],
+            "Ordered" => &["Wrap(p: p) < Wrap(p: p)", "[p, p].sort()", "bounded(p)"],
+            _ => &["Wrap(p: p).hash()", "bounded(p)"],
+        };
+        let args = if slot.params.contains("q:") {
+            "x, x"
+        } else {
+            "x"
+        };
+        for (what, first, mark) in [
+            ("silent", "", ""),
+            ("prints", "  printLine(\"x\")\n", " // !E0601"),
+        ] {
+            let mut app = format!(
+                "import std.io\n\ntype Point(n: Int)\n\ntype Wrap(p: Point)\n\n\
+                 fn {function}({}) -> {} {{\n{first}  {}\n}}\n\n\
+                 fn bounded[T: {}](x: T) -> Int {{\n  let r = {function}({args})\n  1\n}}\n\n",
+                slot.params,
+                slot.result,
+                slot.value,
+                slot.form,
+                function = slot.function,
+            );
+            for (n, call) in calls.iter().enumerate() {
+                app.push_str(&format!(
+                    "fn pure{n}(p: Point) -> () is Pure {{\n  let r = {call}{mark}\n  ()\n}}\n\n"
+                ));
+            }
+            wrong.extend(wrong_places(
+                &format!("effect-{at}-{what}"),
+                &[("app.crag", &app)],
+                &[],
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn two_types_whose_functions_reach_each_other_through_a_form() {
+    // §4 item 3 and §3.13.2, as above. The two functions call each other only
+    // through `min`, which passes no error of theirs on. So a use is an error if the
+    // function of its own type gives one, and that function's result has it.
+    let compare = |this: &str, other: &str, odd: bool| {
+        let first = if odd {
+            "  if a.n == 0 { return Odd(n: 1) }\n"
+        } else {
+            ""
+        };
+        format!(
+            "fn compare(a: {this}, b: {this}) -> Ordering {{\n{first}  \
+             if a.n < 1 {{ return Less }}\n  \
+             let m = [{other}(n: a.n - 1), {other}(n: a.n - 1)].min() // @{other}\n  \
+             Less\n}}\n\n"
+        )
+    };
+    let uses = "fn uses(a: A, b: B) -> () {\n  \
+                let m = [a, a].min() // @A\n  \
+                let n = [b, b].min() // @B\n  \
+                let o: Ordering = compare(a, a) // @A-type\n  \
+                let p: Ordering = compare(b, b) // @B-type\n}\n\n";
+    let main = "fn main() -> () {\n  \
+                let m = [A(n: 3), A(n: 3)].min() // @A\n  printLine(\"ok\")\n}\n";
+    let mut wrong = Vec::new();
+    for (what, odd) in [
+        ("none", [false, false]),
+        ("one", [true, false]),
+        ("other", [false, true]),
+        ("both", [true, true]),
+    ] {
+        let functions = [compare("A", "B", odd[0]), compare("B", "A", odd[1])];
+        let mut marks = Vec::new();
+        for (at, name) in ["A", "B"].into_iter().enumerate() {
+            if odd[at] {
+                marks.push((name, "E0526"));
+                marks.push((if at == 0 { "A-type" } else { "B-type" }, "E0301"));
+            }
+        }
+        let types = "type A(n: Int)\n\ntype B(n: Int)\n\n";
+        for (at, app) in both_orders(&functions, &format!("{types}{uses}{main}"), &marks)
+            .iter()
+            .enumerate()
+        {
+            let modules = [("app.crag", app.as_str()), ("lib.crag", LIB)];
+            wrong.extend(wrong_places(
+                &format!("two-types-{what}-{at}"),
+                &modules,
+                &["compare", "Odd"],
+            ));
+            if what == "none" && wrong.is_empty() {
+                prints(&format!("two-types-{at}"), &modules, "ok\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A union of forms, and a type that derives none of them, whose `show` gives an
+/// error it does not state.
+const EITHER: &str = "import std.io\n\ntype Odd(..Error, n: Int)\n\n\
+                      form Either[T] = Show[T] | Hash[T]\n\n\
+                      type Q(n: Int, f: (Int) -> Int)\n\n\
+                      fn show(q: Q) -> Str {\n  if q.n == 0 { return Odd(n: 1) }\n  \"q\"\n}\n\n\
+                      fn either[T: Either](x: T) -> Int { 1 }\n\n\
+                      fn inline[T: Show | Hash](x: T) -> Int { 2 }\n\n";
+
+#[test]
+fn a_union_of_forms_asks_for_one_function_without_an_unstated_error() {
+    // §4.7: "A union of forms is satisfied by fitting **at least one** member".
+    // `Q` could fit only by a `show` that §4 item 3 makes an error at the use.
+    let uses = "fn uses(q: Q) -> () {\n  let a = either(q) // !E0526\n  \
+                let b = inline(q) // !E0526\n}\n";
+    let app = format!("{EITHER}{uses}");
+    refused_where_stated("either", &[("app.crag", &app)], &["Q", "Odd"]);
+    // The same where the other form's function has one too.
+    let app = format!(
+        "{EITHER}fn hash(q: Q) -> Int {{\n  if q.n == 0 {{ return Odd(n: 1) }}\n  q.n\n}}\n\n\
+         fn equals(a: Q, b: Q) -> Bool {{ a.n == b.n }}\n\n{uses}"
+    );
+    refused_where_stated("either-both", &[("app.crag", &app)], &["Q", "Odd"]);
+
+    // With a good `hash` it fits `Hash`, which is enough, whether that `hash` is
+    // its own or derived (§19.11).
+    let main = "fn main() -> () { printLine(\"{either($Q)} {inline($Q)}\") }\n";
+    let own = format!(
+        "{EITHER}fn hash(q: Q) -> Int {{ q.n }}\n\n\
+         fn equals(a: Q, b: Q) -> Bool {{ a.n == b.n }}\n\n{}",
+        main.replace("$Q", "Q(n: 0, f: { k -> k })")
+    );
+    let derived = format!(
+        "{}{}",
+        EITHER.replace("type Q(n: Int, f: (Int) -> Int)", "type Q(n: Int)"),
+        main.replace("$Q", "Q(n: 0)")
+    );
+    prints("either-own", &[("app.crag", &own)], "1 2\n");
+    prints("either-derived", &[("app.crag", &derived)], "1 2\n");
+}
+
+#[test]
+fn a_range_needs_a_next_and_a_compare_without_an_unstated_error() {
+    // §7.4: "Both ends must have the same type `T`, and `T` must fit `Discrete`",
+    // whose form is `next`, `where Ordered[T]`. So each range is a use (§4 item 3).
+    // The loop asks for nothing the range has not asked for already.
+    let next = "fn next(p: P) -> P {\n@  P(n: p.n + 1)\n}\n\n";
+    let compare = "fn compare(p: P, q: P) -> Ordering {\n@  compare(p.n, q.n)\n}\n\n";
+    let odd = "  if p.n == 0 { return Odd(n: 1) }\n";
+    let uses = "fn uses(p: P) -> () {\n  \
+                let r = p..P(n: 3) // !E0526\n  \
+                let s = (p..) // !E0526\n  \
+                for x in p..P(n: 3) { () } // !E0526\n}\n";
+    let mut wrong = Vec::new();
+    for (name, next_first, compare_first) in [("next", odd, ""), ("compare", "", odd)] {
+        let app = format!(
+            "{ODD}type P(n: Int)\n\n{}{}{uses}",
+            next.replace('@', next_first),
+            compare.replace('@', compare_first),
+        );
+        wrong.extend(wrong_places(
+            &format!("range-{name}"),
+            &[("app.crag", &app)],
+            &[name, "P", "Odd"],
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn show_over_a_union_has_the_effects_of_its_members() {
+    // §3.14: "`xs.map(f)` has the effects of `f`, and mapping a pure closure is
+    // pure." §19.11: a union fits `Show` "when each of its members does", so `show`
+    // of `P | Int` calls the `show` of `P` and that of `Int`. An `atomic` block
+    // allows no `io` either. A list writes its texts quoted: `["a"]` (§19.11).
+    let program = |first: &str| {
+        format!(
+            r#"import std.io
+
+type P(n: Int)
+
+fn show(p: P) -> Str {{
+{first}  "p"
+}}
+
+fn texts(us: List[P | Int]) -> List[Str] is Pure {{
+  us.map(show) // @
+}}
+
+fn direct(u: P | Int) -> Str is Pure {{
+  show(u) // @
+}}
+
+fn main() -> () {{
+  let us: List[P | Int] = [P(n: 1), 3]
+  let inside = atomic {{
+    us.map(show) // @
+  }}
+  printLine("{{inside}}")
+"#
+        )
+    };
+    let pure = format!(
+        "{}  printLine(\"{{texts(us)}}\")\n  printLine(direct(3))\n}}\n",
+        program("")
+    );
+    prints(
+        "union-map",
+        &[("app.crag", &pure)],
+        "[\"p\", \"3\"]\n[\"p\", \"3\"]\n3\n",
+    );
+    let refused = format!("{}}}\n", program("  printLine(\"x\")\n")).replace("// @", "// !E0601");
+    refused_where_stated("union-map-io", &[("app.crag", &refused)], &[]);
+}
+
+#[test]
+fn an_error_beside_the_use_of_a_form_is_reported_too() {
+    // §4 item 3 for the argument, and §5.6: the call around it has an argument too
+    // many, whatever that argument is. Neither error follows from the other.
+    let app = format!(
+        "{}fn tell[T: Show](x: T) -> Str {{ x.show() }}\n\n\
+         fn two(a: Str, b: Str) -> Str {{ a }}\n\n\
+         fn uses(p: Point) -> () {{\n  \
+         let s = two( // !E0306\n    tell(p), // !E0526\n    \"a\",\n    \"b\"\n  )\n}}\n",
+        SLOTS[0].unstated()
+    );
+    refused_where_stated("beside", &[("app.crag", &app)], &["show", "Point", "Odd"]);
+}
+
+#[test]
+fn a_lifecycle_handler_is_chosen_by_its_signature() {
+    // §11.4 rule 2: the constraint of a kind "prescribes the form its handler must
+    // have, including the return type", so an `on` clause is a use of a form (§4
+    // item 3), and "no other function takes its place": not the one for every type,
+    // which is less specific (§5.6.1).
+    let end = "fn end(l: Level) -> () {\n  if l.n == 0 { return Odd(n: 1) }\n  ()\n}\n\n";
+    let any = "fn end[S](s: S) -> () { () }\n\n";
+    let load = "distinct type Level(n: Int)\n  on Embed load // !E0526\n\n\
+                fn load(text: Str) -> Level {\n  \
+                if text == \"\" { return Odd(n: 1) }\n  Level(n: 1)\n}\n";
+    let dispose = "opaque type Level(n: Int)\n  on Dispose end // !E0526\n\n";
+    let mut wrong = Vec::new();
+    for (name, function, rest) in [
+        ("dispose", "end", format!("{dispose}{end}")),
+        ("dispose-any-last", "end", format!("{dispose}{end}{any}")),
+        ("dispose-any-first", "end", format!("{dispose}{any}{end}")),
+        ("embed", "load", load.to_string()),
+    ] {
+        wrong.extend(wrong_places(
+            &format!("handler-{name}"),
+            &[("app.crag", &format!("{ODD}{rest}"))],
+            &[function, "Level", "Odd"],
+        ));
+    }
+    // Two functions that each fit a member of the form break rule 4 too ("an
+    // overloaded handler name fitting several members is a compile error"). Which of
+    // the two errors is reported is not said, but the clause is refused.
+    let bytes = "\nfn load(data: Bytes) -> Level { Level(n: 2) }\n";
+    let app = format!("{ODD}{}{bytes}", load.replace(" // !E0526", ""));
+    let found = common::diagnose_places("forms-handler-two", &files(&[("app.crag", &app)]));
+    let clause = app
+        .lines()
+        .position(|line| line.contains("on Embed"))
+        .unwrap()
+        + 1;
+    if found.is_empty()
+        || !found
+            .iter()
+            .all(|(_, line, code, _)| *line == clause && (code == "E0526" || code == "E0305"))
+    {
+        wrong.push(format!("handler-two: {found:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_lifecycle_handler_may_give_the_error_its_form_allows() {
+    // §4 item 3: only an error that the form does not allow is one at the use. The
+    // form of `Embed` allows an `EmbedError` (§11.4), which is then "a compile error
+    // at the `embed` line" (§18.4.1 rule 5).
+    let app = "import std.io\n\ndistinct type Level(n: Int)\n  on Embed load\n\n\
+               fn load(text: Str) -> Level {\n  \
+               if text == \"\" { return EmbedError(message: \"empty\", line: 1, column: 1) }\n  \
+               Level(n: 4)\n}\n\n\
+               embed level: Level from \"level.txt\"\n\n\
+               fn main() -> () { printLine(\"{level.n}\") }\n";
+    prints(
+        "embed-allowed",
+        &[("app.crag", app), ("level.txt", "low\n")],
+        "4\n",
+    );
+    let refused = app.replace("\"level.txt\"\n", "\"level.txt\" // !E0804\n");
+    refused_where_stated(
+        "embed-gives",
+        &[("app.crag", &refused), ("level.txt", "")],
+        &[],
+    );
+}
