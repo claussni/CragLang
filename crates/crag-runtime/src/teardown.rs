@@ -22,7 +22,9 @@
 //! [`BUDGET`] boxes at once, running the dispose handlers it meets through
 //! the task's queue of disposals as `rt_release` does; the rest of the
 //! structure goes to the scheduler's teardown queue. Workers free the
-//! queued structures in batches between fibers.
+//! queued structures in batches between fibers. In an `atomic` block or
+//! update closure a structure is freed whole: its handlers are the task's to
+//! run when the block is over (§9.5).
 //!
 //! The runtime never calls Crag code, so a `Deferred` dispose handler met
 //! in a queued structure runs in a task of its own, started through the
@@ -34,8 +36,9 @@
 
 use crate::die;
 use crate::fiber::{Fiber, FiberConfig, TaskContext, Worker};
-use crate::rc::{free_chain, release_box, start_chain, take_dispose_code};
+use crate::rc::{free_chain, release_box, start_chain, take_dispose_code, waiting};
 use crate::sched::{Local, Shared, scheduler_of};
+use crate::signals::signals_of;
 use crate::system::worker_of;
 use crate::unwind::Trap;
 
@@ -54,10 +57,15 @@ system_stack_fn!(
         // SAFETY: as the caller promises.
         unsafe {
             let (heap, types) = worker_of(ctx);
-            let Some(shared) = scheduler_of(&*ctx) else {
+            let shared = match signals_of(&*ctx).in_block() {
+                // No dispose handler in it may run before the block is over.
+                true => None,
+                false => scheduler_of(&*ctx),
+            };
+            let Some(shared) = shared else {
                 // No one to hand the rest to.
                 release_box(heap, types, ptr);
-                return heap.disposals() as u64;
+                return waiting(&*ctx, heap);
             };
             let mut pending = start_chain(ptr);
             free_chain(heap, types, &mut pending, BUDGET, &mut |heap, ptr| {

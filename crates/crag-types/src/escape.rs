@@ -155,8 +155,7 @@ pub struct EscapeWalker<'a, 'db> {
     consumes: &'a [ExprId],
     summary_of: &'a dyn Fn(ItemId<'db>) -> Vec<EscapeLevel>,
     signature_of: &'a dyn Fn(ItemId<'db>) -> Vec<(Option<crag_hir::Name<'db>>, bool)>,
-    /// The level of the function value of each signal handler.
-    handlers: HashMap<ExprId, EscapeLevel>,
+    trap_handlers: &'a [(ExprId, Ty<'db>)],
     levels: Vec<EscapeLevel>,
     /// Of closures and `lazy` expressions; a local function's is its
     /// binding's.
@@ -178,12 +177,11 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: &'db dyn Db,
-        program: Program,
         body: &'a Body<'db>,
         bindings: &'a [Option<Ty<'db>>],
         callees: &'a [(ExprId, Callee<'db>)],
         consumes: &'a [ExprId],
-        trap_handlers: &[(ExprId, Ty<'db>)],
+        trap_handlers: &'a [(ExprId, Ty<'db>)],
         summary_of: &'a dyn Fn(ItemId<'db>) -> Vec<EscapeLevel>,
         signature_of: &'a dyn Fn(ItemId<'db>) -> Vec<(Option<crag_hir::Name<'db>>, bool)>,
     ) -> Self {
@@ -195,7 +193,7 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
             consumes,
             summary_of,
             signature_of,
-            handlers: handler_levels(db, program, body, bindings, trap_handlers),
+            trap_handlers,
             levels: vec![EscapeLevel::Local; body.bindings.len()],
             frames: HashMap::new(),
             declared: HashMap::new(),
@@ -539,9 +537,14 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
                     self.walk(*value, Escaping);
                 }
             }
-            // A trap handler runs in the frame (§8.3.1).
+            // A trap handler runs in the frame (§8.3.1). A signal handler
+            // stays for the tasks started while it is active, and for the
+            // values dropped in a transaction then (§9.5, §11.3).
             Stmt::On { handler, .. } => {
-                let level = self.handlers.get(handler).copied().unwrap_or(Local);
+                let level = match self.trap_handlers.iter().any(|(h, _)| h == handler) {
+                    true => Local,
+                    false => Scoped,
+                };
                 self.walk(*handler, level);
             }
             Stmt::Fn { function, .. } => {
@@ -816,65 +819,9 @@ fn pat_bindings(body: &Body, pat: PatId, out: &mut HashSet<BindingId>) {
     }
 }
 
-/// The level of the function value of each signal handler in a body. A
-/// handler covers every task started in the rest of its block, also after
-/// the block has ended (§11.3), so it is Scoped: such a task keeps it. It
-/// is Local where every task the block starts ends before the block does.
-/// That holds for the tasks of a scope the block opens (§10.2.1); one of a
-/// scope around the block is started through that scope's group. So the
-/// block may start none when nothing it is given from outside, a binding
-/// it does not declare, can hold a group.
-fn handler_levels<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    body: &Body<'db>,
-    bindings: &[Option<Ty<'db>>],
-    trap_handlers: &[(ExprId, Ty<'db>)],
-) -> HashMap<ExprId, EscapeLevel> {
-    let mut levels = HashMap::new();
-    for expr in &body.exprs {
-        let Expr::Block { stmts, tail } = expr else {
-            continue;
-        };
-        for (i, stmt) in stmts.iter().enumerate() {
-            let Stmt::On { handler, .. } = stmt else {
-                continue;
-            };
-            if trap_handlers.iter().any(|(h, _)| h == handler) {
-                continue;
-            }
-            // The handler's own bindings do not matter: a task it starts
-            // does not see it.
-            let mut inside = declared_in(body, *handler);
-            declared_by(body, &stmts[i + 1..], &mut inside);
-            let rest = stmts[i + 1..].iter().flat_map(Stmt::children);
-            for e in rest.chain(*tail) {
-                inside.extend(declared_in(body, e));
-            }
-            let given = bindings.iter().enumerate().any(|(b, ty)| {
-                !inside.contains(&BindingId(b as u32))
-                    && ty.is_none_or(|t| may_hold_group(db, program, t))
-            });
-            let level = match given {
-                true => EscapeLevel::Scoped,
-                false => EscapeLevel::Local,
-            };
-            levels.insert(*handler, level);
-        }
-    }
-    levels
-}
-
 /// How many types `may_hold` looks at before it says yes: generic types may
 /// nest without end.
 const PARTS: usize = 256;
-
-/// Whether a value of a type may hold a task group, or a function that
-/// captures one.
-fn may_hold_group<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
-    let group = |t: Ty<'db>| matches!(t.kind(db), TyKind::Named(item, _) if item.module(db).path(db) == TASKS);
-    may_hold(db, program, ty, &group, &mut HashSet::new())
-}
 
 /// Whether giving up a value of a type may run a dispose handler (§13.3): of
 /// the value, of something in it, or of what a function in it captures. The

@@ -28,8 +28,9 @@
 //! task that waited longest computes it instead, or the next reader. When
 //! it trapped, the cell keeps the trap, and every read traps alike
 //! (§6.10). So it is when the task goes on elsewhere, after a trap that a
-//! handler took or in the next attempt of its transaction ([`left`]). A task that reads a value it is computing itself would wait
-//! forever: the read traps with `Cycle`, and so does the cell.
+//! handler took or in the next attempt of its transaction ([`left`]). A task
+//! that reads a value it is computing itself would wait forever: the read
+//! traps with `Cycle`, and so does the cell.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

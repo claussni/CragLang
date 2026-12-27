@@ -145,15 +145,7 @@ fn disposes(ctx: &TaskContext) -> bool {
 ///
 /// Called by the fiber itself, as `held_back`.
 pub(crate) fn due(ctx: &TaskContext) -> bool {
-    due_after_block(ctx) && cancelled(ctx)
-}
-
-/// Whether the task of `ctx` must stop once no `atomic` block or update
-/// closure holds its cancellation back.
-pub(crate) fn due_after_block(ctx: &TaskContext) -> bool {
-    ctx.cancel.load(Ordering::SeqCst) != 0
-        && !disposes(ctx)
-        && ctx.no_cancel.load(Ordering::Relaxed) == 0
+    ctx.no_cancel.load(Ordering::Relaxed) == 0 && cancelled(ctx)
 }
 
 /// Makes the suspending runtime function running for `ctx`, or the one the

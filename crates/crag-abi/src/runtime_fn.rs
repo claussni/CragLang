@@ -351,10 +351,9 @@ table! {
         /// `rt_ref_read(ctx, cell, out) -> version`.
         ///
         /// While the task runs a transaction, this and the other ref functions
-        /// act on its log as `TxRead` and `TxWrite` do: an update writes to the
-        /// log and commits, and a read that conflicts sets the conflict word
-        /// ([`TX_CONFLICT_OFFSET`]) and gives zero words (Implementation Plan
-        /// §11.7.14).
+        /// act on its log: an update writes to the log and commits, and a read
+        /// that conflicts sets the conflict word ([`TX_CONFLICT_OFFSET`]) and
+        /// gives zero words (Implementation Plan §11.7.14).
         ///
         /// Reads the ref cell at `cell` (see [`REF_CELL_SIZE`]): its value's
         /// two words to `out`, borrowed, and the version they belong to. The
@@ -367,12 +366,14 @@ table! {
         ///
         /// Ends an update begun by `RefRead`: [`REF_COMMITTED`] when the cell
         /// still holds `version`, else [`REF_CONFLICT`] and the update must
-        /// rerun. The value is laid out as the `ref_cell` of the list type
-        /// with index `list` says (`TypeDescriptor::List`). A committed value's references go to the cell; one
-        /// identical to the value read is not written and its references are
-        /// given up (Specification §9.3), and so are those of a value that
-        /// conflicted. Unpins the task. A cancellation that waited for the
-        /// update takes effect here, also before a rerun.
+        /// rerun. The value is laid out as the `ref_cell` of the list type with
+        /// index `list` says (`TypeDescriptor::List`), with [`REF_DISPOSES`]
+        /// added if values of the type may have dispose handlers to run. A
+        /// committed value's references go to the cell; one identical to the
+        /// value read is not written and its references are given up
+        /// (Specification §9.3), and so are those of a value that conflicted.
+        /// Unpins the task. A cancellation that waited for the update takes
+        /// effect here, also before a rerun.
         RefCommit = 42 => "rt_ref_commit",
 
         /// `rt_ref_done(ctx)`.
@@ -394,10 +395,9 @@ table! {
         /// an attempt of a transaction, an inner one takes a savepoint
         /// (Implementation Plan §11.7.7). Gives the number of blocks open, 1
         /// for the outermost. The transaction is a region where cancellation
-        /// waits, its reruns included. The task may suspend in it, to read a
-        /// lazy value that another computes and in a dispose handler, which is
-        /// no part of the transaction: ref functions and blocks in it act as if
-        /// there were none around.
+        /// waits. The task may suspend in it to read a lazy value that another
+        /// computes. No dispose or signal handler runs in it (Specification
+        /// §9.5): `Disposal` and `SignalNext` give none before its end.
         ///
         /// A ref cell made in the block is the attempt's own, as its version
         /// says ([`REF_VERSION_OFFSET`]), and the log leaves it out.
@@ -408,6 +408,8 @@ table! {
         /// Reads a ref cell in the block: [`TX_OK`] with the value's two words
         /// at `out`, borrowed, which is what the block wrote to it if it did,
         /// else [`TX_CONFLICT`], and the outermost block must rerun.
+        /// Generated code reads with `RefRead`; this and `TxWrite` are for the
+        /// tests of the runtime.
         TxRead = 46 => "rt_tx_read",
 
         /// `rt_tx_write(ctx, cell, list, w0, w1)`.
@@ -434,10 +436,9 @@ table! {
 
         /// `rt_tx_retry(ctx)`.
         ///
-        /// After a conflict, drops the attempt's reads and writes, backs off
-        /// and starts the outermost block's next attempt, after which the
-        /// block's code runs again from its start. A cancelled task whose block
-        /// had many attempts stops here instead: it has written nothing.
+        /// Backs off after `TxDiscard` and starts the outermost block's next
+        /// attempt, after which the block's code runs again from its start.
+        /// Discards the running attempt first if there is one.
         TxRetry = 50 => "rt_tx_retry",
 
         /// `rt_ref_apply(ctx, cell, op, ty, k, list) -> status`.
@@ -500,7 +501,7 @@ table! {
         /// Takes the next signal an outcome made deliverable: its list type,
         /// with its two words and its `info` at `out`, or [`SIGNAL_NONE`].
         /// The signal is borrowed until the next call, which gives it up.
-        /// Generated code calls it after `TxCommit`, `TxAbort`, `TxRetry`,
+        /// Generated code calls it after `TxCommit`, `TxAbort`, `TxDiscard`,
         /// `RefCommit` and `RefDone` until there is none, and delivers each.
         SignalNext = 57 => "rt_signal_next",
 
@@ -615,8 +616,9 @@ table! {
         /// has, shifted by 8, then the words of its parameter, zero or one.
         ///
         /// A task started before the block ends takes a reference of its own to
-        /// the environment and keeps it until it stops. So the environment is a
-        /// box on the heap, unless every such task ends before the block does.
+        /// the environment and keeps it until it stops, and in a transaction a
+        /// value dropped while the handler is active keeps it until the
+        /// transaction is over. So the environment is a box on the heap.
         SignalOn = 73 => "rt_signal_on",
 
         /// `rt_signal_find(ctx, index, out) -> found`.
@@ -975,6 +977,23 @@ table! {
         /// Takes the calling frame's notes about the box back, as it gives up
         /// or hands on the value.
         Outlived = 121 => "rt_outlived",
+
+        /// `rt_tx_discard(ctx)`.
+        ///
+        /// After a conflict, ends the attempt of the outermost block, which
+        /// has written nothing. Generated code then runs the dispose handlers of
+        /// what it dropped (Specification §9.5) and delivers its `retry`
+        /// signals, before `TxRetry` starts the next one. A cancellation that
+        /// waited for the attempt takes effect here.
+        TxDiscard = 122 => "rt_tx_discard",
+
+        /// `rt_ref_take(ctx, cell, list, out) -> version`.
+        ///
+        /// As `RefRead`, for a value that may have dispose handlers to run, laid
+        /// out as for `RefCommit`: the task takes references of its own until
+        /// the read or the transaction ends, so that a write that replaces the
+        /// value need not wait to give it up (Specification §13.3).
+        RefTake = 123 => "rt_ref_take",
     }
     /// The symbol the loader looks up.
     fn symbol -> &'static str;

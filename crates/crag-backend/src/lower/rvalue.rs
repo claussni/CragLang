@@ -421,7 +421,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// Emits a signal, `Intrinsic::SignalEmit` with its operand, or delivers
     /// those that an outcome made deliverable, `Intrinsic::SignalDrain`
     /// (§11.3). A trap in a signal handler, or a rerun, goes on to the
-    /// `handlers`.
+    /// `handlers`, as does the trap of a lazy value, `Intrinsic::LazyTrap`.
     pub(super) fn deliver(
         &mut self,
         op: Intrinsic<'db>,
@@ -472,11 +472,11 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Ok(())
             }
             (Intrinsic::SignalDrain, []) => {
-                // The outcome gave up what a ref held or what an attempt
-                // wrote, which goes at the drop (§13.3).
-                self.dispose();
                 let (head, take, done) = (self.new_block(), self.new_block(), self.new_block());
                 self.end(Term::Jump(head), Some(head));
+                // First what the block dropped (§9.5), up to the next signal of
+                // an inner block that failed meanwhile.
+                self.dispose();
                 let out = self.scratch();
                 let list = self.runtime(RuntimeFn::SignalNext, vec![out]);
                 let none = self.constant(SIGNAL_NONE as i64);
@@ -493,6 +493,38 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let info = self.load(out, 16);
                 self.run_handler(w0, info, handlers);
                 self.end(Term::Jump(head), Some(done));
+                Ok(())
+            }
+            (Intrinsic::LazyTrap, []) => {
+                let out = self.scratch();
+                let kind = self.load(out, 0);
+                let position = self.constant(NO_POSITION as i64);
+                let trap = |func| Inst::CallRuntime {
+                    func,
+                    args: vec![kind, position],
+                    dsts: Vec::new(),
+                };
+                // As the trap of a check goes to the handler around it, but
+                // for one that no handler takes.
+                if let Some(&(_, handler)) = handlers.iter().find(|h| h.0 == HandlerKind::Trap) {
+                    let raise = self.new_block();
+                    for other in AbiTrap::ALL.iter().filter(|k| !k.catchable()) {
+                        let other = self.constant(*other as i64);
+                        let is = self.cmp(Cond::Eq, kind, other);
+                        let next = self.new_block();
+                        self.end(
+                            Term::Branch {
+                                cond: is,
+                                then: raise,
+                                otherwise: next,
+                            },
+                            Some(next),
+                        );
+                    }
+                    self.push(trap(RuntimeFn::TrapCatch));
+                    self.end(Term::Jump(handler), Some(raise));
+                }
+                self.push(trap(RuntimeFn::Trap));
                 Ok(())
             }
             _ => Err("this operation of the runtime"),
@@ -675,6 +707,17 @@ impl<'a, 'db> Lower<'a, 'db> {
         let list = Ty::new(self.db, TyKind::Builtin(Builtin::List, vec![value]));
         self.describe(list)?;
         Ok(self.constant(self.index(list)))
+    }
+
+    /// As `cell_list`, for the values of a ref, marked as the ref functions
+    /// take it.
+    pub(super) fn ref_list(&mut self, value: Ty<'db>) -> Result<VReg, Unsupported> {
+        let list = self.cell_list(value)?;
+        if !may_dispose(self.db, self.program, value) {
+            return Ok(list);
+        }
+        let mark = self.constant(REF_DISPOSES as i64);
+        Ok(self.bin(LirBin::Or, list, mark))
     }
 
     /// The index of a type in the descriptor table, as the program the

@@ -230,8 +230,12 @@ pub struct Fiber {
     /// The caller it runs received code for (Plan §11.10.9).
     pub(crate) received: Option<Box<crate::transport::Waiter>>,
     /// Its transaction log, once it has run an `atomic` block (Plan
-    /// §11.7.7). A dispose handler in the block has one of its own.
+    /// §11.7.7).
     pub(crate) tx: Option<Box<TxLog>>,
+    /// What its reads of refs took references of, innermost last (`refs`).
+    pub(crate) taken: Vec<crate::refs::Taken>,
+    /// What the `atomic` block or update closure it runs dropped.
+    pub(crate) dropped: crate::dropped::Dropped,
     /// The `ext` locks it holds, the innermost last, and the one it waits
     /// for (Plan §11.7.9).
     pub(crate) ext: Vec<crate::ext::Held>,
@@ -322,6 +326,8 @@ impl Fiber {
             task: None,
             received: None,
             tx: None,
+            taken: Vec::new(),
+            dropped: Default::default(),
             ext: Vec::new(),
             signals: Default::default(),
             disposals: VecDeque::new(),
@@ -625,7 +631,7 @@ impl Worker {
                 crate::ext::stopped(&mut *fiber);
                 crate::lazy::stopped(&*ctx, (*fiber).trap.as_ref().map(|t| t.kind));
                 crate::signals::stopped(&mut *fiber, &mut (*worker).heap, &(*worker).types);
-                crate::epoch::unpin(&*ctx, &mut (*worker).heap);
+                crate::dropped::closed(&mut *fiber, &mut (*worker).heap, &(*worker).types);
             } else {
                 // It may go on on another worker.
                 (*fiber).disposals = (*worker).heap.take_disposals();

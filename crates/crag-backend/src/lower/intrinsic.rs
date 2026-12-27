@@ -55,22 +55,37 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Ok(vec![ptr])
             }
             (Intrinsic::RefRead, [cell]) => {
+                let cell_ty = self.operand_ty(cell, ty);
+                let value_ty = self.cell_value_ty(cell_ty)?;
                 let cell = self.cell_addr(cell)?;
                 let out = self.scratch();
+                if may_dispose(self.db, self.program, value_ty) {
+                    let list = self.ref_list(value_ty)?;
+                    return Ok(vec![
+                        self.runtime(RuntimeFn::RefTake, vec![cell, list, out]),
+                    ]);
+                }
                 Ok(vec![self.runtime(RuntimeFn::RefRead, vec![cell, out])])
             }
-            (Intrinsic::RefDone, _) => {
+            (Intrinsic::RefDone, args) => {
                 self.push(Inst::CallRuntime {
                     func: RuntimeFn::RefDone,
                     args: Vec::new(),
                     dsts: Vec::new(),
                 });
+                // The read may have had the last reference.
+                if let [cell] = args {
+                    let value_ty = self.cell_value_ty(self.operand_ty(cell, ty))?;
+                    if may_dispose(self.db, self.program, value_ty) {
+                        self.dispose();
+                    }
+                }
                 Ok(Vec::new())
             }
             (Intrinsic::RefCommit, [cell, version, value]) => {
                 let cell_ty = self.operand_ty(cell, ty);
                 let value_ty = self.cell_value_ty(cell_ty)?;
-                let list = self.cell_list(value_ty)?;
+                let list = self.ref_list(value_ty)?;
                 let cell = self.cell_addr(cell)?;
                 let version = word(&self.operand(version, int)?)?;
                 let words = self.ref_value(value, value_ty)?;
@@ -231,17 +246,6 @@ impl<'a, 'db> Lower<'a, 'db> {
                 self.push(Inst::CallRuntime {
                     func: RuntimeFn::LazySet,
                     args: vec![cell, w0, w1],
-                    dsts: Vec::new(),
-                });
-                Ok(Vec::new())
-            }
-            (Intrinsic::LazyTrap, []) => {
-                let out = self.scratch();
-                let kind = self.load(out, 0);
-                let position = self.constant(NO_POSITION as i64);
-                self.push(Inst::CallRuntime {
-                    func: RuntimeFn::Trap,
-                    args: vec![kind, position],
                     dsts: Vec::new(),
                 });
                 Ok(Vec::new())
@@ -1001,9 +1005,13 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Ok(self.runtime2(RuntimeFn::TrapCaughtText, vec![which]))
             }
             (Intrinsic::TxCommit, []) => Ok(vec![self.runtime(RuntimeFn::TxCommit, Vec::new())]),
-            (Intrinsic::TxAbort | Intrinsic::TxRetry | Intrinsic::TxThrow, []) => {
+            (
+                Intrinsic::TxAbort | Intrinsic::TxDiscard | Intrinsic::TxRetry | Intrinsic::TxThrow,
+                [],
+            ) => {
                 let func = match intrinsic {
                     Intrinsic::TxAbort => RuntimeFn::TxAbort,
+                    Intrinsic::TxDiscard => RuntimeFn::TxDiscard,
                     Intrinsic::TxRetry => RuntimeFn::TxRetry,
                     _ => RuntimeFn::TxThrow,
                 };
@@ -1069,7 +1077,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 )])
             }
             (Intrinsic::RefSwap, [cell, value]) => {
-                let list = self.cell_list(ty)?;
+                let list = self.ref_list(ty)?;
                 let cell = self.cell_addr(cell)?;
                 let words = self.ref_value(value, ty)?;
                 let [w0, w1] = self.pad(words);

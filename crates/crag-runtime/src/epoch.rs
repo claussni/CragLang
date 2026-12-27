@@ -37,6 +37,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crag_abi::REF_DISPOSES;
+
 use crate::fiber::TaskContext;
 use crate::heap::Heap;
 use crate::rc::{Types, release_value};
@@ -99,9 +101,16 @@ pub(crate) fn unpin(ctx: &TaskContext, heap: &mut Heap) {
 }
 
 /// Retires the cell's reference to a value of the elements of list type
-/// `list` that a write replaced.
-pub(crate) fn retire(heap: &mut Heap, types: &Arc<Types>, words: [u64; 2], list: u64) {
-    if types.ref_cell_of(list).counted.is_empty() {
+/// `list` that a write replaced. No read borrows one that may have dispose
+/// handlers to run (`refs`), so its goes at once.
+pub(crate) fn retire(heap: &mut Heap, types: &Arc<Types>, mut words: [u64; 2], list: u64) {
+    let element = types.ref_cell_of(list);
+    if element.counted.is_empty() {
+        return;
+    }
+    if list & REF_DISPOSES != 0 {
+        // SAFETY: the write took the cell's reference.
+        unsafe { release_value(heap, types, words.as_mut_ptr().cast(), element) };
         return;
     }
     let epoch = EPOCH.now.load(Ordering::SeqCst);

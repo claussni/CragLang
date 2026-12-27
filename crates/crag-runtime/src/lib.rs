@@ -55,6 +55,7 @@ mod collections;
 pub mod debug;
 mod deque;
 mod dispose;
+mod dropped;
 pub mod dur;
 mod env;
 mod epoch;
@@ -174,6 +175,8 @@ pub fn runtime_fn_addr(func: RuntimeFn) -> usize {
         RuntimeFn::TxWrite => stm::rt_tx_write as *const () as usize,
         RuntimeFn::TxCommit => stm::rt_tx_commit as *const () as usize,
         RuntimeFn::TxAbort => stm::rt_tx_abort as *const () as usize,
+        RuntimeFn::TxDiscard => stm::rt_tx_discard as *const () as usize,
+        RuntimeFn::RefTake => refs::rt_ref_take as *const () as usize,
         RuntimeFn::TxRetry => stm::rt_tx_retry as *const () as usize,
         RuntimeFn::RefApply => refs::rt_ref_apply as *const () as usize,
         RuntimeFn::ExtNew => ext::rt_ext_new as *const () as usize,
