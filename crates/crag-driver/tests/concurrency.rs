@@ -6347,3 +6347,34 @@ fn refs_that_are_gone_before_their_block_commits_leave_the_memory_alone() {
         wrong.join("\n")
     );
 }
+
+#[test]
+fn a_dispose_handlers_closure_that_uses_the_value_compiles_and_its_trap_ends_the_handler() {
+    // §6.4.1: "A closure may read captured `let` and `var` bindings", also the value
+    // a dispose handler was given. §13.3 rule 5 (ruling 46): "The code that dropped
+    // the value goes on as if the handler had ended". So both updates of `g` count,
+    // and its lock is free after the first.
+    let app = r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
+
+fn zero(s: Str) -> Int { s.byteCount() - s.byteCount() }
+
+fn loud(l: Loud) -> () {
+  ext e = 1
+  e.update { n -> n / zero(l.name) }
+  printLine("not reached")
+}
+
+fn main() {
+  ext g = 1
+  g.update { n ->
+    let l = Loud(name: "a")
+    n + l.name.byteCount()
+  }
+  g.update { n -> n + 1 }
+  printLine("g {g.use()}")
+}
+"#;
+    in_children("handlers-closure", app, &ALL_MODES, |out, run| {
+        assert_eq!(out, "g 3\n", "{run}");
+    });
+}
