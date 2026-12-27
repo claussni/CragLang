@@ -1776,3 +1776,12 @@ Format:
 - Alternatives: E0505 (rejected: it is about the derived function used as a
   value); E0502 (rejected: the interpolation has no bound of its own).
 - By: test-author, 2026-12-27
+
+## 2026-12-27: Known gap: direct calls of the prelude's forms on an unbounded parameter (§4.2)
+- Context: tests for ruling 50. `x.show()`, `x == x`, `x < x`, `x.hash()`,
+  `xs.sort()` and passing `x: T` on to `T: Show` are accepted without a
+  bound, since the prelude's functions take any `T`. So they open an
+  `opaque` type as interpolation did.
+- Decision: §4.2 settles that they are errors. A task of its own, after
+  steps 1, 2 and 2a of the plan `resource-declaration`.
+- By: the session, from the text of §4.2
