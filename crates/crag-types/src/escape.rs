@@ -39,8 +39,8 @@ use crag_hir::{
 };
 
 use crate::def::{TypeDefKind, place_positional, signature, type_def, type_header, type_parent};
-use crate::dispose_handler;
 use crate::generic::mentions;
+use crate::handler::has_dispose_handler;
 use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{Callee, ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -214,12 +214,18 @@ impl<'a, 'db> EscapeWalker<'a, 'db> {
     /// errors of its bindings-only values.
     pub fn walk_body(mut self) -> Walked<'db> {
         // Defaults are code of their own, whose values go to the callee or
-        // into the record.
+        // into the record, and so are a type's conditions and the closures
+        // that handle its lifecycle.
+        let decl = self.body.type_decl.iter();
+        let conditions = decl.clone().flat_map(|d| &d.conditions).map(|c| c.value);
+        let handlers = decl.flat_map(|d| &d.handlers).map(|h| h.handler);
         let roots: Vec<ExprId> = self
             .body
             .root
             .into_iter()
             .chain(self.body.defaults())
+            .chain(conditions)
+            .chain(handlers)
             .collect();
         if roots.is_empty() {
             return Walked {
@@ -876,7 +882,7 @@ fn may_hold_group<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
 pub fn may_dispose<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
     let disposes = |t: Ty<'db>| match t.kind(db) {
         TyKind::Builtin(b, _) => matches!(b, Builtin::RuntimeStream | Builtin::RuntimeHub),
-        TyKind::Named(..) => dispose_handler(db, program, t).is_some(),
+        TyKind::Named(..) => has_dispose_handler(db, program, t),
         _ => false,
     };
     may_hold(db, program, ty, &disposes, &mut HashSet::new())

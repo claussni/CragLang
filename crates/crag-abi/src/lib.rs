@@ -123,6 +123,12 @@ pub const FUEL_OFFSET: i32 = 32;
 /// inside an `atomic` block, else by `TxThrow`. `TxRetry` clears it.
 pub const TX_CONFLICT_OFFSET: i32 = 40;
 
+/// Offset of the version word of new ref cells in the task context, which
+/// generated code gives a cell it makes (see `REF_CELL_SIZE`): zero, or in an
+/// `atomic` block a mark that tells the runtime that the cell is the
+/// attempt's own (Specification §9.5.1).
+pub const REF_VERSION_OFFSET: i32 = 48;
+
 /// The value the runtime stores in `stack_limit` to force the next check into
 /// the runtime (Plan §11.3.4). The check compares unsigned, so no stack
 /// pointer passes it.

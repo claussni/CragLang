@@ -1883,3 +1883,44 @@ Format:
   forms (§4.2), after steps 1, 2 and 2a of `resource-declaration`.
 - By: maintainer, 2026-12-27 (recorded by the session; §18.2, §19.11 of the
   live specification, revision 1221)
+
+## 2026-12-27: Refs and dispose handlers in a transaction (resource-declaration, step 1, round 7)
+- Context: §6.10, §8.3.1, §9.1, §9.2, §9.5.1, §10.4, §13.1, §13.3; Plan §11.7.7.
+  The transaction log named refs whose scope had ended, and counted the refs
+  of dispose handlers as part of the attempt.
+- Decisions:
+  1. A ref made in a block needs no log. No other task can have it (§9.2),
+     so nothing about it can conflict, and it is gone or made again when the
+     attempt is. Generated code stamps its cell with the block it was made in
+     (`REF_VERSION_OFFSET`, protocol 41); reads and writes go to the cell, and
+     what a write replaces is disposed of at that write, as outside a block.
+     Only an inner block that fails must undo what it wrote to the refs of
+     the blocks around it. For that the log keeps the old value and the cell.
+  2. A dispose handler is no part of the transaction it runs in. It gets
+     only a value, and a value holds no ref (§9.2), so every ref it reaches is
+     its own; and it runs once for each value, whatever becomes of the attempt
+     (§13.3). So the transaction is set aside while it runs: its refs change
+     at once, for its tasks too, and a block in it conflicts, reruns and
+     commits on its own. Its signals stay with the block around (§9.5.1).
+  3. One rule says whether a cancellation waits (`cancel::held_back`), for
+     checks and waits alike. Only the task's own fiber can know, so a wait
+     records the answer for the threads that cancel. A group waited for in an
+     `ext` closure is then not cancelled before the closure ends either.
+  4. On a conflict, locks and counted regions go where it is found, before
+     dispose handlers run, as after a trap.
+  5. A lazy value whose computation a taken trap or a rerun left is given up
+     there (`lazy::left`), not only when the task ends: after a trap it keeps
+     the trap, after a rerun it is computed anew. Before, the next read by
+     the same task reported a value that needs itself.
+  6. What an outcome of an update or a commit gave up is disposed of right
+     after it, before the held signals are delivered.
+  7. Whether a type has a dispose or codec handler is read off its `on`
+     clauses while bodies are inferred. `type_handlers` needs the handler's
+     inferred result, which made a cycle.
+- Alternatives: 1: the log keeps the cells alive (rejected: their values
+  would be disposed of at the commit, not at the end of the scope), or
+  forgets a ref when its scope ends (rejected: every end of a ref would call
+  the runtime); 2: marking a handler's refs as its own in the shared log
+  (rejected: its tasks have logs of their own, and its blocks need their
+  own reruns).
+- By: implementer, 2026-12-27

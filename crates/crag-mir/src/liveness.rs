@@ -26,7 +26,8 @@
 //! on the edges into blocks that no longer need it. A part read out of a
 //! value is borrowed from it and gets a reference of its own when it lives
 //! on. A closure whose environment is on the side stack borrows what it
-//! captured, so a use of it, or of a copy of it, uses those locals too.
+//! captured, so a use of it, of a copy of it, or of a lazy value that it
+//! computes, uses those locals too.
 //! A call borrows the arguments of the parameters its callee borrows
 //! (Implementation Plan §11.10.1), and a borrowed parameter is not counted.
 //!
@@ -63,7 +64,7 @@ pub struct Liveness<'db> {
     /// needs. A call's result is not among them.
     pub live_out: Vec<LocalSet>,
     /// The locals each local's value borrows: the captures of a closure on
-    /// the side stack, for it and its copies.
+    /// the side stack, for it, its copies and the lazy value it computes.
     pub holds: Vec<LocalSet>,
     /// The function values of the signal handlers registered at the end of
     /// each block.
@@ -94,6 +95,14 @@ pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
                             if let Operand::Local(l) = c {
                                 add.insert(*l);
                                 add.extend(holds[l.index()].iter().copied());
+                            }
+                        }
+                    }
+                    // A lazy value keeps the closure that computes it.
+                    Rvalue::Intrinsic(Intrinsic::LazyNew | Intrinsic::LazyCode, args) => {
+                        for o in args {
+                            if let Operand::Local(src) = o {
+                                add.extend(holds[src.index()].iter().copied());
                             }
                         }
                     }

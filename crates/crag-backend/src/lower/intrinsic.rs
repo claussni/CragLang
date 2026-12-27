@@ -36,10 +36,12 @@ impl<'a, 'db> Lower<'a, 'db> {
                 self.describe(ty)?;
                 let words = self.ref_value(value, value_ty)?;
                 let ptr = self.alloc(HEADER_SIZE + REF_CELL_SIZE as u32, self.index(ty));
-                let zero = self.constant(0);
+                let ctx = self.reg();
+                self.push(Inst::Context { dst: ctx });
+                let version = self.load(ctx, REF_VERSION_OFFSET);
                 let header = HEADER_SIZE as i32;
                 self.push(Inst::Store {
-                    src: zero,
+                    src: version,
                     addr: ptr,
                     offset: header,
                 });

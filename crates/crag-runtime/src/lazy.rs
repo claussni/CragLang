@@ -27,7 +27,8 @@
 //! When it was cancelled, the computation is not the value's fault: the
 //! task that waited longest computes it instead, or the next reader. When
 //! it trapped, the cell keeps the trap, and every read traps alike
-//! (§6.10). A task that reads a value it is computing itself would wait
+//! (§6.10). So it is when the task goes on elsewhere, after a trap that a
+//! handler took or in the next attempt of its transaction ([`left`]). A task that reads a value it is computing itself would wait
 //! forever: the read traps with `Cycle`, and so does the cell.
 
 use std::collections::VecDeque;
@@ -40,6 +41,7 @@ use crate::fiber::TaskContext;
 use crate::heap::Heap;
 use crate::rc::{Types, release_value, retain_value};
 use crate::sched::{FiberRef, WaitReason, scheduler_of, suspend, wake};
+use crate::signals::call_depth;
 use crate::system::worker_of;
 
 /// A lazy cell.
@@ -75,7 +77,12 @@ struct Waiter {
     /// Where the value, or the kind of the trap, goes.
     out: *mut u64,
     token: u64,
+    depth: usize,
 }
+
+/// A lazy value that a task computes, and how far below the top of its stack
+/// the read lies that computes it.
+pub(crate) type Computing = (Arc<LazyCell>, usize);
 
 impl LazyCell {
     /// Writes the value, with references of its own, where a read asked
@@ -110,7 +117,8 @@ impl LazyCell {
             state.phase = Phase::Unstarted;
             if let Some(next) = state.waiters.pop_front() {
                 state.phase = Phase::Running(next.ctx.clone());
-                next.ctx.lazy.lock().unwrap().push(self.clone());
+                let computing = (self.clone(), next.depth);
+                next.ctx.lazy.lock().unwrap().push(computing);
                 wakes.push((next.fiber, LAZY_RUN));
             }
         } else {
@@ -132,7 +140,20 @@ impl LazyCell {
 /// stopped with a trap of `kind`, or finished without storing them.
 pub(crate) fn stopped(ctx: &TaskContext, kind: Option<TrapKind>) {
     let cells = std::mem::take(&mut *ctx.lazy.lock().unwrap());
-    for cell in cells {
+    for (cell, _) in cells {
+        cell.abandon(ctx, kind.unwrap_or(TrapKind::Cancelled));
+    }
+}
+
+/// Leaves the values computed by reads at `depth` or deeper on the stack of
+/// `ctx`'s task, whose code a trap of `kind` left, or a transaction's rerun:
+/// that is not the value's fault either.
+pub(crate) fn left(ctx: &TaskContext, depth: usize, kind: Option<TrapKind>) {
+    loop {
+        let last = ctx.lazy.lock().unwrap().pop_if(|(_, at)| *at >= depth);
+        let Some((cell, _)) = last else {
+            return;
+        };
         cell.abandon(ctx, kind.unwrap_or(TrapKind::Cancelled));
     }
 }
@@ -181,6 +202,8 @@ suspending_fn!(
         if stop_if_due(ctx) {
             return 0;
         }
+        // SAFETY: a worker runs the fiber.
+        let depth = unsafe { call_depth(ctx) };
         let mut state = cell.state.lock().unwrap();
         match &state.phase {
             Phase::Done(words) => {
@@ -201,7 +224,7 @@ suspending_fn!(
                 };
                 state.phase = Phase::Running(me);
                 drop(state);
-                ctx.lazy.lock().unwrap().push(cell);
+                ctx.lazy.lock().unwrap().push((cell, depth));
                 return LAZY_RUN;
             }
             Phase::Running(runner) if std::ptr::eq(&**runner, ctx) => {
@@ -231,6 +254,7 @@ suspending_fn!(
             ctx: me,
             out,
             token,
+            depth,
         });
         drop(state);
         wait_for(ctx, Waiting::Lazy { cell, token });
@@ -251,7 +275,7 @@ system_stack_fn!(
         ctx.lazy
             .lock()
             .unwrap()
-            .retain(|c| !std::ptr::eq(&**c, cell));
+            .retain(|(c, _)| !std::ptr::eq(&**c, cell));
         let words = [w0, w1];
         let mut state = cell.state.lock().unwrap();
         state.phase = Phase::Done(words);

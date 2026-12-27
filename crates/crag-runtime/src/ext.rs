@@ -110,6 +110,14 @@ unsafe fn fiber_of<'a>(ctx: &TaskContext) -> &'a mut Fiber {
     unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) }
 }
 
+/// Whether the fiber is in an access closure, for whose end a cancellation
+/// waits. Its region counts from the closure on, not while the fiber waits for
+/// the lock.
+pub(crate) fn in_closure(fiber: &Fiber) -> bool {
+    let regions = fiber.ctx.no_cancel.load(Ordering::Relaxed);
+    fiber.ext.first().is_some_and(|held| held.2 < regions)
+}
+
 /// Gives up the locks a task held or waited for when it stopped.
 pub(crate) fn stopped(fiber: &mut Fiber) {
     unwind(fiber, 0);
