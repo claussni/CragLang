@@ -24,14 +24,18 @@ mod common;
 
 use common::{BOXES, INTS, Image, r, types};
 use crag_abi::{
-    REF_COMMITTED, REF_CONFLICT, RuntimeFn, SIGNAL_FAIL, SIGNAL_NONE, SIGNAL_OK, SIGNAL_PLAIN,
-    SIGNAL_RETRY, TrapKind,
+    REF_COMMITTED, REF_CONFLICT, RuntimeFn, SIGNAL_FAIL, SIGNAL_OK, SIGNAL_PLAIN, SIGNAL_RETRY,
+    TrapKind,
 };
 use crag_codegen::{Block, Inst, LirFunction, Term, VReg};
 use crag_runtime::{FiberConfig, FiberState, Worker};
 
 /// The signals a script can take at its end.
 const MOST: usize = 8;
+
+/// Stands for the code that delivers a signal. The scripts take what it would
+/// get and don't call it.
+const CODE: u64 = 0xC0DE;
 
 /// A step of a script, which runs on one fiber.
 #[derive(Clone, Copy)]
@@ -51,8 +55,8 @@ enum Step {
     Trap,
 }
 
-/// Registers: the ref cell, room for a read, the signals' words and
-/// their list types; then the script's own.
+/// Registers: the ref cell, room for a read, the signals' words and the
+/// code that takes them; then the script's own.
 struct Builder {
     insts: Vec<Inst>,
     next: u32,
@@ -80,11 +84,12 @@ impl Builder {
     }
 }
 
-/// `script(cell, scratch, out, lists) = status`: runs the steps, then takes
-/// up to [`MOST`] signals, three words each to `out` and their list types to
-/// `lists`. The status is that of the last ref commit.
+/// `script(cell, scratch, words, codes) = status`: runs the steps, then takes
+/// up to [`MOST`] signals, the word each delivers to `words` and the code that
+/// takes it, or zero for none, to `codes`. The status is that of the last ref
+/// commit.
 fn script(steps: &[Step]) -> LirFunction {
-    let (cell, scratch, out, lists) = (r(0), r(1), r(2), r(3));
+    let (cell, scratch, words, codes) = (r(0), r(1), r(2), r(3));
     let mut b = Builder {
         insts: Vec::new(),
         next: 6,
@@ -105,14 +110,17 @@ fn script(steps: &[Step]) -> LirFunction {
                 b.call(RuntimeFn::TxCommit, vec![], vec![s]);
             }
             Step::Abort => b.call(RuntimeFn::TxAbort, vec![], vec![]),
-            Step::Retry => b.call(RuntimeFn::TxRetry, vec![], vec![]),
+            Step::Retry => {
+                b.call(RuntimeFn::TxDiscard, vec![], vec![]);
+                b.call(RuntimeFn::TxRetry, vec![], vec![]);
+            }
             Step::Emit(qualifier, list, w0) => {
                 let args = vec![
                     b.konst(qualifier),
                     b.konst(list),
                     b.konst(w0),
                     b.konst(0),
-                    b.konst(0),
+                    b.konst(CODE),
                 ];
                 let held = b.reg();
                 b.call(RuntimeFn::SignalEmit, args, vec![held]);
@@ -144,19 +152,15 @@ fn script(steps: &[Step]) -> LirFunction {
     // A script that traps takes nothing.
     let takes = if term.is_some() { 0 } else { MOST };
     for i in 0..takes {
-        let (offset, at, list) = (b.konst(24 * i as u64), b.reg(), b.reg());
-        b.insts.push(Inst::Bin {
-            op: crag_codegen::BinOp::Add,
-            dst: at,
-            a: out,
-            b: offset,
-        });
-        b.call(RuntimeFn::SignalNext, vec![at], vec![list]);
-        b.insts.push(Inst::Store {
-            src: list,
-            addr: lists,
-            offset: 8 * i as i32,
-        });
+        let (word, code) = (b.reg(), b.reg());
+        b.call(RuntimeFn::Drain, vec![], vec![word, code]);
+        for (src, addr) in [(word, words), (code, codes)] {
+            b.insts.push(Inst::Store {
+                src,
+                addr,
+                offset: 8 * i as i32,
+            });
+        }
     }
     LirFunction {
         params: 4,
@@ -188,23 +192,24 @@ fn run_script(steps: &[Step]) -> Run {
     worker.set_types(types());
     let cell = Box::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let mut scratch = [0u64; 2];
-    let mut out = [0u64; 3 * MOST];
-    let mut lists = [SIGNAL_NONE; MOST];
+    let mut words = [0u64; MOST];
+    let mut codes = [0u64; MOST];
     let args = [
         std::ptr::from_ref(&*cell) as u64,
         scratch.as_mut_ptr() as u64,
-        out.as_mut_ptr() as u64,
-        lists.as_mut_ptr() as u64,
+        words.as_mut_ptr() as u64,
+        codes.as_mut_ptr() as u64,
     ];
     let mut fiber = image.fiber_returning(0, &args, 1, FiberConfig::default());
     let state = worker.resume(&mut fiber);
     let status = fiber.results().map_or(u64::MAX, |r| r[0]);
-    let taken = lists
-        .iter()
-        .take_while(|&&list| list != SIGNAL_NONE)
-        .enumerate()
-        .map(|(i, _)| out[3 * i])
+    let taken: Vec<u64> = words
+        .into_iter()
+        .zip(codes)
+        .take_while(|&(_, code)| code != 0)
+        .map(|(word, _)| word)
         .collect();
+    assert!(codes[..taken.len()].iter().all(|&code| code == CODE));
     Run {
         state,
         status,
@@ -364,9 +369,9 @@ fn signals_not_delivered_are_given_up() {
     ];
     let got = run_script(&steps);
     assert_eq!(got.taken.len(), 1);
-    // The delivered one was lent until the next take; the others were
-    // given up.
-    assert_eq!(x.count(), 1_000);
+    // The code that delivers a signal takes its reference, which the script
+    // keeps; the others were given up.
+    assert_eq!(x.count(), 1_001);
 }
 
 #[test]
