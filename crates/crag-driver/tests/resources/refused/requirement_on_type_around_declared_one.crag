@@ -1,7 +1,8 @@
-// §23.2 rule 3: "Its module defines every function of its forms". Rule 2: "A
-// type fits it only by naming it with `is`". The `qa` of `Box` asks for `Q` of
-// `Jar[Box[T]]`. `Box` names `P`, so there is a `Jar` of every `Box`, and `Jar`
-// names `Q`. So this `qa` takes every `Box`.
+// Ruling 42: "a requirement names a type parameter of the declaration, never a
+// specific type." The `qa` of `Box` asks for `Q` of `Jar[Box[T]]`, which is built
+// from a parameter and is none. The rest holds: `Box` names `P`, so there is a
+// `Jar` of every `Box`, and its module defines `qa` for `Box` (§23.2 rule 3), so
+// no function is missing at the type. [E0525]
 form P[T] {
   consume endP(t: T) -> ()
   pa(t: T) -> Int
