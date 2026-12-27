@@ -247,12 +247,12 @@ mod qualifier {
 }
 
 /// The state of the frame where a region starts that a trap may leave, which
-/// its landing goes back to: the side stack, the signal handlers and the
-/// `atomic` blocks.
+/// its landing goes back to: the side stack, the signal handlers and
+/// the regions where cancellation waits.
 struct Marks<'db> {
     side: [Operand<'db>; 2],
     signals: Operand<'db>,
-    blocks: Operand<'db>,
+    regions: Operand<'db>,
 }
 
 /// An `atomic` block being built (Plan §11.7.14).

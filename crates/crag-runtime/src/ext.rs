@@ -20,12 +20,14 @@
 //! The value stays where generated code keeps it, which only the holder
 //! of the lock touches; the runtime keeps the lock. A fiber that finds it
 //! held suspends instead of blocking its thread, and unlocking hands it to
-//! the fiber that waited longest. Locks never nest (§9.6), so a fiber
-//! holds or waits for at most one, which it records: a task that stops
-//! while it holds the lock gives it up, and one cancelled while it waits
-//! leaves the queue.
+//! the fiber that waited longest. Access closures never nest (§9.6), but a
+//! dispose handler that runs in one may take another lock, so a fiber
+//! records those it holds or waits for, innermost last. A task that stops
+//! gives them up, a trap those taken since the block of its handler began,
+//! and a task cancelled while it waits leaves the queue.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use crag_abi::TrapKind;
@@ -48,8 +50,9 @@ struct State {
     next_token: u64,
 }
 
-/// What a fiber holds or waits for: the lock and the token of its call.
-pub(crate) type Held = (Arc<ExtLock>, u64);
+/// What a fiber holds or waits for: the lock, the token of its call, and
+/// how many regions `no_cancel` counted then.
+pub(crate) type Held = (Arc<ExtLock>, u64, usize);
 
 impl ExtLock {
     /// Gives the lock to the next waiter, or frees it: the fiber to wake.
@@ -104,12 +107,18 @@ unsafe fn share(ext: *const ExtLock) -> Arc<ExtLock> {
 /// Called by the body of a runtime function for the fiber of `ctx`.
 unsafe fn fiber_of<'a>(ctx: &TaskContext) -> &'a mut Fiber {
     // SAFETY: as the caller promises.
-    unsafe { &mut *ctx.fiber.load(std::sync::atomic::Ordering::Relaxed) }
+    unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) }
 }
 
-/// Gives up the lock a task held or waited for when it stopped.
+/// Gives up the locks a task held or waited for when it stopped.
 pub(crate) fn stopped(fiber: &mut Fiber) {
-    if let Some((lock, token)) = fiber.ext.take() {
+    unwind(fiber, 0);
+}
+
+/// Gives up the locks taken in regions past the first `count` that
+/// `no_cancel` counts, the innermost first.
+pub(crate) fn unwind(fiber: &mut Fiber, count: usize) {
+    while let Some((lock, token, _)) = fiber.ext.pop_if(|held| held.2 >= count) {
         lock.leave(token);
     }
 }
@@ -138,13 +147,14 @@ suspending_fn!(
         if stop_if_due(ctx) {
             return;
         }
+        let region = ctx.no_cancel.load(Ordering::Relaxed);
         let mut state = lock.state.lock().unwrap();
         let token = state.next_token;
         state.next_token += 1;
         if state.holder.is_none() {
             state.holder = Some(token);
             drop(state);
-            fiber.ext = Some((lock, token));
+            fiber.ext.push((lock, token, region));
             return;
         }
         // SAFETY: as the caller promises.
@@ -153,7 +163,7 @@ suspending_fn!(
             return;
         }
         // The hold the wake gives is the fiber's from the hand-over on.
-        fiber.ext = Some((lock.clone(), token));
+        fiber.ext.push((lock.clone(), token, region));
         // SAFETY: as the caller promises.
         let waiter = unsafe { suspend(ctx, WaitReason::Ext) };
         state.waiters.push_back((waiter, token));
@@ -171,8 +181,8 @@ system_stack_fn!(
     fn rt_ext_unlock(ctx: *const TaskContext, _ext: *const ExtLock) {
         // SAFETY: as the caller promises.
         let fiber = unsafe { fiber_of(&*ctx) };
-        match fiber.ext.take() {
-            Some((lock, token)) => lock.leave(token),
+        match fiber.ext.pop() {
+            Some((lock, token, _)) => lock.leave(token),
             None => crate::die("unlocked an ext that was not locked"),
         }
     }

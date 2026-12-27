@@ -50,14 +50,14 @@ system_stack_fn!(
     /// # Safety
     ///
     /// Generated code has just taken the box's count to zero.
-    fn rt_release_deferred(ctx: *const TaskContext, ptr: *mut u8) {
+    fn rt_release_deferred(ctx: *const TaskContext, ptr: *mut u8) -> u64 {
         // SAFETY: as the caller promises.
         unsafe {
             let (heap, types) = worker_of(ctx);
             let Some(shared) = scheduler_of(&*ctx) else {
                 // No one to hand the rest to.
                 release_box(heap, types, ptr);
-                return;
+                return heap.disposals() as u64;
             };
             let mut pending = start_chain(ptr);
             free_chain(heap, types, &mut pending, BUDGET, &mut |heap, ptr| {
@@ -66,6 +66,7 @@ system_stack_fn!(
             if !pending.is_null() {
                 shared.queue_teardown(pending);
             }
+            heap.disposals() as u64
         }
     }
 );

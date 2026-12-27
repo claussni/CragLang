@@ -64,12 +64,13 @@ table! {
         /// type index in its header (Implementation Plan §11.4.11).
         Alloc = 3 => "rt_alloc",
 
-        /// `rt_release(ctx: *mut TaskContext, ptr: *mut u8)`.
+        /// `rt_release(ctx: *mut TaskContext, ptr: *mut u8) -> queued`.
         ///
         /// Called when the inline decrement has taken a box's count from one to
         /// zero: releases the box's fields, using its type's descriptor, and
         /// frees it, and so on for every field whose count reaches zero
         /// (Implementation Plan §11.4.12). Retaining is inline code only.
+        /// Gives how many boxes wait for `Disposal` then.
         Release = 4 => "rt_release",
 
         /// `rt_list_push(ctx, list, w0, w1) -> list`.
@@ -145,7 +146,7 @@ table! {
         /// §11.6.11). Freeing a box of a type with a handler does not free it:
         /// the runtime gives it a count of one again and queues it, since it
         /// never runs Crag code itself. Generated code calls this after every
-        /// release that may free boxes, and calls each `code(ctx, ptr)`, which
+        /// release that left boxes in the queue, and calls each `code(ctx, ptr)`, which
         /// takes the reference. The runtime clears the box's word of the code
         /// first, so the next time its count reaches zero it is freed.
         ///
@@ -257,9 +258,11 @@ table! {
 
         /// `rt_enter_no_cancel(ctx)`.
         ///
-        /// Opens a region where cancellation waits (Specification §10.4):
-        /// atomic blocks, update and `ext` closures, foreign calls, drop and
-        /// dispose handlers. Regions nest.
+        /// Opens a region where cancellation waits (Specification §10.4), as
+        /// an `ext` closure is one. Regions nest. `atomic` blocks and update
+        /// closures are such regions from `TxBegin` or `RefRead` to their end,
+        /// dispose handlers from `Disposal` to theirs, and a foreign call has no
+        /// check that a cancellation could stop it at.
         EnterNoCancel = 27 => "rt_enter_no_cancel",
 
         /// `rt_exit_no_cancel(ctx)`.
@@ -368,13 +371,15 @@ table! {
         /// with index `list` says (`TypeDescriptor::List`). A committed value's references go to the cell; one
         /// identical to the value read is not written and its references are
         /// given up (Specification §9.3), and so are those of a value that
-        /// conflicted. Unpins the task.
+        /// conflicted. Unpins the task. A cancellation that waited for the
+        /// update takes effect here, also before a rerun.
         RefCommit = 42 => "rt_ref_commit",
 
         /// `rt_ref_done(ctx)`.
         ///
         /// Ends a read that writes nothing, as `use` or an update whose closure
-        /// gave an error: unpins the task.
+        /// gave an error: unpins the task. A cancellation that waited takes
+        /// effect here.
         RefDone = 43 => "rt_ref_done",
 
         /// `rt_ref_swap(ctx, cell, list, w0, w1) -> (w0, w1)`.
@@ -388,8 +393,9 @@ table! {
         /// Opens an `atomic` block (Specification §9.5): the outermost starts
         /// an attempt of a transaction, an inner one takes a savepoint
         /// (Implementation Plan §11.7.7). Gives the number of blocks open, 1
-        /// for the outermost. The block is a region where cancellation waits,
-        /// and nothing in it may suspend.
+        /// for the outermost. The transaction is a region where cancellation
+        /// waits, its reruns included, and nothing in it may suspend but a
+        /// dispose handler.
         TxBegin = 45 => "rt_tx_begin",
 
         /// `rt_tx_read(ctx, cell, out) -> status`.
@@ -410,13 +416,15 @@ table! {
         ///
         /// Closes the block: an inner one keeps its writes for the outermost,
         /// which writes them all at once, [`TX_OK`], or [`TX_CONFLICT`] and it
-        /// must rerun.
+        /// must rerun. A cancellation that waited for the transaction takes
+        /// effect here once it has written.
         TxCommit = 48 => "rt_tx_commit",
 
         /// `rt_tx_abort(ctx)`.
         ///
         /// Closes a block whose value is an error: its writes are dropped, and
-        /// those of the blocks around it stay (Specification §9.5.1).
+        /// those of the blocks around it stay (Specification §9.5.1). A
+        /// cancellation that waited for the transaction takes effect here.
         TxAbort = 49 => "rt_tx_abort",
 
         /// `rt_tx_retry(ctx)`.
@@ -516,7 +524,7 @@ table! {
         /// Frees the cell, which no task reads any more, with its value.
         LazyFree = 61 => "rt_lazy_free",
 
-        /// `rt_release_deferred(ctx, ptr)`.
+        /// `rt_release_deferred(ctx, ptr) -> queued`.
         ///
         /// As `Release`, for a box of a type that is not `Immediate`
         /// (Specification §13.3): frees a bounded part of the structure and
@@ -839,16 +847,19 @@ table! {
         /// the error `!!` met.
         TrapCaughtText = 108 => "rt_trap_caught_text",
 
-        /// `rt_tx_depth(ctx) -> depth`.
+        /// `rt_regions(ctx) -> mark`.
         ///
-        /// How many `atomic` blocks the task is in.
-        TxDepth = 109 => "rt_tx_depth",
+        /// The regions the task is in where cancellation waits, for
+        /// `LeaveRegions`: `atomic` blocks, update and `ext` closures, and
+        /// those of `EnterNoCancel`.
+        Regions = 109 => "rt_regions",
 
-        /// `rt_tx_unwind(ctx, depth)`.
+        /// `rt_leave_regions(ctx, mark)`.
         ///
-        /// Abandons the transactions begun inside `depth`, as a trap leaves
-        /// them for a handler outside (Specification §8.3.1).
-        TxUnwind = 110 => "rt_tx_unwind",
+        /// Leaves the regions entered since `Regions` gave the mark, as a trap
+        /// does for a handler outside (Specification §8.3.1): transactions
+        /// abort, updates write nothing and locks are given up.
+        LeaveRegions = 110 => "rt_leave_regions",
 
         /// `rt_c_call(ctx, library, func, desc, buf) -> (result, class)`.
         ///

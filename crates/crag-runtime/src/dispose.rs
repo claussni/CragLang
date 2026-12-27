@@ -42,7 +42,7 @@ use std::sync::atomic::Ordering;
 
 use crag_abi::Frame;
 
-use crate::cancel::stop_if_due;
+use crate::cancel::{leave_regions, regions, stop_if_due};
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::leave::{Floor, Step, join, step};
@@ -66,16 +66,16 @@ pub(crate) struct Disposing {
     /// The trap a handler of the code around took last, which one that the
     /// dispose handler takes, or that ends it, must not replace.
     caught: (u64, u64, usize, Vec<Frame>),
-    /// The `atomic` blocks and the regions where cancellation waits that
-    /// the fiber was in.
-    blocks: u64,
-    no_cancel: usize,
+    /// The regions where cancellation waits that the fiber was in
+    /// (`cancel::regions`).
+    regions: u64,
 }
 
 /// Records that the handler of a box just taken from the queue runs, for
 /// the call at `depth`.
 pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
     let floor = Floor::now(fiber);
+    let regions = regions(fiber);
     let ctx = &fiber.ctx;
     ctx.disposes.fetch_add(1, Ordering::SeqCst);
     fiber.disposing.push(Disposing {
@@ -93,8 +93,7 @@ pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
             ctx.caught_ret.load(Ordering::Relaxed),
             std::mem::take(&mut fiber.caught_stack),
         ),
-        blocks: crate::stm::blocks(fiber),
-        no_cancel: ctx.no_cancel.load(Ordering::Relaxed),
+        regions,
     });
 }
 
@@ -139,16 +138,11 @@ pub(crate) unsafe fn ended(fiber: *mut Fiber) {
     // SAFETY: as the caller promises. The reference ends before the
     // transaction's code uses the fiber.
     unsafe {
-        let Some((blocks, no_cancel)) = (*fiber)
-            .disposing
-            .last()
-            .map(|done| (done.blocks, done.no_cancel))
-        else {
+        let Some(regions) = (*fiber).disposing.last().map(|done| done.regions) else {
             crate::die("a dispose handler ended that did not run");
         };
         let ctx = std::sync::Arc::as_ptr(&(*fiber).ctx);
-        (*ctx).no_cancel.store(no_cancel, Ordering::Relaxed);
-        crate::stm::unwind(ctx, blocks);
+        leave_regions(ctx, regions);
     }
 }
 

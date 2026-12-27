@@ -404,7 +404,8 @@ impl<'a, 'db> Lower<'a, 'db> {
 
     /// What the delivery of a signal of type `ty` needs to know of it, in
     /// static data (see `crag_abi::RuntimeFn::SignalEmit`): its type index,
-    /// whether its box's header has the index instead, and its name.
+    /// whether its box's header has the index instead, and the shapes that
+    /// its automatic `Show` needs.
     pub(super) fn signal_info(&mut self, ty: Ty<'db>, boxed: bool) -> VReg {
         let (shapes, root) = crate::shape::shapes(self.db, self.program, ty);
         let shapes = shapes.encode();

@@ -26,8 +26,12 @@
 //! sleeps, I/O, starts under a scope's limit, puts and takes of streams
 //! (§11.7.5), the locks of `ext` (§11.7.9) and lazy values (§11.7.11).
 //!
-//! Inside a region where cancellation waits, `no_cancel` counts the depth,
-//! and the stack checks and waits go on; leaving the last region traps.
+//! Inside a region where cancellation waits, the stack checks and waits go
+//! on; leaving the last region traps. `atomic` blocks and update closures are
+//! such regions while their signals are held (`Signals::in_block`), so
+//! nothing needs to be counted for them; `no_cancel` counts the others. A
+//! trap that a handler takes leaves the regions entered since the handler's
+//! block began ([`regions`], [`leave_regions`]).
 //! A scope's parent is in such a region from the scope's start to its end,
 //! since it must see every task finish: its cancellation passes to the
 //! scope's tasks instead (§11.7.3). A wait that registers nothing to call
@@ -46,6 +50,7 @@ use crate::lazy::LazyCell;
 use crate::sched::{Shared, wake};
 use crate::scope::Scope;
 use crate::sentinel::{StopReason, request};
+use crate::signals::signals_of;
 use crate::stream::Channel;
 use crate::timer::TimerId;
 
@@ -114,8 +119,12 @@ fn disposes(ctx: &TaskContext) -> bool {
 
 /// Whether the task of `ctx` is cancelled outside every region where
 /// cancellation waits, so that it must stop now.
+///
+/// Called by the fiber itself: its blocks are not for other threads to read.
 pub(crate) fn due(ctx: &TaskContext) -> bool {
-    cancelled(ctx) && ctx.no_cancel.load(Ordering::Relaxed) == 0
+    // SAFETY: as promised, a worker runs the fiber.
+    let in_block = || unsafe { signals_of(ctx) }.in_block();
+    cancelled(ctx) && ctx.no_cancel.load(Ordering::Relaxed) == 0 && !in_block()
 }
 
 /// Makes the suspending runtime function running for `ctx`, or the one the
@@ -169,6 +178,8 @@ fn call_off(ctx: &TaskContext) {
                 scope.cancel();
                 return;
             }
+            // A block or update closure waits for nothing but in a dispose
+            // handler.
             Some(_) if ctx.no_cancel.load(Ordering::Relaxed) == 0 => waiting.take(),
             _ => None,
         }
@@ -224,6 +235,70 @@ pub(crate) fn leave_region(ctx: &TaskContext) {
     leave(ctx);
     stop_if_due(ctx);
 }
+
+/// The bits of each count in the word `regions` gives.
+const REGION_BITS: u32 = 21;
+
+/// The regions where cancellation waits that the fiber is in, in one word:
+/// how many transactions it runs, how many blocks hold their signals, and
+/// `no_cancel`.
+pub(crate) fn regions(fiber: &Fiber) -> u64 {
+    let counts = [
+        crate::stm::blocks(fiber),
+        u64::from(fiber.signals.blocks()),
+        fiber.ctx.no_cancel.load(Ordering::Relaxed) as u64,
+    ];
+    counts.iter().fold(0, |word, &count| {
+        if count >> REGION_BITS != 0 {
+            crate::die("too many regions where cancellation waits");
+        }
+        word << REGION_BITS | count
+    })
+}
+
+/// Leaves the regions entered since `regions` gave `mark`, as a trap does
+/// that is taken outside them: transactions abort, updates write nothing, and
+/// locks are given up. A cancellation that waited is not raised here.
+///
+/// # Safety
+///
+/// Called on the system stack while a worker runs the fiber of `ctx`.
+pub(crate) unsafe fn leave_regions(ctx: *const TaskContext, mark: u64) {
+    let count = |k: u32| mark >> (k * REGION_BITS) & ((1 << REGION_BITS) - 1);
+    // SAFETY: as the caller promises. No reference to the fiber lives on.
+    unsafe {
+        crate::stm::unwind(ctx, count(2));
+        crate::refs::unwind(&*ctx, count(1) as u32);
+        leave_counted(
+            &mut *(*ctx).fiber.load(Ordering::Relaxed),
+            count(0) as usize,
+        );
+    }
+}
+
+/// Leaves the regions that `no_cancel` counts past the first `count`, with
+/// the locks taken in them.
+pub(crate) fn leave_counted(fiber: &mut Fiber, count: usize) {
+    crate::ext::unwind(fiber, count);
+    fiber.ctx.no_cancel.store(count, Ordering::Relaxed);
+}
+
+system_stack_fn!(
+    /// `rt_regions(ctx) -> mark`: see `crag_abi::RuntimeFn::Regions`.
+    fn rt_regions(ctx: *const TaskContext) -> u64 {
+        // SAFETY: as the caller promises, a worker runs the fiber.
+        regions(unsafe { &*(*ctx).fiber.load(Ordering::Relaxed) })
+    }
+);
+
+system_stack_fn!(
+    /// `rt_leave_regions(ctx, mark)`: see
+    /// `crag_abi::RuntimeFn::LeaveRegions`.
+    fn rt_leave_regions(ctx: *const TaskContext, mark: u64) {
+        // SAFETY: as the caller promises.
+        unsafe { leave_regions(ctx, mark) }
+    }
+);
 
 fn leave(ctx: &TaskContext) {
     let depth = ctx.no_cancel.load(Ordering::Relaxed);

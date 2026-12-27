@@ -410,11 +410,12 @@ system_stack_fn!(
     /// # Safety
     ///
     /// Generated code has just taken the box's count to zero.
-    fn rt_release(ctx: *const TaskContext, ptr: *mut u8) {
+    fn rt_release(ctx: *const TaskContext, ptr: *mut u8) -> u64 {
         // SAFETY: as the caller promises.
         unsafe {
             let (heap, types) = worker_of(ctx);
             release_box(heap, types, ptr);
+            heap.disposals() as u64
         }
     }
 );

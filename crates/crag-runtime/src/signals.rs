@@ -156,6 +156,17 @@ impl Signals {
         self.depth += 1;
     }
 
+    /// How many blocks are open around the code that runs.
+    pub(crate) fn blocks(&self) -> u32 {
+        self.depth
+    }
+
+    /// Whether the code that runs is in an `atomic` block or an update
+    /// closure, where cancellation waits (Specification §10.4).
+    pub(crate) fn in_block(&self) -> bool {
+        self.depth != 0
+    }
+
     /// Keeps the emissions for which `keep` gives a depth, queues those
     /// for which `deliver` holds, and gives up the rest.
     fn settle(

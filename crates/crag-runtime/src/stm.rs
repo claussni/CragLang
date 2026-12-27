@@ -49,6 +49,7 @@ use std::sync::atomic::Ordering;
 use crag_abi::{TX_CONFLICT, TX_OK};
 use crag_dur::{CommitBatch, CommitOutcome, HeadMove, StoreError};
 
+use crate::cancel::{leave_counted, stop_if_due};
 use crate::dur::{DurCell, DurStore};
 use crate::epoch::{pin, retire, unpin};
 use crate::fiber::{Fiber, TaskContext, Worker};
@@ -80,6 +81,11 @@ pub(crate) struct TxLog {
     alone: bool,
     /// A pause that came while the block ran alone.
     paused: bool,
+    /// The regions that `no_cancel` counted when the outermost block began,
+    /// and whether the task was pinned: by an update whose dispose handler
+    /// the block is in.
+    region: usize,
+    pinned: bool,
     /// The state of the random backoff.
     seed: u64,
     /// The durable cells the attempt touched: the head versions read and
@@ -150,7 +156,7 @@ impl TxLog {
     }
 
     /// Forgets the attempt: its writes are given up and the task is
-    /// unpinned. A task that ran alone no longer does.
+    /// unpinned, unless an update around the block pinned it. A task that ran alone no longer does.
     fn clear(&mut self, ctx: &TaskContext, heap: &mut Heap, types: &Types) {
         self.drop_writes(0, heap, types);
         self.reads.clear();
@@ -159,7 +165,9 @@ impl TxLog {
         self.dur_store = None;
         self.mixed = false;
         self.depth = 0;
-        unpin(ctx, heap);
+        if !self.pinned {
+            unpin(ctx, heap);
+        }
     }
 
     /// Ends the outermost block, committed or not.
@@ -270,6 +278,8 @@ system_stack_fn!(
         let (ctx, log, signals) = unsafe { (&*ctx, log_of(&*ctx), signals_of(&*ctx)) };
         signals.open();
         if log.depth == 0 {
+            log.region = ctx.no_cancel.load(Ordering::Relaxed);
+            log.pinned = ctx.pinned.load(Ordering::Relaxed) != 0;
             log.start(ctx);
         } else {
             log.savepoints.push(log.writes.len());
@@ -330,7 +340,7 @@ system_stack_fn!(
     }
 );
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_tx_commit(ctx) -> status`: see `crag_abi::RuntimeFn::TxCommit`.
     ///
     /// # Safety
@@ -343,6 +353,7 @@ system_stack_fn!(
         if status == TX_OK {
             // SAFETY: as the caller promises.
             unsafe { signals_of(ctx) }.commit(heap, types);
+            stop_if_due(ctx);
         }
         status
     }
@@ -753,26 +764,6 @@ impl TxLog {
     }
 }
 
-system_stack_fn!(
-    /// `rt_tx_depth(ctx) -> depth`: see `crag_abi::RuntimeFn::TxDepth`.
-    fn rt_tx_depth(ctx: *const TaskContext) -> u64 {
-        // SAFETY: as the caller promises, a worker runs the fiber.
-        let fiber = unsafe { &*(*ctx).fiber.load(Ordering::Relaxed) };
-        fiber.tx.as_deref().map_or(0, |log| u64::from(log.depth))
-    }
-);
-
-system_stack_fn!(
-    /// `rt_tx_unwind(ctx, depth)`: see `crag_abi::RuntimeFn::TxUnwind`.
-    ///
-    /// Aborts the blocks begun inside `depth`, innermost first, as `rt_tx_abort`
-    /// aborts one.
-    fn rt_tx_unwind(ctx: *const TaskContext, depth: u64) {
-        // SAFETY: as the caller promises.
-        unsafe { unwind(ctx, depth) }
-    }
-);
-
 /// How many `atomic` blocks the fiber is in.
 pub(crate) fn blocks(fiber: &Fiber) -> u64 {
     fiber.tx.as_deref().map_or(0, |log| u64::from(log.depth))
@@ -792,7 +783,7 @@ pub(crate) unsafe fn unwind(ctx: *const TaskContext, depth: u64) {
     }
 }
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_tx_abort(ctx)`: see `crag_abi::RuntimeFn::TxAbort`.
     ///
     /// # Safety
@@ -800,7 +791,9 @@ system_stack_fn!(
     /// The caller is in a block.
     fn rt_tx_abort(ctx: *const TaskContext) {
         // SAFETY: as the caller promises.
-        unsafe { abort(ctx) }
+        unsafe { abort(ctx) };
+        // SAFETY: as the caller promises.
+        stop_if_due(unsafe { &*ctx });
     }
 );
 
@@ -836,6 +829,12 @@ system_stack_fn!(
         // SAFETY: as the caller promises.
         unsafe { signals_of(ctx) }.conflict(true, heap, types);
         log.clear(ctx, heap, types);
+        // Those that code the conflict left was in.
+        // SAFETY: as the caller promises, a worker runs the fiber.
+        leave_counted(
+            unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) },
+            log.region,
+        );
         log.attempts += 1;
         if log.attempts >= ALONE_AFTER {
             enter_alone_once(log);

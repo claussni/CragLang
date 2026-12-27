@@ -924,9 +924,10 @@ impl<'a, 'db> Lower<'a, 'db> {
             Statement::Assign(local, rvalue) => {
                 let values = self.rvalue(*local, rvalue)?;
                 self.assign(*local, values)?;
-                // An update drops what was there before, a map literal the
-                // first value of a key written twice.
-                if rvalue.updates() && may_dispose(self.db, self.program, self.local_ty(*local)) {
+                // An update drops what was there before, a literal what it
+                // gives twice.
+                let ty = self.local_ty(*local);
+                if rvalue.updates(self.db, ty) && may_dispose(self.db, self.program, ty) {
                     self.dispose();
                 }
                 Ok(())

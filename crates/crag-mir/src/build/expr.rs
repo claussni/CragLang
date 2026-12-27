@@ -219,7 +219,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         Marks {
             side: [mark(Intrinsic::SidePtr), mark(Intrinsic::SideEnd)],
             signals: mark(Intrinsic::SignalMark),
-            blocks: mark(Intrinsic::TxDepth),
+            regions: mark(Intrinsic::Regions),
         }
     }
 
@@ -228,7 +228,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     pub(super) fn landed(&mut self, marks: Marks<'db>) {
         let unit = Ty::unit(self.db);
         let mut reset = |i, args| self.assign(unit, Rvalue::Intrinsic(i, args));
-        reset(Intrinsic::TxUnwind, vec![marks.blocks]);
+        reset(Intrinsic::LeaveRegions, vec![marks.regions]);
         reset(Intrinsic::Unwound, vec![marks.signals]);
         reset(Intrinsic::SideReset, marks.side.into());
     }
