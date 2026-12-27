@@ -2103,3 +2103,28 @@ Format:
   keeping a value's memory while its handler runs (rejected: the handler gets
   the value, and a reader that takes a reference then would revive it).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Signals and dispose handlers after a transaction run in the order they happened (ruling 54)
+- Context: §9.5, §11.2, §13.3; left open by ruling 53. Eighth review of
+  step 1 of the plan `resource-declaration`: signals and drops kept in two
+  places lost their order or their handler.
+- Decision: what waits for the end of the outermost `atomic` block or
+  update closure runs in the order in which it happened inside, signals and
+  dispose handlers alike. `emit ok`, `emit fail` and `emit retry` keep the
+  place of their `emit`, if the outcome lets them be delivered. Each goes
+  to the handlers that were active at that place (ruling 34).
+- This replaces "dispose handlers first, then the block's signals" in the
+  implementer's entry on ruling 53.
+- Alternatives: dispose handlers first, as built; signals first.
+- By: maintainer, 2026-12-27 (recorded by the session; §11.2 of the live
+  specification, revision 1227)
+
+## 2026-12-27: A cancelled task still delivers the signals of its last block (ruling 55)
+- Context: §10.4, §11.2. A cancellation that waited for an `atomic` block
+  or update closure.
+- Decision: the block's signals are delivered and its dispose handlers run,
+  in the order of ruling 54, and only then does the cancellation take
+  effect. State and signals always match.
+- Alternatives: stopping right after the commit, which loses the signals.
+- By: maintainer, 2026-12-27 (recorded by the session; §10.4 of the live
+  specification, revision 1227)
