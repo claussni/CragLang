@@ -2494,7 +2494,7 @@ pub fn show[R](r: R) -> Str where Fields[R, Show] {
 
 This rung covers the usual derivations: `Show`, `Eq`, `Hash`, `Ordered`, encoding and debug views. A type that forbids a form (`is not Show`) never satisfies `Fields[R, Show]` for a record containing it, so the ban holds without extra rules.
 
-Outside its module, an `opaque` type exposes no fields, so `Fields` never holds for it there.
+An `opaque` type exposes no fields to generic code, not even in its own module, so `Fields` never holds for it. It fits `Show`, `Eq`, `Hash` and `Ordered` only through functions written for it, looked up as usual (§4.6).
 
 ### 18.3 Type functions
 
@@ -3032,7 +3032,7 @@ form Show[T] { show(x: T) -> Str }
 form Iterable[C, T] { each(c: C, f: (T) -> ()) -> () }
 ```
 
-- **Derived.** Records and unions fit `Eq`, `Hash`, `Show` and `Ordered` by their structure, through generic functions over `Fields` (§18.2). A record compares field by field in the order of declaration. A union compares its members in the order they are written, and values within a member by that member's own order. A type's own `equals`, `hash`, `show` or `compare` is more specific than the derived one, so it is chosen (§5.6.1); the derived functions are not `final`. A type that is `not Show` or `not Hash` (§3.11) never fits through a field that forbids it. A union fits a derived form when each of its members does. Function types fit none of the four, so a record holding one derives none of them; it can declare its own.
+- **Derived.** Records and unions fit `Eq`, `Hash`, `Show` and `Ordered` by their structure, through generic functions over `Fields` (§18.2). A record compares field by field in the order of declaration. A union compares its members in the order they are written, and values within a member by that member's own order. A type's own `equals`, `hash`, `show` or `compare` is more specific than the derived one, so it is chosen (§5.6.1); the derived functions are not `final`. A type that is `not Show` or `not Hash` (§3.11) never fits through a field that forbids it. A union fits a derived form when each of its members does. Function types fit none of the four, so a record holding one derives none of them; it can declare its own. Nor does an `opaque` type derive any of them, in its own module or outside (§18.2).
 - **Show** writes a value as source: `Point(x: 1, y: 2)`, with strings quoted and escaped. This is what the REPL prints (§17). Interpolation writes a `Str` or a `CodePoint` as it is, also when it is the member a union value holds, and every other value through `show` (§19.10): with `u: Int | Str`, `"{u}"` writes a string without quotes and an `Int` as `show` does. So an interpolated value must fit `Show`, and a type parameter needs the bound (§4.2). Only the value itself counts, not its parts: `"{["a"]}"` writes `["a"]`.
 - **Hash** is stable within one process only. Its values are never stored or sent.
 - **Iterable** is how `for` and the collectors reach the elements: `each` pushes every element to the closure (§12.7). Lists, sets, grids by row, ranges and sources fit it. A map fits it with entries `(key: K, value: V)`.

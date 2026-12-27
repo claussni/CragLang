@@ -1837,3 +1837,19 @@ Format:
   here: the runtime calls that write would all have to suspend, and a
   handler that waits for one of those writes would still never end).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Generic code never sees the fields of an `opaque` type (ruling 51)
+- Context: §3.9, §18.2, §19.11; proposed by the maintainer. In its own
+  module an `opaque` type derived `show`, `equals`, `hash` and `compare`.
+- Decision: it derives none of them, in its own module or outside, and
+  `Fields` never holds for it. It fits these forms only through functions
+  written for it; which ones count is decided where the call is written
+  (§4.6), and they need not be `pub`. Other types stay as they are. A form
+  that asks for a field by name is different: an `opaque` type fits it in
+  its own module, as `StreamEnd` (§10.5) needs.
+- Alternatives: the same for every type; fields private for every type; no
+  form with fields for `opaque` types.
+- Not built yet: goes with the task on unbounded calls of the prelude's
+  forms (§4.2), after steps 1, 2 and 2a of `resource-declaration`.
+- By: maintainer, 2026-12-27 (recorded by the session; §18.2, §19.11 of the
+  live specification, revision 1221)
