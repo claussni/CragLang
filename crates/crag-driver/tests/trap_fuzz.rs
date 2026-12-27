@@ -19,8 +19,9 @@
 //! dispose handler, reads their parts and builds others from them. Between
 //! any two of its statements is a point where one of its runs leaves it: by
 //! arithmetic, an index, a called function, a signal handler or a
-//! cancellation. In a second case with the same body, the runs drop a value
-//! whose dispose handler traps instead, and go on. In both, some of the other
+//! cancellation. In a second case with the same body, the runs read a value
+//! whose dispose handler traps instead, and go on: it is dropped right there or
+//! at the end of its scope (§13.1). In both, some of the other
 //! values have dispose handlers that trap too, also as parts of records and
 //! lists.
 //!
@@ -114,9 +115,10 @@ enum Kind {
     Opens(Option<Vec<(String, Value)>>),
     /// Where the run of this number leaves the case.
     Leaves(usize, Way),
-    /// The last use of a value whose dispose handler traps in the run of this
-    /// number, which goes on.
-    Drops(usize),
+    /// A use of a value whose dispose handler traps in the run of this number, which
+    /// goes on. The value is one of the case's own and goes with its scope (§13.1), or
+    /// one of this name, which `read` makes and drops here, before the code goes on.
+    Drops(usize, Option<String>),
 }
 
 /// How a run leaves a case.
@@ -228,6 +230,11 @@ fn joined(a: Str, m: Str, b: List[Int]) -> Str { "{a}{m}{b[1]}" }
 fn latter(a: Str, b: Str) -> Str { if a == "" { a } else { b } }
 
 fn number(n: Int) -> Str { "{n}" }
+
+fn read(name: Str, traps: Bool) -> Str {
+  let l = Loud(name: name, traps: traps)
+  l.name
+}
 
 fn rung(n: Int) -> Str {
   on Ping { s -> if check(n) == 777 { printLine("lost {s.name}") } }
@@ -760,17 +767,25 @@ fn case_of(rng: &mut Rng, id: usize, by_dispose: bool) -> Case {
                 let k = points;
                 let way = WAYS[(first_way + k) % WAYS.len()];
                 let hole = if by_dispose {
-                    // The read is the last use of its value.
-                    let (x, made) = trapping(id, k, &format!("by == {k}"));
-                    statements.insert(rng.below(statements.len() + 1), made);
-                    statement.kind = Kind::Drops(k);
-                    statement.uses.push(x.clone());
+                    // By turns a value of the case and one that is gone after the read.
+                    let traps = format!("by == {k}");
+                    let read = if k % 2 == 0 {
+                        let (x, made) = trapping(id, k, &traps);
+                        statements.insert(rng.below(statements.len() + 1), made);
+                        statement.kind = Kind::Drops(k, None);
+                        statement.uses.push(x.clone());
+                        format!("{x}.name")
+                    } else {
+                        let text = format!("x{k} of case {id}, a value made in");
+                        statement.kind = Kind::Drops(k, Some(format!("{text} {BY}")));
+                        format!("read(\"{text} {{by}}\", {traps})")
+                    };
                     if !inside {
                         statement.code = format!("let y{k} = {HOLE}");
                         statement.defines = Some(format!("y{k}"));
                         names.push(format!("y{k}"));
                     }
-                    format!("{x}.name")
+                    read
                 } else {
                     statement.kind = Kind::Leaves(k, way);
                     match inside {
@@ -884,6 +899,9 @@ impl Case {
             if let Kind::Makes(text) = &statement.kind {
                 expected.insert(format!("disposed {}", filled(text)), (k < left) as usize);
             }
+            if let Kind::Drops(_, Some(text)) = &statement.kind {
+                expected.insert(format!("disposed {}", filled(text)), 1);
+            }
         }
         let shared = format!("p of case {id}, shared in {by}");
         expected.insert(format!("disposed {shared}"), 1);
@@ -951,7 +969,7 @@ impl Case {
         case.runs.retain(|by| {
             kinds
                 .iter()
-                .any(|kind| matches!(kind, Kind::Leaves(k, _) | Kind::Drops(k) if k == by))
+                .any(|kind| matches!(kind, Kind::Leaves(k, _) | Kind::Drops(k, _) if k == by))
         });
         (!case.runs.is_empty()).then_some(case)
     }

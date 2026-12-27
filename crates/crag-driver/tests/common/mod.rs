@@ -20,6 +20,7 @@
 
 #![allow(dead_code)]
 
+pub mod cases;
 pub mod client;
 pub mod modes;
 
