@@ -6378,3 +6378,473 @@ fn main() {
         assert_eq!(out, "g 3\n", "{run}");
     });
 }
+
+/// Closures inside a handler written as a closure, and inside a condition.
+const CAPTURED: [Lived; 6] = [
+    (
+        "handler",
+        r#"
+pub opaque type Handler(n: Int) is Immediate on Dispose { l ->
+  let k = l.n + 1
+  let f = { x: Int -> x + k }
+  printLine("handler: f {f(1)}")
+}
+
+fn handler() -> () {
+  let l = Handler(n: 5)
+  printLine("handler: made {l.n}")
+}
+"#,
+        &["made 5", "f 7"],
+    ),
+    // A closure in a closure, and values with a count of their own.
+    (
+        "nested",
+        r#"
+pub opaque type Nested(name: Str, parts: List[Str]) is Immediate on Dispose { l ->
+  let mark = "{l.name}!"
+  let each = l.parts.map { p ->
+    let ends = [1, 2].map { i -> "{p}{i}{mark}" }
+    ends.join("-")
+  }
+  printLine("nested: {each.join(" ")}")
+}
+
+fn nested() -> () {
+  let l = Nested(name: "n", parts: ["a", "b"])
+  printLine("nested: made {l.parts.count()}")
+}
+"#,
+        &["made 2", "a1n!-a2n! b1n!-b2n!"],
+    ),
+    (
+        "refs",
+        r#"
+pub opaque type Refs(xs: List[Int]) is Immediate on Dispose { l ->
+  ref sum = l.xs.count()
+  let add = { x: Int -> sum.update { n -> n + x } }
+  for x in l.xs { add(x) }
+  printLine("refs: sum {sum.use()}")
+}
+
+fn refs() -> () {
+  let l = Refs(xs: [10, 20, 30])
+  printLine("refs: made {l.xs.count()}")
+}
+"#,
+        &["made 3", "sum 63"],
+    ),
+    (
+        "condition",
+        r#"
+pub distinct type Below(xs: List[Int], n: Int)
+  where xs.all { x -> x < n }
+
+fn below(xs: List[Int], n: Int) -> Str {
+  on ConditionFailed { t -> "refused" }
+  let b = Below(xs: xs, n: n)
+  "{b.xs.count()} below {b.n}"
+}
+
+fn condition() -> () {
+  printLine("condition: {below([1, 2, 3], 4)}")
+  printLine("condition: {below([1, 4, 3], 4)}, as it should be")
+}
+"#,
+        &["3 below 4", "refused, as it should be"],
+    ),
+    // Several conditions, the second with a closure in a closure.
+    (
+        "conditions",
+        r#"
+pub distinct type Parts(names: List[Str], known: List[Str])
+  where {
+    any: names.count() > 0
+    all: names.all { n -> known.any { k -> k == n } }
+  }
+
+fn parts(names: List[Str], known: List[Str]) -> Str {
+  on ConditionFailed { t -> "refused by {t.condition}" }
+  let p = Parts(names: names, known: known)
+  "{p.names.count()} known"
+}
+
+fn conditions() -> () {
+  let known = ["a", "b", "c"]
+  printLine("conditions: {parts(["c", "a"], known)}")
+  printLine("conditions: {parts(["c", "d"], known)}")
+  printLine("conditions: {parts([], known)}")
+}
+"#,
+        &["2 known", "refused by all", "refused by any"],
+    ),
+    // `this` is the whole value (§3.10.1).
+    (
+        "alias",
+        r#"
+type Short = List[Int] where this.all { x -> x <= this.count() }
+
+fn short(xs: List[Int]) -> Str {
+  if Short(xs) is Invalid { "refused" } else { "{xs.count()} short" }
+}
+
+fn alias() -> () {
+  printLine("alias: {short([1, 2, 3])}")
+  printLine("alias: {short([1, 2, 4])}")
+}
+"#,
+        &["3 short", "refused"],
+    ),
+];
+
+#[test]
+fn closures_in_a_handler_and_in_a_condition_capture_what_they_use() {
+    // §6.4.1: "A closure may read captured `let` and `var` bindings." §11.5: "A
+    // type declares its cleanup with an `on Dispose` clause that names a function
+    // or a closure", whose bindings a closure in it may read as in a function.
+    // §3.10.1: "Constructing a value that fails its `where` condition at runtime
+    // traps with `ConditionFailed`", which names the condition (§3.10), and a
+    // conversion to a conditioned alias returns `Invalid`; a closure in the
+    // condition reads the fields, or `this`.
+    let wrong = wrong_lived("captured", "", &CAPTURED);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Lazy values whose expressions capture a ref. `keep` and its boxes take the
+/// memory of a ref that is given up too early (`GONE`).
+const LAZY_REFS: [Lived; 5] = [
+    (
+        "number",
+        r#"
+fn number() -> () {
+  ref x = 40
+  more(x, 1)
+  let v = lazy read(x) + 1
+  let kept = keep(none(), 3)
+  printLine("number: {v.value} {v.value}, kept {sums(kept)}")
+}
+"#,
+        &["42 42, kept 3 6 9 12"],
+    ),
+    (
+        "text",
+        r#"
+fn text() -> () {
+  ref t = "text"
+  t.update { s -> "{s} and more" }
+  let v = lazy { "{t.use()} to read" }
+  var kept = none()
+  for k in 1..50 { kept = keep(kept, k) }
+  printLine("text: {v.value}, kept {sums(kept)}")
+}
+"#,
+        &["text and more to read, kept 1275 2550 3825 5100"],
+    ),
+    // §9.1: "resolving it always yields the latest value", here at the first read.
+    (
+        "latest",
+        r#"
+fn latest() -> () {
+  ref x = 1
+  let v = lazy x.use()
+  let same = v
+  x.update { n -> n + 1 }
+  let kept = keep(none(), 3)
+  let first = same.value
+  x.update { n -> n + 1 }
+  printLine("latest: {first} {v.value} {x.use()}, kept {sums(kept)}")
+}
+"#,
+        &["2 2 3, kept 3 6 9 12"],
+    ),
+    // The ref is captured by a closure that the lazy expression captures.
+    (
+        "through",
+        r#"
+fn through() -> () {
+  ref x = 20
+  let add = { n: Int -> x.use() + n }
+  let v = lazy add(1) + add(1)
+  let kept = keep(none(), 3)
+  printLine("through: {v.value}, kept {sums(kept)}")
+}
+"#,
+        &["42, kept 3 6 9 12"],
+    ),
+    // The value of the ref has a dispose handler, which runs once, after the read.
+    (
+        "disposed",
+        r#"
+fn disposed() -> () {
+  ref l = Loud(name: "disposed: gone")
+  let v = lazy l.use { x -> x.name.byteCount() }
+  let kept = keep(none(), 3)
+  printLine("disposed: {v.value}, kept {sums(kept)}")
+}
+"#,
+        &["14, kept 3 6 9 12", "gone"],
+    ),
+];
+
+#[test]
+fn a_lazy_value_keeps_the_ref_it_captures() {
+    // §6.10 item 3: "A `lazy` expression captures like a closure (§6.4.1) … and one
+    // that captures a ref, ext or dur binding is bindings-only". §9.1: a ref yields
+    // "the latest value within the lifetime of the scope", and the scope has not
+    // ended where `.value` is read. §6.10: "It is evaluated on the first read of
+    // `.value` and cached".
+    let wrong = wrong_lived("lazy-refs", GONE, &LAZY_REFS);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `caught` reads a lazy value and says which trap it took. The read is in a
+/// function that calls itself, which the optimizing tier does not inline: a read in
+/// the handler's own block is the test after this one.
+const LEFT: &str = r#"
+fn reads(v: Lazy[Int], n: Int) -> Int { if n == 0 { v.value } else { reads(v, n - 1) } }
+
+fn caught(v: Lazy[Int]) -> Str {
+  on DivisionByZero { t -> "zero" }
+  on Cycle { t -> "cycle" }
+  "{reads(v, 3)}"
+}
+"#;
+
+/// Lazy values whose computation ends without a value.
+const LEFT_BEHIND: [Lived; 5] = [
+    // Each read traps as the first did, not as one that waits for itself.
+    (
+        "again",
+        r#"
+fn again() -> () {
+  var none = 0
+  let v = lazy 10 / none
+  printLine("again: {caught(v)} {caught(v)} {caught(v)}")
+}
+"#,
+        &["zero zero zero"],
+    ),
+    // Two values, of which one computes the other.
+    (
+        "inner",
+        r#"
+fn inner() -> () {
+  var none = 0
+  let a = lazy 10 / none
+  let b = lazy a.value + 1
+  printLine("inner: {caught(b)} {caught(a)} {caught(b)}")
+}
+"#,
+        &["zero zero zero"],
+    ),
+    // The trap is taken in the computation of another value, which goes on.
+    (
+        "within",
+        r#"
+fn within() -> () {
+  var none = 0
+  let a = lazy 10 / none
+  let b = lazy caught(a).byteCount()
+  printLine("within: {b.value} {caught(a)} {b.value}")
+}
+"#,
+        &["4 zero 4"],
+    ),
+    // The task whose read trapped goes on and waits for one that reads too.
+    (
+        "other",
+        r#"
+fn other() -> () {
+  var none = 0
+  let v = lazy 10 / none
+  let first = caught(v)
+  ref second = ""
+  all { g ->
+    g.start { ->
+      let found = caught(v)
+      second.update { s -> found }
+    }
+  }
+  printLine("other: {first} {second.use()}")
+}
+"#,
+        &["zero zero"],
+    ),
+    // Another task writes `x` once, while the block's first attempt computes the
+    // value. The attempt that commits has read `x` after that, and so has `v`.
+    (
+        "rerun",
+        r#"
+fn rerun() -> () {
+  ref x = 1
+  ref seen = 0
+  ref begun: Bool = False
+  let rounds = paced() * 2
+  let v = lazy {
+    let s = spins(rounds)
+    x.use() + s - s
+  }
+  all { g ->
+    g.start { ->
+      await(begun)
+      sleep(millis(20))
+      x.update { n -> n + 1 }
+    }
+    begun.update { b -> True }
+    atomic {
+      let before = x.use()
+      let n = v.value
+      seen.update { s -> s + before * 10 + n }
+    }
+  }
+  printLine("rerun: seen {seen.use()}, value {v.value}")
+}
+"#,
+        &["seen 22, value 2"],
+    ),
+];
+
+#[test]
+fn a_lazy_value_whose_computation_was_left_does_not_wait_for_itself() {
+    // §6.10 item 5: "A trap during `.value` traps at the read", for each read and
+    // each reader; it is item 6 alone, "A `lazy` expression whose evaluation reads
+    // its own `.value`", that is a `Cycle` (§8.3), and none of these does. §8.3.1: a
+    // handler takes the trap and its value becomes that of its block, so the task
+    // goes on. §9.5.1: "a conflict reruns the block", which then reads the value
+    // again.
+    let wrong = wrong_lived("lazy-left", &format!("{WAITING}{LEFT}"), &LEFT_BEHIND);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_trap_handler_takes_the_trap_of_each_read_in_its_own_block() {
+    // §6.10 item 5: "A trap during `.value` traps at the read". §8.3.1: a trap
+    // handler "covers the rest of its block", so also a read that is written there
+    // and not in a function it calls, the first and every later one.
+    let app = r#"fn read(v: Lazy[Int]) -> Int {
+  on DivisionByZero { t -> -1 }
+  v.value + 0
+}
+
+fn main() {
+  var none = 0
+  let v = lazy 10 / none
+  for i in 1..3 { printLine("{i}: {read(v)}") }
+}
+"#;
+    in_children("lazy-own-block", app, &ALL_MODES, |out, run| {
+        assert_eq!(out, "1: -1\n2: -1\n3: -1\n", "{run}");
+    });
+}
+
+/// Updates that replace a value with a dispose handler. Each prints when the old
+/// value goes and when the code after the update runs. The value the ref has in the
+/// end is called `new`: when it goes is another rule, and not looked at.
+const REPLACED: [Lived; 5] = [
+    (
+        "update",
+        r#"
+fn update() -> () {
+  ref l = Loud(name: "update: 1 old")
+  l.update { old -> Loud(name: "update: new") }
+  printLine("update: 2 after")
+}
+"#,
+        &["1 old", "2 after"],
+    ),
+    // Each round gives up the value of the one before.
+    (
+        "rounds",
+        r#"
+fn rounds() -> () {
+  ref l = Loud(name: "rounds: 0 old")
+  for i in 1..3 {
+    l.update { old -> Loud(name: if i < 3 { "rounds: {i * 2} old" } else { "rounds: new" }) }
+    printLine("rounds: {i * 2 - 1} after")
+  }
+}
+"#,
+        &["0 old", "1 after", "2 old", "3 after", "4 old", "5 after"],
+    ),
+    // The value is a part of another.
+    (
+        "part",
+        r#"
+type Held(l: Loud, n: Int)
+
+fn part() -> () {
+  ref h = Held(l: Loud(name: "part: 1 old"), n: 1)
+  h.update { old -> Held(l: Loud(name: "part: new"), n: old.n + 1) }
+  printLine("part: 2 after")
+}
+"#,
+        &["1 old", "2 after"],
+    ),
+    // The closure reads the old value, whose name goes into the new one.
+    (
+        "read",
+        r#"
+fn read() -> () {
+  ref l = Loud(name: "read: 1 old")
+  l.update { old -> Loud(name: "{old.name.replace("1 old", "")}new") }
+  printLine("read: 2 after")
+}
+"#,
+        &["1 old", "2 after"],
+    ),
+    // The ref is one that a function was given.
+    (
+        "given",
+        r#"
+fn renew(l: Ref[Loud]) -> () {
+  l.update { old -> Loud(name: "given: new") }
+  printLine("given: 2 after")
+}
+
+fn given() -> () {
+  ref l = Loud(name: "given: 1 old")
+  renew(l)
+  printLine("given: 3 returned")
+}
+"#,
+        &["1 old", "2 after", "3 returned"],
+    ),
+];
+
+#[test]
+fn an_update_disposes_of_the_value_it_replaces_before_the_code_after_it() {
+    // §13.3: "When the last reference to a value goes away, the runtime runs the
+    // type's `on Dispose` handler", and for `Immediate` "At the drop, on the thread
+    // that dropped the last reference". §9.3: `update` replaces "the value with the
+    // closure's result", so the ref's reference to the old value ends there, and no
+    // binding holds it.
+    let loud = "pub opaque type Loud(name: Str) is Immediate on Dispose loud\n\n\
+                fn loud(l: Loud) -> () { printLine(l.name) }\n";
+    let codes: String = REPLACED.iter().map(|case| case.1).collect();
+    let calls: String = REPLACED.iter().map(|c| format!("  {}()\n", c.0)).collect();
+    let app = format!("{loud}{codes}\nfn main() {{\n{calls}}}\n");
+    let expected: Vec<String> = REPLACED
+        .iter()
+        .flat_map(|(name, _, lines)| lines.iter().map(move |line| format!("{name}: {line}")))
+        .collect();
+    in_children("replaced", &app, &ALL_MODES, |out, run| {
+        let (new, found): (Vec<_>, Vec<_>) = out.lines().partition(|l| l.ends_with(": new"));
+        assert_eq!(found, expected, "{run}");
+        assert_eq!(new.len(), REPLACED.len(), "{run}");
+    });
+}
