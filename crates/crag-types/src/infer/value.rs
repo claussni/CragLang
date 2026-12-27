@@ -404,7 +404,8 @@ impl<'a, 'db> Infer<'a, 'db> {
         if let Some(targs) = &targs {
             self.with_type_args(id, &mut candidates, targs.len());
         }
-        // Each candidate's type, if its type arguments are known.
+        // Each candidate's type by its signature, if its type arguments are
+        // known.
         let typed: Vec<(usize, Ty<'db>, Vec<Ty<'db>>)> = candidates
             .iter()
             .enumerate()
@@ -412,7 +413,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                 let params: Vec<Ty<'db>> = c.params.iter().map(|p| p.ty).collect();
                 let result = match c.kind {
                     CandidateKind::Slot(k) => self.slots()[k as usize].result,
-                    _ => self.result_of(c.function).unwrap_or_else(|| self.err_ty()),
+                    _ => self.success_of(c.function).unwrap_or_else(|| self.err_ty()),
                 };
                 let ty = Ty::new(
                     db,
@@ -474,9 +475,14 @@ impl<'a, 'db> Infer<'a, 'db> {
             }
             _ => fitting,
         };
-        if fitting.is_empty()
-            && let Some(ty) = self.lift_value(id, &candidates, targs.as_deref(), expected)
-        {
+        let lifts = match (fitting.as_slice(), expected.and_then(|e| e.as_fn(db))) {
+            ([(i, ..)], Some((params, ..))) => {
+                let args: Vec<Arg<'db>> = params.iter().map(|&p| Arg::Typed(id, p)).collect();
+                self.shows_members(candidates[*i].function, &args)
+            }
+            (fitting, _) => fitting.is_empty(),
+        };
+        if lifts && let Some(ty) = self.lift_value(id, &candidates, targs.as_deref(), expected) {
             return ty;
         }
         match fitting.as_slice() {
@@ -505,7 +511,17 @@ impl<'a, 'db> Infer<'a, 'db> {
                             }
                             Err(fit) => self.unfit(id, function, fit),
                         }
-                        *ty
+                        // Chosen, it gives what its body gives.
+                        let result = self.success(id, function);
+                        let result = crate::relate::subst(db, program, result, function, args);
+                        let params = ty.as_fn(db).expect("a function").0.to_vec();
+                        let pure = false;
+                        let kind = TyKind::Fn {
+                            params,
+                            result,
+                            pure,
+                        };
+                        Ty::new(db, kind)
                     }
                 }
             }

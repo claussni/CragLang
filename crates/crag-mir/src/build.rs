@@ -37,15 +37,16 @@ use std::collections::HashMap;
 use crag_db::Db;
 use crag_hir::{
     Arm, BindingId, BindingKind, Body, EmitKind, Expr, ExprId, FieldArg, ItemId, ItemKind, Literal,
-    LocalFn, Name, Owner, PRELUDE, Pat, PatId, Program, Resolution, Stmt, StrPart, hir_body,
-    lower_body,
+    LocalFn, ModuleId, Name, Owner, PRELUDE, Pat, PatId, Program, Resolution, Stmt, StrPart,
+    hir_body, lower_body,
 };
 use crag_types::{
-    Builtin, CForm, Callee, DecisionTree, Dispatch, EscapeLevel, Filling, Handler, HandlerCode,
-    InferenceResult, Instance, Iteration, ListLen, Position, SigParam, Signature, Step, Ty, TyKind,
-    TypeDefKind, Value, body_types, decision_tree, declared_fields, derived_op, dispose_handler,
-    fields_of, is_text, lifecycle_handler, literal_value, module_type_errors, prelude_item,
-    result_type, signature, subst, type_def, type_header, value_type,
+    Builtin, CForm, Callee, DecisionTree, Derived, Dispatch, EscapeLevel, Filling, Handler,
+    HandlerCode, InferenceResult, Instance, Iteration, ListLen, Part, Position, SigParam,
+    Signature, Step, Ty, TyKind, TypeDefKind, Value, body_types, decision_tree, declared_fields,
+    derived_op, dispose_handler, fields_of, hidden_types, is_text, lifecycle_handler,
+    literal_value, module_type_errors, part_of, prelude_item, result_type, signature, subst,
+    type_def, type_header, value_type,
 };
 
 use crate::ir::{
@@ -607,33 +608,99 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
 
     /// An instance a call in the body names, with the instance's type
     /// arguments in place and its slots replaced by their fillings: one
-    /// that names no slot. A part that a slot fills with the derived
-    /// function itself is left to the walk.
+    /// that names no slot.
     fn concrete(&self, instance: &Instance<'db>) -> Option<Instance<'db>> {
         let concrete = |f: &Filling<'db>| match f {
-            Filling::Function(i) => self.concrete(i).map(Filling::Function),
-            Filling::Slot(k) => self.filler(*k).map(Filling::Function),
+            Filling::Function(i) => self.concrete(i),
+            Filling::Slot(k) => self.filler(*k),
         };
-        let fillings = instance
-            .fillings
-            .iter()
-            .map(concrete)
-            .collect::<Option<Vec<_>>>()?;
+        let mut fillings = Vec::new();
+        for f in &instance.fillings {
+            fillings.push(Filling::Function(concrete(f)?));
+        }
         let mut parts = Vec::new();
-        for (ty, f) in &instance.parts {
-            let filling = concrete(f)?;
-            let walked = matches!(&filling, Filling::Function(i)
-                if i.parts.is_empty() && derived_op(self.db, self.program, i.function).is_some());
-            if !walked {
-                parts.push((self.subst(*ty), filling));
-            }
+        for (part, f) in &instance.parts {
+            self.concrete_part(part, concrete(f)?, instance.at, &mut parts);
+        }
+        let args: Vec<Ty<'db>> = instance.args.iter().map(|&t| self.subst(t)).collect();
+        if let (Some(at), Some(op)) = (
+            instance.at,
+            derived_op(self.db, self.program, instance.function),
+        ) {
+            self.closed(op, args[0], &parts, at);
         }
         Some(Instance {
             function: instance.function,
-            args: instance.args.iter().map(|&t| self.subst(t)).collect(),
+            args,
             fillings,
             parts,
+            at: None,
         })
+    }
+
+    /// Adds the concrete parts that a part of a derived function in the body
+    /// stands for, which `by` writes or compares. A type parameter in a union
+    /// may stand for a union itself: its members are then members of the one
+    /// around it, and `by` serves each of them there. The derived function
+    /// goes by its own parts for a member, so it stays with them.
+    fn concrete_part(
+        &self,
+        part: &Part<'db>,
+        by: Instance<'db>,
+        at: Option<ModuleId>,
+        parts: &mut Vec<(Part<'db>, Filling<'db>)>,
+    ) {
+        let (db, program) = (self.db, self.program);
+        let ty = self.subst(part.ty);
+        let walk = derived_op(db, program, by.function).is_some();
+        // What it does for a type without functions of its own, the walk
+        // around it does too, unless the type is hidden from it.
+        if walk
+            && by.parts.is_empty()
+            && at.is_some_and(|at| hidden_types(db, program, ty, at).is_empty())
+        {
+            return;
+        }
+        let union = part.within.map(|u| self.subst(u));
+        let Some(union) = union.filter(|u| matches!(u.kind(db), TyKind::Union(_))) else {
+            parts.push((Part { ty, within: None }, Filling::Function(by)));
+            return;
+        };
+        let around = union.members(db);
+        for member in ty.members(db) {
+            let own = part_of(&by.parts, member, Some(ty));
+            let by = match own {
+                Some(Filling::Function(own)) if walk => own.clone(),
+                _ if walk => Instance {
+                    args: vec![member],
+                    ..by.clone()
+                },
+                _ => by.clone(),
+            };
+            let within = around.contains(&member).then_some(union);
+            parts.push((Part { ty: member, within }, Filling::Function(by)));
+        }
+    }
+
+    /// Asserts that the walk of a derived function called in the module `at`
+    /// opens no `opaque` type of another one (Specification §3.9): type
+    /// checking found a function for each, or refused the program.
+    pub(crate) fn closed<F>(
+        &self,
+        op: Derived,
+        ty: Ty<'db>,
+        parts: &[(Part<'db>, F)],
+        at: ModuleId,
+    ) {
+        let (db, program) = (self.db, self.program);
+        let opened = crag_types::opens(db, program, op, ty, parts, at);
+        assert!(
+            opened.is_none() || has_type_errors(db, program),
+            "internal error: the derived `{}` of {} opens {}, though the program has no type error",
+            op.name(),
+            ty.display(db),
+            opened.map(|t| t.display(db)).unwrap_or_default(),
+        );
     }
 
     /// The function that fills a slot of the instance. A program with a type
@@ -658,6 +725,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 args: Vec::new(),
                 fillings: Vec::new(),
                 parts: Vec::new(),
+                at: None,
             }),
             Callee::Instance(instance) => self.concrete(instance),
             Callee::Slot(slot) => self.filler(*slot),
@@ -708,6 +776,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 None => return self.trap(TrapKind::Error, Some(e)),
             },
             None => {
+                self.closed::<()>(Derived::Show, rest, &[], self.owner.module(db));
                 let part = Operand::Local(self.materialize(part, rest));
                 self.assign(str_ty, Rvalue::Concat(vec![part]))
             }

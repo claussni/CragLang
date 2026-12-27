@@ -38,7 +38,7 @@ use crag_hir::{
 
 use crate::def::{SigParam, TypeLowerer, own_type_params, signature, type_header};
 use crate::derive::{Asked, Derived, derive, derived_function, derived_op};
-use crate::group::result_type;
+use crate::group::{result_type, stated_result, unstated_errors};
 use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
@@ -173,8 +173,82 @@ pub struct Instance<'db> {
     pub fillings: Vec<Filling<'db>>,
     /// For one of the prelude's derived functions, the functions of their
     /// own that the parts of its type argument have where the call is
-    /// written, each with the part's type (§19.11).
-    pub parts: Vec<(Ty<'db>, Filling<'db>)>,
+    /// written (§19.11).
+    pub parts: Vec<(Part<'db>, Filling<'db>)>,
+    /// For a derived function, the module the call is written in, by which
+    /// lowering checks that its walk opens no `opaque` type of another
+    /// (`crate::opens`). None where that is not known here: for a type that
+    /// is being asked around it, and for one that names a type parameter
+    /// without the bound, which `Eq`, `Ordered` and `Hash` still accept.
+    pub at: Option<ModuleId>,
+}
+
+/// A part of a type that has a function of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
+pub struct Part<'db> {
+    pub ty: Ty<'db>,
+    /// The union it is a member of, for a type parameter among the members:
+    /// what stands for it may be a union, whose members are then members of
+    /// this one and keep the function there. None for a type anywhere.
+    pub within: Option<Ty<'db>>,
+}
+
+/// What writes or compares a part, among the parts of a derived function;
+/// `of` is the type it is a part of, if that may be a union.
+pub fn part_of<'a, 'db, F>(
+    parts: &'a [(Part<'db>, F)],
+    ty: Ty<'db>,
+    of: Option<Ty<'db>>,
+) -> Option<&'a F> {
+    let find = |within| parts.iter().find(|(p, _)| *p == Part { ty, within });
+    find(of).or_else(|| find(None)).map(|(_, by)| by)
+}
+
+/// A function chosen for a form that can also give an error its signature
+/// does not state (§4 item 3).
+#[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
+pub struct Unstated<'db> {
+    pub function: ItemId<'db>,
+    /// The function's type, by its signature.
+    pub ty: Ty<'db>,
+    pub errors: Ty<'db>,
+}
+
+impl<'db> Filling<'db> {
+    /// The first function here or among what fills its slots and writes its
+    /// parts that gives an error its signature does not state.
+    pub fn unstated(&self, db: &'db dyn Db, program: Program) -> Option<Unstated<'db>> {
+        let Filling::Function(instance) = self else {
+            return None;
+        };
+        let function = instance.function;
+        let at_args = |t: Ty<'db>| subst(db, program, t, function, &instance.args);
+        let errors = unstated_errors(db, program, function);
+        if errors.is_never(db) {
+            return instance.unstated(db, program);
+        }
+        let params = &signature(db, program, function).params;
+        let kind = TyKind::Fn {
+            params: params.iter().map(|p| at_args(p.ty)).collect(),
+            result: at_args(stated_result(db, program, function)?),
+            pure: false,
+        };
+        Some(Unstated {
+            function,
+            ty: Ty::new(db, kind),
+            errors: at_args(errors),
+        })
+    }
+}
+
+impl<'db> Instance<'db> {
+    /// As `Filling::unstated`, for a call of the instance: its own result is
+    /// the caller's to handle.
+    pub fn unstated(&self, db: &'db dyn Db, program: Program) -> Option<Unstated<'db>> {
+        let parts = self.parts.iter().map(|(_, by)| by);
+        let mut functions = self.fillings.iter().chain(parts);
+        functions.find_map(|f| f.unstated(db, program))
+    }
 }
 
 /// The function that fills a slot.
@@ -965,11 +1039,6 @@ pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<S
 pub struct CallSite<'db> {
     pub module: ModuleId,
     pub caller: Option<ItemId<'db>>,
-    /// Whether the errors that functions leave to inference are known. They
-    /// aren't while a body is inferred: the function that fills a slot may
-    /// be the one the body belongs to, so what it gives is what it writes.
-    /// `Infer::settle` asks again once they are.
-    pub settled: bool,
 }
 
 /// How deep generic functions may fill each other's slots.
@@ -1053,12 +1122,13 @@ fn instantiate_at<'db>(
     at: CallSite<'db>,
     within: Within<'_, 'db>,
 ) -> Result<Instance<'db>, FitError<'db>> {
-    let mut parts = Vec::new();
+    let (mut parts, mut module) = (Vec::new(), None);
     if let Some(op) = derived_op(db, program, function)
         && let Some(&ty) = args.first()
     {
         let form = op.form().to_string();
-        parts = derive(db, program, op, ty, at, within).ok_or(FitError::NotDerived { form, ty })?;
+        (parts, module) =
+            derive(db, program, op, ty, at, within).ok_or(FitError::NotDerived { form, ty })?;
     }
     let b = bounds(db, program, function);
     for &(i, bound) in &b.types {
@@ -1109,6 +1179,7 @@ fn instantiate_at<'db>(
         args: args.to_vec(),
         fillings,
         parts,
+        at: module,
     })
 }
 
@@ -1132,7 +1203,6 @@ pub(crate) fn bounds_follow<'db>(
     let at = CallSite {
         module: *owner.module(db),
         caller: Some(owner),
-        settled: true,
     };
     let within = Within {
         declared: true,
@@ -1387,10 +1457,6 @@ pub fn function_at<'db>(
 ) -> Option<Filling<'db>> {
     let name = Name::new(db, name.to_string());
     let within = Within::default();
-    let at = CallSite {
-        settled: true,
-        ..at
-    };
     fill(db, program, name, params, result, at, within, Lookup::Call).ok()
 }
 
@@ -1405,6 +1471,8 @@ pub enum Written<'db> {
     Unfit,
 }
 
+/// How a value of a type is written where `at` is. The function chosen may
+/// give an error that it does not state (`Filling::unstated`).
 pub fn written_show<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -1418,7 +1486,7 @@ pub fn written_show<'db>(
     }
     // Showing a borrow only reads it (§23.1 item 2), so the derived
     // function serves a resource type too, though its `T` is unmarked.
-    let Some(parts) = derive(db, program, Derived::Show, ty, at, within) else {
+    let Some((parts, at)) = derive(db, program, Derived::Show, ty, at, within) else {
         return Written::Unfit;
     };
     match derived_function(db, program, Derived::Show) {
@@ -1427,6 +1495,7 @@ pub fn written_show<'db>(
             args: vec![ty],
             fillings: Vec::new(),
             parts,
+            at,
         })),
         _ => Written::Walked,
     }
@@ -1449,8 +1518,8 @@ pub(crate) fn own_filling<'db>(
 
 /// The function that fills a slot with these parameter and result types:
 /// the most specific of the visible functions that accept the parameters
-/// and give the result, and the slots of the caller (§5.6.1). Without
-/// one, the functions that tie.
+/// and by their signatures give the result, and the slots of the caller (§4
+/// item 3, §5.6.1). Without one, the functions that tie.
 #[allow(clippy::too_many_arguments)]
 fn fill<'db>(
     db: &'db dyn Db,
@@ -1463,10 +1532,6 @@ fn fill<'db>(
     lookup: Lookup<'_, 'db>,
 ) -> Result<Filling<'db>, Vec<ItemId<'db>>> {
     let fits = |s: Ty<'db>, t: Ty<'db>| is_subtype(db, program, s, t);
-    let result_type = |db: &'db dyn Db, program: Program, f: ItemId<'db>| {
-        let written = signature(db, program, f).result.filter(|_| !at.settled);
-        written.or_else(|| result_type(db, program, f))
-    };
     let mut found: Vec<(Filling<'db>, Ranked<'db>)> = Vec::new();
     let ranked = |function: ItemId<'db>, module: ModuleId, params: &[SigParam<'db>]| Ranked {
         function,
@@ -1504,13 +1569,14 @@ fn fill<'db>(
         if sig.type_params == 0 {
             if params.iter().zip(&sig.params).all(|(&p, q)| fits(p, q.ty))
                 && (answered
-                    || result_type(db, program, f).is_some_and(|given| fits(given, result)))
+                    || stated_result(db, program, f).is_some_and(|given| fits(given, result)))
             {
                 let instance = Instance {
                     function: f,
                     args: Vec::new(),
                     fillings: Vec::new(),
                     parts: Vec::new(),
+                    at: None,
                 };
                 found.push((
                     Filling::Function(instance),
@@ -1536,7 +1602,7 @@ fn fill<'db>(
             .all(|(&p, q)| fits(p, at_args(q.ty)));
         if accepts
             && (answered
-                || result_type(db, program, f).is_some_and(|given| {
+                || stated_result(db, program, f).is_some_and(|given| {
                     fits(at_args(given), result)
                         && refused_by_result(db, program, f, &args, given).is_none()
                 }))

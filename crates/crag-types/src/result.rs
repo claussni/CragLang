@@ -409,6 +409,9 @@ pub enum ErrorKind<'db> {
     SpecificRequirement {
         ty: Ty<'db>,
     },
+    /// A use of a form whose function can also give an error that its
+    /// signature does not state (§4 item 3).
+    Unstated(crate::generic::Unstated<'db>),
     /// A `where` entry that names no form (§4.4).
     NotAForm {
         ty: Ty<'db>,
@@ -815,6 +818,7 @@ impl<'db> ErrorKind<'db> {
             ErrorKind::UninferredTypeArg { .. } => crag_diag::UNINFERRED_TYPE_ARG,
             ErrorKind::NotAForm { .. } => crag_diag::NOT_A_FORM,
             ErrorKind::SpecificRequirement { .. } => crag_diag::SPECIFIC_REQUIREMENT,
+            ErrorKind::Unstated(..) => crag_diag::UNSTATED_ERROR,
             ErrorKind::MixedBound { .. } => crag_diag::MIXED_BOUND,
             ErrorKind::NoErrors { .. } => crag_diag::NO_ERRORS,
             ErrorKind::MissingCombined { .. } => crag_diag::MISSING_COMBINED,
@@ -1053,6 +1057,13 @@ impl<'db> ErrorKind<'db> {
                 "a `where` clause requires something of a type parameter of the declaration, \
                  and {} is none: call its functions without a requirement",
                 ty.display(db)
+            ),
+            ErrorKind::Unstated(u) => format!(
+                "`{}` fills a form here with the type {}, but it can also give {}, which its \
+                 signature does not state",
+                u.function.name(db).text(db),
+                u.ty.display(db),
+                u.errors.display(db)
             ),
             ErrorKind::NotSolid { ty, why } => why.message(db, *ty),
             ErrorKind::PureCapture { name, ty, why } => format!(

@@ -32,8 +32,8 @@
 use crag_db::Db;
 use crag_hir::{ItemId, ItemKind, Name, Owner, PRELUDE, Program, item_tree, module_index};
 use crag_types::{
-    Builtin, Derived, Filling, Instance, Step, Ty, TyKind, TypeDefKind, derived_op, derived_parts,
-    fields_of, parent, prelude_item, record_subtypes, subst, type_def,
+    Builtin, Derived, Filling, Instance, Part, Step, Ty, TyKind, TypeDefKind, derived_op,
+    derived_parts, fields_of, parent, part_of, prelude_item, record_subtypes, subst, type_def,
 };
 
 use super::{MirBuilder, Start, int};
@@ -141,18 +141,18 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         Operand::Local(self.call_code(code, values, result, SITE))
     }
 
-    /// The function of its own a part of a type has where the derived
-    /// function was called, which inference says (`crag_types::derive`).
-    fn own_part(&self, ty: Ty<'db>) -> Option<Instance<'db>> {
-        let mut parts = self.instance.parts(self.db).iter();
-        parts.find(|(t, _)| *t == ty).map(|(_, own)| own.clone())
+    /// The function of its own that a part has where the derived function was
+    /// called, a member of the union `of` or a part anywhere. Inference says
+    /// it (`crag_types::derive`).
+    fn own_part(&self, ty: Ty<'db>, of: Option<Ty<'db>>) -> Option<Instance<'db>> {
+        part_of(self.instance.parts(self.db), ty, of).cloned()
     }
 
     /// The parts of the instance, as its walk carries them. Where a part's
     /// own function comes back to the type itself, as the `show` of
     /// `Box[T]` in `type Tree(kid: Option[Box[Tree]])`, inference names the
     /// derived function without its parts. These are its parts.
-    fn walk_parts(&self) -> Vec<(Ty<'db>, Instance<'db>)> {
+    fn walk_parts(&self) -> Vec<(Part<'db>, Instance<'db>)> {
         fn tie<'db>(i: &Instance<'db>, whole: &Instance<'db>) -> Instance<'db> {
             // Within one that has its parts, the name is that one's.
             if i.function == whole.function && i.args == whole.args {
@@ -167,7 +167,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             };
             Instance {
                 fillings: i.fillings.iter().map(tied).collect(),
-                parts: i.parts.iter().map(|(ty, f)| (*ty, tied(f))).collect(),
+                parts: i.parts.iter().map(|(part, f)| (*part, tied(f))).collect(),
                 ..i.clone()
             }
         }
@@ -180,12 +180,16 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 fillings: Vec::new(),
                 parts: parts
                     .iter()
-                    .map(|(ty, i)| (*ty, Filling::Function(i.clone())))
+                    .map(|(part, i)| (*part, Filling::Function(i.clone())))
                     .collect(),
+                at: None,
             },
             _ => return parts.clone(),
         };
-        parts.iter().map(|(ty, i)| (*ty, tie(i, &whole))).collect()
+        parts
+            .iter()
+            .map(|(part, i)| (*part, tie(i, &whole)))
+            .collect()
     }
 
     /// What a type's own function gives by its form.
@@ -214,16 +218,17 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             return false;
         }
         let mut seen = vec![ty];
-        let mut pending = derived_parts(self.db, self.program, op, ty);
-        while let Some(part) = pending.pop() {
-            if seen.contains(&part) {
-                continue;
+        let mut pending = vec![ty];
+        while let Some(of) = pending.pop() {
+            for part in derived_parts(self.db, self.program, op, of) {
+                if self.own_part(part, Some(of)).is_some() {
+                    return true;
+                }
+                if !seen.contains(&part) {
+                    seen.push(part);
+                    pending.push(part);
+                }
             }
-            if self.own_part(part).is_some() {
-                return true;
-            }
-            seen.push(part);
-            pending.extend(derived_parts(self.db, self.program, op, part));
         }
         false
     }
@@ -231,7 +236,18 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// What the walk gives for a part: by its type's own function, else as
     /// for the whole.
     fn part(&mut self, op: Derived, ty: Ty<'db>, values: Vec<Operand<'db>>) -> Operand<'db> {
-        match self.own_part(ty) {
+        self.part_of(op, ty, None, values)
+    }
+
+    /// As `part`, for a member of the union `of`.
+    fn part_of(
+        &mut self,
+        op: Derived,
+        ty: Ty<'db>,
+        of: Option<Ty<'db>>,
+        values: Vec<Operand<'db>>,
+    ) -> Operand<'db> {
+        match self.own_part(ty, of) {
             Some(own) => self.own(op, &own, ty, values),
             None => self.derived(op, ty, values),
         }
@@ -366,7 +382,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                         cases.sort_by_key(key);
                         cases.push(ty);
                         self.by_case(op, ty, &cases, values, |b, op, case, values| {
-                            match b.own_part(case).filter(|_| case != ty) {
+                            match b.own_part(case, None).filter(|_| case != ty) {
                                 Some(own) => b.own(op, &own, case, values),
                                 None => b.fields(op, case, values),
                             }
@@ -387,7 +403,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             TyKind::Union(members) => {
                 let members = members.clone();
                 self.by_case(op, ty, &members, values, |b, op, member, values| {
-                    b.part(op, member, values)
+                    b.part_of(op, member, Some(ty), values)
                 })
             }
             _ => match ty.as_builtin(db) {
@@ -476,7 +492,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 .iter()
                 .map(|&v| m.coerce(Operand::Local(v), ty, case))
                 .collect();
-            let mut r = m.case_part(op, case, values, &mut each);
+            let mut r = m.case_part(op, case, ty, values, &mut each);
             if op == Derived::Hash {
                 r = m.mix(int(k as i128), r);
             }
@@ -487,18 +503,19 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         Operand::Local(out)
     }
 
-    /// One case's part: a tag is all there is to its value.
+    /// The part of one case of `of`: a tag is all there is to its value.
     fn case_part(
         &mut self,
         op: Derived,
         case: Ty<'db>,
+        of: Ty<'db>,
         values: Vec<Operand<'db>>,
         each: &mut impl FnMut(&mut Self, Derived, Ty<'db>, Vec<Operand<'db>>) -> Operand<'db>,
     ) -> Operand<'db> {
         let db = self.db;
         if let TyKind::Named(item, _) = case.kind(db)
             && let TypeDefKind::Tag = type_def(db, self.program, *item).kind
-            && self.own_part(case).is_none()
+            && self.own_part(case, Some(of)).is_none()
         {
             return match op {
                 Derived::Show => Operand::Const(Constant::Str(item.name(db).text(db).clone())),

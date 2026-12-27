@@ -421,7 +421,12 @@ impl<'a, 'db> Infer<'a, 'db> {
             self.unresolved(&positional, fields);
             return self.err_ty();
         }
-        if matches!(selection, Selection::NoneViable)
+        let lifts = match selection {
+            Selection::One(i) => self.shows_members(candidates[i].function, &positional),
+            Selection::NoneViable => true,
+            Selection::Several(_) => false,
+        };
+        if lifts
             && let Some(ty) = self.lift(
                 id,
                 callee,

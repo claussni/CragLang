@@ -448,6 +448,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                         // structure; in a local, so its type stays known.
                         StrPart::Expr(e) => {
                             let part_ty = self.ty(*e);
+                            if !crag_types::is_text(db, self.program, part_ty) {
+                                let at = self.owner.module(db);
+                                self.closed::<()>(Derived::Show, part_ty, &[], at);
+                            }
                             let op = self.expr(*e);
                             ops.push(Operand::Local(self.materialize(op, part_ty)));
                         }

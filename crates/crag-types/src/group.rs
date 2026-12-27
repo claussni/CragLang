@@ -394,6 +394,37 @@ pub fn result_type<'db>(
     }
 }
 
+/// What a function's signature says it gives: the written result, or where
+/// none is written what its body gives without the errors. By this a function
+/// is chosen, for a form as for a call (§4 item 3, §5.6.1).
+pub(crate) fn stated_result<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+) -> Option<Ty<'db>> {
+    let written = signature(db, program, function).result;
+    written.or_else(|| {
+        Some(success_members(
+            db,
+            program,
+            result_type(db, program, function)?,
+        ))
+    })
+}
+
+/// The errors that a function can give and its signature does not state.
+pub(crate) fn unstated_errors<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+) -> Ty<'db> {
+    let given = result_type(db, program, function).unwrap_or(Ty::never(db));
+    let stated = signature(db, program, function).result;
+    let errors = error_members(db, program, given).members(db).into_iter();
+    let unstated = errors.filter(|&e| stated.is_none_or(|s| !is_subtype(db, program, e, s)));
+    normalize(db, program, unstated.collect()).0
+}
+
 fn result_cycle<'db>(
     _db: &'db dyn Db,
     _id: crag_db::Id,
