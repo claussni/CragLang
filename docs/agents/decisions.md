@@ -1785,3 +1785,34 @@ Format:
 - Decision: §4.2 settles that they are errors. A task of its own, after
   steps 1, 2 and 2a of the plan `resource-declaration`.
 - By: the session, from the text of §4.2
+
+## 2026-12-27: Which function writes or compares a part (resource-declaration, steps 2 and 2a, round 6)
+- Context: rulings 47, 48 and 50; §3.9, §4, §4.2, §5.6.1, §19.11. Inference
+  and MIR each decided which function of a part the derived `show`, `equals`,
+  `compare` and `hash` call, and disagreed on one that may give an error.
+- Decision: `crag_types::derive` answers both whether a type fits a derived
+  form and which functions its parts call, in one walk. MIR looks the answer
+  up. A function that gives more than the form says does not count, so a
+  part of another module's `opaque` type then does not fit; in the type's own
+  module the structure serves.
+- Errors left to inference are known only once every body is typed. While a
+  body is inferred, a function counts by its written result; `Infer::settle`
+  asks again at the end of `body_types`, resolves a call anew whose callee
+  does not fit after all, and decides what writes each interpolated value.
+  No type of another body depends on it, so it makes no cycle.
+- An unbounded type parameter does not fit `Show`, for a direct call as for
+  an interpolation. `Eq`, `Ordered` and `Hash` still accept one: std's
+  collections compare elements without a bound. That part of the known gap of
+  this date stays open.
+- An overloaded function used as a value is ranked by specificity against the
+  parameters of the expected function type, as in a call (§5.6.1). Without
+  it `xs.map(show)` was ambiguous for every type with a `show` of its own and
+  for `T: Show`, the only spelling left.
+- The REPL still writes a value that does not fit `Show`, but one of another
+  module's `opaque` type in it as `<a value of type Locked>`. The driver
+  replaces the shapes by name, so a visible type of the same name is closed
+  too.
+- Alternatives: asking for inferred errors while inferring (rejected: a
+  `show` that writes its own parts asks for its own result); a protocol
+  message with a second table for the REPL (rejected: more than it needs).
+- By: implementer, 2026-12-27

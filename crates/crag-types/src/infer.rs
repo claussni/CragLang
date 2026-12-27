@@ -53,8 +53,8 @@ use crate::def::{
 use crate::effect::{EffectSet, Inferred, Walker};
 use crate::escape::{EscapeLevel, EscapeWalker, Escapes};
 use crate::generic::{
-    CallSite, Filling, FitError, Slot, bind, check_markers, declared_functions, function_at,
-    instantiate, mentions, slots, type_param_names,
+    CallSite, Filling, FitError, Slot, bind, check_markers, function_at, instantiate, mentions,
+    slots, type_param_names,
 };
 use crate::group::{
     GroupMember, error_type, function_effects, group_of, param_escapes, result_type,
@@ -74,6 +74,7 @@ mod narrow;
 mod pattern;
 mod resource;
 mod select;
+mod settle;
 mod stmt;
 mod value;
 
@@ -81,6 +82,18 @@ mod value;
 /// that ask for a success type or a value's type.
 pub fn infer<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> InferenceResult<'db> {
     infer_in_group(db, program, owner, &[])
+}
+
+/// As `infer`, with what depends on the errors that other functions leave
+/// to inference: which function writes or compares a part of a value, and
+/// whether one does. No type of another body depends on it, so it may ask
+/// for them.
+pub fn infer_settled<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: Owner<'db>,
+) -> InferenceResult<'db> {
+    infer_body(db, program, owner, &[], true)
 }
 
 /// The types of one body while the errors of its group are solved: a call
@@ -91,6 +104,16 @@ pub fn infer_in_group<'db>(
     program: Program,
     owner: Owner<'db>,
     group: &[GroupMember<'db>],
+) -> InferenceResult<'db> {
+    infer_body(db, program, owner, group, false)
+}
+
+fn infer_body<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: Owner<'db>,
+    group: &[GroupMember<'db>],
+    settle: bool,
 ) -> InferenceResult<'db> {
     let body = hir_body(db, program, owner);
     let generic_owner = match owner {
@@ -111,6 +134,8 @@ pub fn infer_in_group<'db>(
         optional: Vec::new(),
         iterations: Vec::new(),
         shows: Vec::new(),
+        interpolated: Vec::new(),
+        settled: false,
         sent: Vec::new(),
         consumes: Vec::new(),
         trap_handlers: Vec::new(),
@@ -158,6 +183,9 @@ pub fn infer_in_group<'db>(
             None
         }
     };
+    if settle {
+        cx.settle();
+    }
     // Effects matter for what runs: functions, tests, module-level values,
     // which compile-time evaluation runs only without them (§3.14, §18.4),
     // and the defaults of fields, which must have none.
@@ -278,6 +306,11 @@ struct Infer<'a, 'db> {
     optional: Vec<(ExprId, Optional<'db>)>,
     iterations: Vec<(ExprId, Iteration<'db>)>,
     shows: Vec<(ExprId, Filling<'db>)>,
+    /// The interpolated values, with the type of what is written by a
+    /// `show`.
+    interpolated: Vec<(ExprId, Ty<'db>)>,
+    /// Whether the body is typed and `settle` runs.
+    settled: bool,
     trap_handlers: Vec<(ExprId, Ty<'db>)>,
     sent: Vec<ExprId>,
     /// The consume calls made on a resource binding (§23.3.4).

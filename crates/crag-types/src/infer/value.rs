@@ -468,6 +468,12 @@ impl<'a, 'db> Infer<'a, 'db> {
         } else {
             fitting
         };
+        let fitting = match expected {
+            Some(expected) if fitting.len() > 1 => {
+                self.most_fitting(id, &candidates, fitting, expected)
+            }
+            _ => fitting,
+        };
         if fitting.is_empty()
             && let Some(ty) = self.lift_value(id, &candidates, targs.as_deref(), expected)
         {
@@ -530,6 +536,40 @@ impl<'a, 'db> Infer<'a, 'db> {
                 self.err_ty()
             }
         }
+    }
+
+    /// Of several functions that fit an expected function type, the most
+    /// specific for its parameters, as in a call (§5.6.1). A name that fits
+    /// several members of a union of function types is ambiguous.
+    fn most_fitting<'t>(
+        &self,
+        id: ExprId,
+        candidates: &[Candidate<'db>],
+        fitting: Vec<&'t (usize, Ty<'db>, Vec<Ty<'db>>)>,
+        expected: Ty<'db>,
+    ) -> Vec<&'t (usize, Ty<'db>, Vec<Ty<'db>>)> {
+        let db = self.db;
+        let functions = expected.members(db).into_iter();
+        let mut params = functions.filter_map(|m| match m.kind(db) {
+            TyKind::Fn { params, .. } => Some(params.clone()),
+            _ => None,
+        });
+        let (Some(params), None) = (params.next(), params.next()) else {
+            return fitting;
+        };
+        let args: Vec<Arg<'db>> = params.iter().map(|&p| Arg::Typed(id, p)).collect();
+        let viable: Vec<_> = fitting
+            .iter()
+            .copied()
+            .filter(|(i, ..)| self.bounds_hold(&candidates[*i], &args, &[], false, None))
+            .collect();
+        let fitting = if viable.is_empty() { fitting } else { viable };
+        let ranked: Vec<Ranked<'db>> = fitting
+            .iter()
+            .map(|(i, ..)| self.ranked(&candidates[*i], &args, &[], false))
+            .collect();
+        let best = most_specific(db, self.program, &ranked);
+        best.into_iter().map(|k| fitting[k]).collect()
     }
 
     /// An overloaded function used as a value whose expected parameters

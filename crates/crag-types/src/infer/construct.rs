@@ -179,8 +179,8 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// An interpolated value is written by the `show` its type has where
-    /// the string is, unless the runtime's walk writes it; a string or a
-    /// code point is written as it is (§19.11).
+    /// the string is, which `settle` looks up; a string or a code point is
+    /// written as it is (§19.11).
     pub(super) fn interpolated(&mut self, id: ExprId, ty: Ty<'db>) {
         let (db, program) = (self.db, self.program);
         // A union's members that are text are written as they are too, and
@@ -190,12 +190,9 @@ impl<'a, 'db> Infer<'a, 'db> {
             .into_iter()
             .filter(|&m| !is_text(db, program, m))
             .collect();
-        if rest.is_empty() {
-            return;
-        }
-        let shown = self.join_all(rest);
-        if let Some(filling) = crate::generic::written_show(db, program, shown, self.call_site()) {
-            self.shows.push((id, filling));
+        if !rest.is_empty() {
+            let shown = self.join_all(rest);
+            self.interpolated.push((id, shown));
         }
     }
 

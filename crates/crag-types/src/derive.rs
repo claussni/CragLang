@@ -30,18 +30,10 @@ use crag_hir::{
 };
 
 use crate::def::{TypeDefKind, signature, type_def};
-use crate::generic::{CallSite, Filling, form_def, own_filling};
+use crate::generic::{CallSite, Filling, Within, form_def, own_filling};
 use crate::relate::{fields_of, parent, record_subtypes, subst};
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
-
-/// The form a prelude function derives, by its name, and back.
-const DERIVED: [(&str, &str); 4] = [
-    ("equals", "Eq"),
-    ("compare", "Ordered"),
-    ("hash", "Hash"),
-    ("show", "Show"),
-];
 
 /// One of the prelude's derived functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
@@ -60,6 +52,16 @@ impl Derived {
             Derived::Compare => "compare",
             Derived::Hash => "hash",
             Derived::Show => "show",
+        }
+    }
+
+    /// The form it derives.
+    pub fn form(self) -> &'static str {
+        match self {
+            Derived::Equals => "Eq",
+            Derived::Compare => "Ordered",
+            Derived::Hash => "Hash",
+            Derived::Show => "Show",
         }
     }
 
@@ -153,46 +155,6 @@ pub fn derived_parts<'db>(
     }
 }
 
-/// The parts of a type's values, at any depth, that have a function of
-/// the form of their own where `at` is, each with that function: the
-/// functions the derived one for the type calls (§19.11). A part with one
-/// is not looked into. Only named types and type parameters have one; the
-/// prelude's functions of numbers and text agree with the runtime's walk.
-pub(crate) fn own_parts<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    op: Derived,
-    ty: Ty<'db>,
-    at: CallSite<'db>,
-) -> Vec<(Ty<'db>, Filling<'db>)> {
-    let Some(result) =
-        derived_function(db, program, op).and_then(|f| signature(db, program, f).result)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen = vec![ty];
-    let mut pending: std::collections::VecDeque<Ty<'db>> =
-        derived_parts(db, program, op, ty).into();
-    while let Some(part) = pending.pop_front() {
-        if seen.contains(&part) {
-            continue;
-        }
-        seen.push(part);
-        let own = match part.kind(db) {
-            TyKind::Named(..) | TyKind::Param(..) => {
-                own_filling(db, program, op.name(), &vec![part; op.arity()], result, at)
-            }
-            _ => None,
-        };
-        match own {
-            Some(filling) => out.push((part, filling)),
-            None => pending.extend(derived_parts(db, program, op, part)),
-        }
-    }
-    out
-}
-
 /// Whether a type forbids the form named `form`, itself or through a
 /// parent (§3.11).
 pub fn bans(db: &dyn Db, program: Program, ty: Ty<'_>, form: &str) -> bool {
@@ -214,117 +176,200 @@ pub fn bans(db: &dyn Db, program: Program, ty: Ty<'_>, form: &str) -> bool {
     false
 }
 
-/// Whether one of the prelude's derived functions may serve these type
-/// arguments where `at` calls it; otherwise the form and the type.
-pub(crate) fn derivable<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    function: ItemId<'db>,
-    args: &[Ty<'db>],
-    at: ModuleId,
-) -> Result<(), (&'static str, Ty<'db>)> {
-    if function.module(db).path(db) != PRELUDE {
-        return Ok(());
-    }
-    let name = function.name(db).text(db);
-    let Some(&(_, form)) = DERIVED.iter().find(|(f, _)| f == name) else {
-        return Ok(());
-    };
-    if signature(db, program, function).type_params != 1 {
-        return Ok(());
-    }
-    match args.first() {
-        Some(&ty) if !derives(db, program, form, ty, at, &mut Vec::new()) => Err((form, ty)),
-        _ => Ok(()),
-    }
+/// Whether an opaque type exposes no fields in this module, being declared
+/// in another (§3.9).
+fn hidden<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>, at: ModuleId) -> bool {
+    let body = hir_body(db, program, Owner::Item(item));
+    body.type_decl.as_ref().is_some_and(|d| d.opaque) && *item.module(db) != at
 }
 
-/// Whether a type fits a derived form by its structure.
-fn derives<'db>(
+/// A type that a derived form is being asked of, around the one asked now.
+/// A type that comes back to itself fits if the rest of it does.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked<'a, 'db> {
+    op: Derived,
+    ty: Ty<'db>,
+    outer: Option<&'a Asked<'a, 'db>>,
+}
+
+/// Whether a type fits a derived form by its structure where `at` is: the
+/// parts of its values, at any depth, that have a function of the form of
+/// their own there, each with that function, which the derived one calls
+/// (§19.11). None if some part has neither such a function nor a structure
+/// that fits. This is the one place that says which function writes or
+/// compares a part, and it takes only what gives no more than the form says
+/// (§4): what MIR finds no function for, it walks into.
+///
+/// A type asked for while it is being asked has no parts here: it is the
+/// one around it (`Asked`).
+pub(crate) fn derive<'db>(
     db: &'db dyn Db,
     program: Program,
-    form: &str,
+    op: Derived,
     ty: Ty<'db>,
-    at: ModuleId,
-    seen: &mut Vec<Ty<'db>>,
-) -> bool {
-    if seen.contains(&ty) {
-        return true;
+    at: CallSite<'db>,
+    within: Within<'_, 'db>,
+) -> Option<Vec<(Ty<'db>, Filling<'db>)>> {
+    let around = std::iter::successors(within.asked, |a| a.outer);
+    if around.into_iter().any(|a| a.op == op && a.ty == ty) {
+        return Some(Vec::new());
     }
-    if bans(db, program, ty, form) {
-        return false;
-    }
-    // The automatic forms that compare values are switched off for a
-    // resource type (§23.2 rule 8).
-    if matches!(form, "Eq" | "Ordered") && crate::resource::resource_type(db, program, ty) {
-        return false;
-    }
-    let parts = |seen: &mut Vec<Ty<'db>>, parts: Vec<Ty<'db>>| {
-        seen.push(ty);
-        parts
-            .into_iter()
-            .all(|t| fits(db, program, form, t, at, seen))
+    let asked = Asked {
+        op,
+        ty,
+        outer: within.asked,
     };
-    match ty.kind(db) {
-        TyKind::Error | TyKind::Param(..) => true,
-        TyKind::Fn { .. } => false,
-        TyKind::Union(members) => parts(seen, members.clone()),
-        TyKind::Record { fields, .. } => parts(seen, fields.iter().map(|(_, t)| *t).collect()),
-        TyKind::Builtin(builtin, args) => match builtin {
-            Builtin::List => parts(seen, args.clone()),
-            // Maps and sets have no order.
-            Builtin::Map | Builtin::Set => form != "Ordered" && parts(seen, args.clone()),
-            Builtin::Ref | Builtin::Ext | Builtin::Dur | Builtin::Slot | Builtin::Lazy => false,
-            // A 32-bit float's bits do not order it.
-            Builtin::CF32 => form != "Ordered",
-            _ => true,
-        },
-        TyKind::Named(item, _) => {
-            // Outside its module, an opaque type exposes no fields.
-            let opaque = hir_body(db, program, Owner::Item(*item))
-                .type_decl
-                .as_ref()
-                .is_some_and(|d| d.opaque);
-            if opaque && *item.module(db) != at {
-                return false;
+    let within = within.asking(&asked);
+    let result = derived_function(db, program, op).and_then(|f| signature(db, program, f).result);
+    let mut walk = Walk {
+        db,
+        program,
+        op,
+        result,
+        at,
+        within,
+        seen: Vec::new(),
+        own: Vec::new(),
+        subtypes: Vec::new(),
+    };
+    if !walk.derives(ty) {
+        return None;
+    }
+    // A value may be of a subtype, whose own functions count; whether the
+    // subtype fits is not asked, as the type fits by its own fields.
+    while let Some(subtype) = walk.subtypes.pop() {
+        walk.fits(subtype);
+    }
+    Some(walk.own)
+}
+
+struct Walk<'a, 'db> {
+    db: &'db dyn Db,
+    program: Program,
+    op: Derived,
+    /// What the form's function gives. None without one in the prelude.
+    result: Option<Ty<'db>>,
+    at: CallSite<'db>,
+    within: Within<'a, 'db>,
+    seen: Vec<Ty<'db>>,
+    own: Vec<(Ty<'db>, Filling<'db>)>,
+    /// The subtypes of the record types met.
+    subtypes: Vec<Ty<'db>>,
+}
+
+impl<'db> Walk<'_, 'db> {
+    /// Whether a part fits: by a function of its own, or by its structure.
+    fn fits(&mut self, ty: Ty<'db>) -> bool {
+        if self.seen.contains(&ty) {
+            return true;
+        }
+        if bans(self.db, self.program, ty, self.op.form()) {
+            return false;
+        }
+        match self.own_function(ty) {
+            Some(own) => {
+                self.seen.push(ty);
+                self.own.push((ty, own));
+                true
             }
-            match fields_of(db, program, ty) {
-                Some(fields) => parts(seen, fields.into_iter().map(|(_, t)| t).collect()),
-                None => true,
+            None => self.derives(ty),
+        }
+    }
+
+    /// The function of its own a part has. The prelude's functions of
+    /// numbers and text agree with the runtime's walk.
+    fn own_function(&self, ty: Ty<'db>) -> Option<Filling<'db>> {
+        match ty.kind(self.db) {
+            TyKind::Error => return None,
+            TyKind::Builtin(_, args) if args.is_empty() => return None,
+            _ => {}
+        }
+        let params = vec![ty; self.op.arity()];
+        let (name, result) = (self.op.name(), self.result?);
+        own_filling(
+            self.db,
+            self.program,
+            name,
+            &params,
+            result,
+            self.at,
+            self.within,
+        )
+    }
+
+    /// Whether a type fits by its structure.
+    fn derives(&mut self, ty: Ty<'db>) -> bool {
+        let (db, program, op) = (self.db, self.program, self.op);
+        if self.seen.contains(&ty) {
+            return true;
+        }
+        if bans(db, program, ty, op.form()) {
+            return false;
+        }
+        // The automatic forms that compare values are switched off for a
+        // resource type (§23.2 rule 8).
+        if matches!(op, Derived::Equals | Derived::Compare)
+            && crate::resource::resource_type(db, program, ty)
+        {
+            return false;
+        }
+        self.seen.push(ty);
+        match ty.kind(db) {
+            TyKind::Error => true,
+            // What a type parameter stands for is shown by the caller's
+            // `show`, which a bound asks for (§4.2, §19.11). The prelude
+            // still compares and hashes values of any type.
+            TyKind::Param(..) => op != Derived::Show,
+            TyKind::Fn { .. } => false,
+            TyKind::Union(members) => self.all(members.clone()),
+            TyKind::Record { fields, .. } => self.all(fields.iter().map(|(_, t)| *t).collect()),
+            TyKind::Builtin(builtin, args) => match builtin {
+                Builtin::List => self.all(args.clone()),
+                // Maps and sets have no order.
+                Builtin::Map | Builtin::Set => op != Derived::Compare && self.all(args.clone()),
+                Builtin::Ref | Builtin::Ext | Builtin::Dur | Builtin::Slot | Builtin::Lazy => false,
+                // A 32-bit float's bits do not order it.
+                Builtin::CF32 => op != Derived::Compare,
+                _ => true,
+            },
+            TyKind::Named(item, _) => {
+                if hidden(db, program, *item, self.at.module) {
+                    return false;
+                }
+                let Some(fields) = fields_of(db, program, ty) else {
+                    return self.all(derived_parts(db, program, op, ty));
+                };
+                self.subtypes.extend(record_subtypes(db, program, ty));
+                self.all(fields.into_iter().map(|(_, t)| t).collect())
             }
         }
     }
+
+    fn all(&mut self, parts: Vec<Ty<'db>>) -> bool {
+        parts.into_iter().all(|ty| self.fits(ty))
+    }
 }
 
-/// Whether a part of a type fits a derived form: by a function of its own
-/// where `at` is, or by its structure.
-fn fits<'db>(
+/// The opaque types of other modules than `at` that a value of a type may
+/// hold, whose fields are not to be shown there (§3.9).
+pub fn hidden_types<'db>(
     db: &'db dyn Db,
     program: Program,
-    form: &str,
     ty: Ty<'db>,
     at: ModuleId,
-    seen: &mut Vec<Ty<'db>>,
-) -> bool {
-    !bans(db, program, ty, form)
-        && (own_function(db, program, form, ty, at) || derives(db, program, form, ty, at, seen))
-}
-
-/// Whether a function of the form's, not the derived one, takes exactly
-/// the type where `at` is.
-fn own_function(db: &dyn Db, program: Program, form: &str, ty: Ty<'_>, at: ModuleId) -> bool {
-    let Some(&(slot, _)) = DERIVED.iter().find(|(_, f)| *f == form) else {
-        return false;
-    };
-    let name = Name::new(db, slot.to_string());
-    let Some(Resolution::Value { functions, .. }) = module_scope(db, program, at).resolve(name)
-    else {
-        return false;
-    };
-    functions.iter().any(|&f| {
-        let sig = signature(db, program, f);
-        sig.type_params == 0 && sig.params.first().is_some_and(|p| p.ty == ty)
-    })
+) -> Vec<ItemId<'db>> {
+    let (mut seen, mut pending, mut out) = (Vec::new(), vec![ty], Vec::new());
+    while let Some(ty) = pending.pop() {
+        if seen.contains(&ty) {
+            continue;
+        }
+        seen.push(ty);
+        match ty.kind(db) {
+            TyKind::Named(item, _) if hidden(db, program, *item, at) => out.push(*item),
+            _ => pending.extend(derived_parts(db, program, Derived::Show, ty)),
+        }
+    }
+    out
 }
 
 /// The functions of a module that would make a type fit a form it forbids:

@@ -482,7 +482,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// the typed arguments fix; a candidate whose bounds fail is not
     /// viable. While one is open, only the markers of the others are asked:
     /// each is decided from its type argument alone (§4.2).
-    fn bounds_hold(
+    pub(super) fn bounds_hold(
         &self,
         candidate: &Candidate<'db>,
         positional: &[Arg<'db>],
@@ -548,7 +548,7 @@ impl<'a, 'db> Infer<'a, 'db> {
 
     /// A candidate as ranking sees it: the declared type of the parameter
     /// each argument goes to.
-    fn ranked(
+    pub(super) fn ranked(
         &self,
         candidate: &Candidate<'db>,
         positional: &[Arg<'db>],
@@ -584,14 +584,11 @@ impl<'a, 'db> Infer<'a, 'db> {
 
     /// The functions a name may call: declared functions, and the slots
     /// of the generic function being checked, one per bound that requires
-    /// the form's function, or the functions that stand for them.
+    /// the form's function.
     pub(super) fn candidates(&self, functions: &[ItemId<'db>]) -> Vec<Candidate<'db>> {
         let db = self.db;
-        let own = self.generic.map_or_else(Vec::new, |item| {
-            declared_functions(db, self.program, item, functions)
-        });
         let mut candidates = Vec::new();
-        for function in functions.iter().copied().chain(own) {
+        for &function in functions {
             if *function.kind(db) == ItemKind::Slot {
                 for (k, slot) in self.slots().iter().enumerate() {
                     if slot.function == function {
@@ -701,6 +698,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         CallSite {
             module: self.module,
             caller: self.generic,
+            settled: self.settled,
         }
     }
 
