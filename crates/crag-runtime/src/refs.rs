@@ -33,6 +33,13 @@
 //! keeps the cell's reference until no task can still read it, which the
 //! epochs decide (`epoch`).
 //!
+//! That would delay a dispose handler, which runs right after the update that
+//! drops the value (Specification §13.3), for as long as any task reads any
+//! ref. So a read of a value that may have some takes references of its own
+//! (`Cell::try_take`), for which it holds the cell for a moment, and the write
+//! gives up the cell's reference at once. The type says which way a cell goes:
+//! generated code marks its list type with `REF_DISPOSES`.
+//!
 //! A write takes its version from a clock the whole process shares, so the
 //! versions of all cells are ordered, as transactions need (§11.7.7). It
 //! takes it while it holds the lock and before it stores, so that a write
@@ -47,12 +54,14 @@ use std::sync::atomic::Ordering;
 
 use crate::sync::{AtomicU64, fence};
 
+use crag_abi::ElementLayout;
+
 use crate::cancel::stop_if_due;
-use crate::epoch::{pin, retire, unpin};
+use crate::dropped::{self, closed};
+use crate::epoch::{pin, retire};
 use crate::fiber::{TaskContext, Worker};
 use crate::heap::Heap;
 use crate::rc::{Types, release_value, retain_value};
-use crate::signals::signals_of;
 use crate::stm::{conflicted, running};
 use crate::system::Words;
 
@@ -79,6 +88,10 @@ loom::lazy_static! {
 /// The bit of the clock that is set while a transaction runs alone
 /// (§11.7.7): every other write backs out until it is clear.
 const ALONE: u64 = 1 << 63;
+
+/// The bit of a cell's version that is set while a read takes references of
+/// its value (`Cell::try_take`): no write gets the lock then.
+const HELD: u64 = 1 << 61;
 
 /// The clock, as a transaction reads it when it starts.
 pub(crate) fn clock() -> u64 {
@@ -154,21 +167,53 @@ impl Cell {
 
     /// The version and the value, unless a write is under way.
     pub(crate) fn try_read(&self) -> Option<(u64, [u64; 2])> {
-        let version = self.version.load(Ordering::Acquire);
+        let version = self.version();
         if version & 1 != 0 {
             return None;
         }
         let words = self.value.each_ref().map(|w| w.load(Ordering::Relaxed));
         fence(Ordering::Acquire);
-        (self.version.load(Ordering::Relaxed) == version).then_some((version, words))
+        (self.version.load(Ordering::Relaxed) & !HELD == version).then_some((version, words))
+    }
+
+    /// The version and the value, unless a write is under way, with a
+    /// reference for each box in the value, which is laid out as `layout`
+    /// says. No write gets the lock meanwhile, so the cell's own references
+    /// are there.
+    ///
+    /// # Safety
+    ///
+    /// The cell holds such a value.
+    pub(crate) unsafe fn try_take(&self, layout: &ElementLayout) -> Option<(u64, [u64; 2])> {
+        let mut spins = 0;
+        loop {
+            let version = self.version();
+            if version & 1 != 0 {
+                return None;
+            }
+            let held = self.version.compare_exchange(
+                version,
+                version | HELD,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            );
+            if held.is_ok() {
+                let mut words = self.words();
+                // SAFETY: as the caller promises, and the cell keeps the value.
+                unsafe { retain_value(words.as_mut_ptr().cast(), layout) };
+                self.unlock(version);
+                return Some((version, words));
+            }
+            back_off(&mut spins);
+        }
     }
 
     /// The version, with the lock bit.
     pub(crate) fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+        self.version.load(Ordering::Acquire) & !HELD
     }
 
-    /// Locks the cell if it still holds `version`.
+    /// Locks the cell if it still holds `version`, and no read holds it.
     pub(crate) fn lock(&self, version: u64) -> bool {
         let locked = self
             .version
@@ -183,7 +228,7 @@ impl Cell {
     fn lock_any(&self) -> u64 {
         let mut spins = 0;
         loop {
-            let version = self.version.load(Ordering::Relaxed);
+            let version = self.version();
             if version & 1 == 0 && self.lock(version) {
                 return version;
             }
@@ -191,7 +236,7 @@ impl Cell {
         }
     }
 
-    /// The value of a cell that no other task can have.
+    /// The value of a cell that no other task can write.
     pub(crate) fn words(&self) -> [u64; 2] {
         self.value.each_ref().map(|w| w.load(Ordering::Relaxed))
     }
@@ -218,38 +263,9 @@ impl Cell {
             self.unlock(version);
             return None;
         };
-        Some(self.replace_as(new, words))
-    }
-
-    /// As `replace`, for the task that runs alone, whose writes go on.
-    fn replace_alone(&self, words: [u64; 2]) -> [u64; 2] {
-        self.replace_as(tick_alone(), words)
-    }
-
-    fn replace_as(&self, new: u64, words: [u64; 2]) -> [u64; 2] {
         let old = self.store(words);
         self.unlock(new);
-        old
-    }
-}
-
-/// Replaces the value of a cell for the task of `ctx`, which locked it from
-/// `version`, unless another runs alone. This one may, in a dispose handler of
-/// the block that does.
-///
-/// # Safety
-///
-/// Called by the body of a runtime function for the fiber of `ctx`.
-unsafe fn replace(
-    ctx: &TaskContext,
-    cell: &Cell,
-    version: u64,
-    words: [u64; 2],
-) -> Option<[u64; 2]> {
-    // SAFETY: as the caller promises.
-    match crate::stm::runs_alone(unsafe { &*ctx.fiber.load(Ordering::Relaxed) }) {
-        true => Some(cell.replace_alone(words)),
-        false => cell.replace(version, words),
+        Some(old)
     }
 }
 
@@ -264,14 +280,10 @@ unsafe fn parts<'a>(ctx: &TaskContext) -> (&'a mut Heap, &'a Arc<Types>) {
     unsafe { Worker::heap_and_shared_types(ctx.worker.load(Ordering::Relaxed)) }
 }
 
-/// A read or an update ended: the task borrows no value any more, unless a
-/// dispose handler in an update closure did it.
-fn end_borrow(ctx: &TaskContext, heap: &mut Heap) {
-    // SAFETY: called by a runtime function of the fiber.
-    if !unsafe { signals_of(ctx) }.in_block() {
-        unpin(ctx, heap);
-    }
-}
+/// A value that a read took references of: its words, its list type, and how
+/// many blocks were open then, with the read's or the transaction's. The task
+/// gives it up when that block is over (`dropped::closed`).
+pub(crate) type Taken = ([u64; 2], u64, u32);
 
 /// Ends the updates of the fiber past the first `blocks` blocks, once the
 /// transactions among those are aborted: they write nothing.
@@ -281,10 +293,56 @@ fn end_borrow(ctx: &TaskContext, heap: &mut Heap) {
 /// Called on the system stack while a worker runs the fiber of `ctx`.
 pub(crate) unsafe fn unwind(ctx: &TaskContext, blocks: u32) {
     // SAFETY: as the caller promises.
-    let (signals, (heap, types)) = unsafe { (signals_of(ctx), parts(ctx)) };
-    while signals.blocks() > blocks {
-        signals.fail(heap, types);
-        end_borrow(ctx, heap);
+    let (fiber, (heap, types)) = unsafe { (&mut *ctx.fiber.load(Ordering::Relaxed), parts(ctx)) };
+    while fiber.signals.blocks() > blocks {
+        fiber.signals.fail(heap, types);
+        closed(fiber, heap, types);
+    }
+}
+
+/// `rt_ref_read` and `rt_ref_take`, which has the list type.
+///
+/// # Safety
+///
+/// As for those.
+unsafe fn read(ctx: &TaskContext, cell: *const Cell, list: Option<u64>, out: *mut u64) -> u64 {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let types = parts(ctx).1;
+        let fiber = &mut *ctx.fiber.load(Ordering::Relaxed);
+        if let Some(log) = running(ctx) {
+            let words = match list {
+                Some(list) => log.take(types, cell, list, &mut fiber.taken),
+                None => log.read(cell),
+            };
+            let words = words.unwrap_or_else(|| {
+                conflicted(ctx);
+                [0, 0]
+            });
+            out.cast::<[u64; 2]>().write_unaligned(words);
+            return 0;
+        }
+        dropped::open(fiber);
+        let (version, words) = match list {
+            Some(list) => {
+                let layout = types.ref_cell_of(list);
+                let mut spins = 0;
+                let read = loop {
+                    match (*cell).try_take(layout) {
+                        Some(read) => break read,
+                        None => back_off(&mut spins),
+                    }
+                };
+                fiber.taken.push((read.1, list, fiber.signals.blocks()));
+                read
+            }
+            None => {
+                pin(ctx);
+                (*cell).read()
+            }
+        };
+        out.cast::<[u64; 2]>().write_unaligned(words);
+        version
     }
 }
 
@@ -297,24 +355,21 @@ system_stack_fn!(
     /// The cell is live, and there is room for two words at `out`.
     fn rt_ref_read(ctx: *const TaskContext, cell: *const Cell, out: *mut u64) -> u64 {
         // SAFETY: as the caller promises.
-        if let Some(log) = unsafe { running(&*ctx) } {
-            // SAFETY: as the caller promises.
-            let words = unsafe { log.read(cell) }.unwrap_or_else(|| {
-                conflicted(unsafe { &*ctx });
-                [0, 0]
-            });
-            // SAFETY: as the caller promises.
-            unsafe { out.cast::<[u64; 2]>().write_unaligned(words) };
-            return 0;
-        }
+        unsafe { read(&*ctx, cell, None, out) }
+    }
+);
+
+system_stack_fn!(
+    /// `rt_ref_take(ctx, cell, list, out) -> version`: see
+    /// `crag_abi::RuntimeFn::RefTake`.
+    ///
+    /// # Safety
+    ///
+    /// The cell is live, its value is of the elements of list type `list`, and
+    /// there is room for two words at `out`.
+    fn rt_ref_take(ctx: *const TaskContext, cell: *const Cell, list: u64, out: *mut u64) -> u64 {
         // SAFETY: as the caller promises.
-        unsafe {
-            pin(&*ctx);
-            signals_of(&*ctx).open();
-            let (version, words) = (*cell).read();
-            out.cast::<[u64; 2]>().write_unaligned(words);
-            version
-        }
+        unsafe { read(&*ctx, cell, Some(list), out) }
     }
 );
 
@@ -370,6 +425,11 @@ framed_fn!(
         } else {
             loop {
                 if !cell.lock(version) {
+                    // A read may hold it.
+                    if cell.version() == version {
+                        std::hint::spin_loop();
+                        continue;
+                    }
                     // The update reruns with a value of its own.
                     // SAFETY: as the caller promises.
                     unsafe {
@@ -382,8 +442,7 @@ framed_fn!(
                     }
                     break crag_abi::REF_CONFLICT;
                 }
-                // SAFETY: as the caller promises.
-                if let Some(old) = unsafe { replace(ctx, cell, version, words) } {
+                if let Some(old) = cell.replace(version, words) {
                     retire(heap, types, old, list);
                     break crag_abi::REF_COMMITTED;
                 }
@@ -391,14 +450,14 @@ framed_fn!(
             }
         };
         // SAFETY: as the caller promises.
-        let signals = unsafe { signals_of(ctx) };
+        let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
         if status == crag_abi::REF_COMMITTED {
-            signals.commit(heap, types);
+            fiber.signals.commit(heap, types);
         } else {
-            let around = signals.blocks().saturating_sub(1);
-            signals.conflict(around, false, heap, types);
+            let around = fiber.signals.blocks().saturating_sub(1);
+            fiber.signals.conflict(around, heap, types);
         }
-        end_borrow(ctx, heap);
+        closed(fiber, heap, types);
         // Before a rerun, too: the attempt wrote nothing.
         stop_if_due(ctx);
         status
@@ -416,8 +475,9 @@ framed_fn!(
         // SAFETY: as the caller promises.
         unsafe {
             let (heap, types) = parts(&*ctx);
-            signals_of(&*ctx).fail(heap, types);
-            end_borrow(&*ctx, heap);
+            let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
+            fiber.signals.fail(heap, types);
+            closed(fiber, heap, types);
             stop_if_due(&*ctx);
         }
     }
@@ -444,7 +504,14 @@ system_stack_fn!(
         if let Some(log) = unsafe { running(&*ctx) } {
             let mut new = [w0, w1];
             // SAFETY: as the caller promises.
-            let Some(mut old) = (unsafe { log.read(cell) }) else {
+            let read = match list & crag_abi::REF_DISPOSES {
+                0 => unsafe { log.read(cell) },
+                _ => unsafe {
+                    let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
+                    log.take(types, cell, list, &mut fiber.taken)
+                },
+            };
+            let Some(mut old) = read else {
                 conflicted(unsafe { &*ctx });
                 // SAFETY: the caller's references to the new value.
                 unsafe {
@@ -474,8 +541,7 @@ system_stack_fn!(
         }
         let mut old = loop {
             let version = cell.lock_any();
-            // SAFETY: as the caller promises.
-            if let Some(old) = unsafe { replace(&*ctx, cell, version, [w0, w1]) } {
+            if let Some(old) = cell.replace(version, [w0, w1]) {
                 break old;
             }
             wait_alone();
@@ -569,9 +635,7 @@ system_stack_fn!(
                 cell.unlock(version);
                 return crag_abi::REF_OVERFLOW;
             };
-            // SAFETY: as the caller promises.
-            let written = unsafe { replace(&*ctx, cell, version, [result, words[1]]) };
-            if written.is_some() {
+            if cell.replace(version, [result, words[1]]).is_some() {
                 return crag_abi::REF_COMMITTED;
             }
             wait_alone();

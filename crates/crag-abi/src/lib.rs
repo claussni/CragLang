@@ -120,7 +120,7 @@ pub const FUEL_OFFSET: i32 = 32;
 /// function found that the running transaction's attempt must rerun
 /// (Implementation Plan §11.7.14). Generated code reads it after each ref
 /// function that reads a cell and leaves the attempt: to its block's handler
-/// inside an `atomic` block, else by `TxThrow`. `TxRetry` clears it.
+/// inside an `atomic` block, else by `TxThrow`. The attempt's end clears it.
 pub const TX_CONFLICT_OFFSET: i32 = 40;
 
 /// Offset of the version word of new ref cells in the task context, which
@@ -128,6 +128,12 @@ pub const TX_CONFLICT_OFFSET: i32 = 40;
 /// `atomic` block a mark that tells the runtime that the cell is the
 /// attempt's own (Specification §9.5.1).
 pub const REF_VERSION_OFFSET: i32 = 48;
+
+/// Added to the list type that a ref function takes when values of the ref's
+/// type may have dispose handlers to run: a read then takes references
+/// (`RuntimeFn::RefTake`), and a write gives up the value it replaces at
+/// once.
+pub const REF_DISPOSES: u64 = 1 << 32;
 
 /// The value the runtime stores in `stack_limit` to force the next check into
 /// the runtime (Plan §11.3.4). The check compares unsigned, so no stack

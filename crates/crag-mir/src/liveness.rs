@@ -64,7 +64,9 @@ pub struct Liveness<'db> {
     /// needs. A call's result is not among them.
     pub live_out: Vec<LocalSet>,
     /// The locals each local's value borrows: the captures of a closure on
-    /// the side stack, for it, its copies and the lazy value it computes.
+    /// the side stack, for it, its copies and the lazy value it computes. Those
+    /// of a signal handler count too, so that what was there before the handler
+    /// is given up after it.
     pub holds: Vec<LocalSet>,
     /// The function values of the signal handlers registered at the end of
     /// each block.
@@ -73,9 +75,11 @@ pub struct Liveness<'db> {
     pub lent: Lent<'db>,
 }
 
-/// The locals each local borrows through the side-stack closures it may
-/// hold.
+/// The locals each local borrows through the side-stack closures and the
+/// signal handlers it may hold.
 pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
+    let statements = body.blocks.iter().flat_map(|block| &block.statements);
+    let handlers: LocalSet = statements.filter_map(registers).collect();
     let mut holds = vec![LocalSet::new(); body.locals.len()];
     loop {
         let mut changed = false;
@@ -88,9 +92,9 @@ pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
                 match rvalue {
                     Rvalue::Closure {
                         captures,
-                        placement: ClosurePlacement::SideStack,
+                        placement,
                         ..
-                    } => {
+                    } if *placement == ClosurePlacement::SideStack || handlers.contains(dst) => {
                         for c in captures {
                             if let Operand::Local(l) = c {
                                 add.insert(*l);

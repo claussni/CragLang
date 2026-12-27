@@ -122,7 +122,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.assign_to(value, Operand::Local(computed), ty);
         self.terminate(Terminator::Jump(join));
         self.switch_to(trapped);
-        self.assign(unit, Rvalue::Intrinsic(Intrinsic::LazyTrap, Vec::new()));
+        self.deliver(Intrinsic::LazyTrap, Vec::new());
         self.terminate(Terminator::Trap {
             kind: TrapKind::Error,
             site: Some(expr),
@@ -363,9 +363,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     otherwise: throw,
                 });
                 self.switch_to(retry);
-                self.assign(unit, Rvalue::Intrinsic(Intrinsic::TxRetry, Vec::new()));
+                self.assign(unit, Rvalue::Intrinsic(Intrinsic::TxDiscard, Vec::new()));
                 self.drain_signals();
                 self.push(Statement::Poll);
+                self.assign(unit, Rvalue::Intrinsic(Intrinsic::TxRetry, Vec::new()));
                 self.terminate(Terminator::Jump(head));
                 self.switch_to(throw);
                 self.throw();
@@ -389,12 +390,13 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalReset, ops));
     }
 
-    /// Delivers the signals an outcome made deliverable.
+    /// Runs the dispose handlers of what a block dropped, if it was the
+    /// outermost, and delivers the signals its outcome made deliverable.
     fn drain_signals(&mut self) {
         self.deliver(Intrinsic::SignalDrain, Vec::new());
     }
 
-    /// An operation that may run signal handlers.
+    /// An operation that may run signal handlers or trap.
     pub(super) fn deliver(&mut self, op: Intrinsic<'db>, args: Vec<Operand<'db>>) {
         let target = self.new_block();
         self.terminate(Terminator::Deliver {

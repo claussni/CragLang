@@ -1997,3 +1997,51 @@ Format:
 - Alternatives: running them in the block, as before; refusing such drops.
 - By: maintainer, 2026-12-27 (recorded by the session; §9.5, §13.3 of the
   live specification, revision 1224)
+
+## 2026-12-27: What a transaction drops (resource-declaration, step 1, round 8)
+- Context: ruling 53; §9.5, §10.4, §11.2, §11.3, §13.1, §13.3; seventh
+  review of step 1. How the runtime keeps what a block drops, and what the
+  old behaviour needed.
+- Decision:
+  1. Order: the dispose handlers come first, then the signals the block
+     emitted, then a cancellation that waited. A signal with `fail` of an
+     inner block takes its turn among the drops, where that block failed.
+     Until now it was delivered in the open block around, whose attempt its
+     handler could see and which could still rerun. A cancelled task runs the
+     dispose handlers and delivers none of the signals, since it stops there.
+  2. In a block the runtime gives generated code no dispose handler to run.
+     What is dropped becomes a list of steps (`dropped`), which the end of the
+     outermost block puts before those that a trap left (`leave`). A signal
+     handler that ends in the block is registered again for the drops it
+     covered, so its closure is always on the heap. A handler under which
+     nothing was dropped costs nothing.
+  3. The handler of a signal that a block delivers runs like a dispose
+     handler as to what is left to do after it: that is set aside. Code in it
+     that ran a block took up the rest before, without the handler it hid.
+  4. A discarded attempt ends in a runtime call of its own, `rt_tx_discard`.
+     The handlers and `retry` signals follow, and `rt_tx_retry` then starts
+     the next attempt. Protocol version 42.
+  5. The stamp of a ref made in an attempt names the attempt, not only the
+     depth of its block. To any other code, and to the same task later, the
+     ref is an ordinary one that was last written before every other. So no
+     stamp has to be taken off before a handler runs.
+  6. A trap undoes the attempt before it gives up what the frames held, so
+     that the values of refs around an inner block go in the order of ruling
+     36.
+  7. A read of a ref whose values may have a dispose handler takes references
+     of its own, and a write gives up the replaced value at once. The type
+     decides, so other refs are read as before. Such a read costs about 20 to
+     25 ns more.
+  8. A lazy value's trap goes to a trap handler of the function that reads it,
+     as the trap of a check does.
+- Gone: the transaction set aside during a dispose handler, the end of a
+  cancelled task's block after 16 reruns, and the analysis of which signal
+  handlers may lie on the side stack. A block still gives up running alone when
+  it waits for a lazy value that another task computes.
+- Alternatives: signals before the dispose handlers (rejected: a signal
+  handler would run before values dropped ahead of the emission are gone, and
+  the signals would need a place in the list); clearing the stamps when the
+  attempt ends (rejected: the list of the cells would keep them alive);
+  keeping a value's memory while its handler runs (rejected: the handler gets
+  the value, and a reader that takes a reference then would revive it).
+- By: implementer, 2026-12-27

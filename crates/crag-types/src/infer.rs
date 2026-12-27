@@ -224,7 +224,6 @@ fn infer_body<'db>(
             };
             let walker = EscapeWalker::new(
                 db,
-                program,
                 body,
                 &cx.bindings,
                 &cx.callees,

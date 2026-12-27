@@ -319,9 +319,8 @@ pub enum Intrinsic<'db> {
     Sleep,
     /// A new ref cell holding the value, a `Ref[T]` (Specification §9.1).
     RefNew,
-    /// Begins a read of the ref cell: the version read, an `Int`. Nothing
-    /// that suspends may come before the read ends with `RefDone` or
-    /// `RefCommit`.
+    /// Begins a read of the ref cell, which ends with `RefDone` or
+    /// `RefCommit`: the version read, an `Int`.
     RefRead,
     /// The value the last `RefRead` of the code read, borrowed from the
     /// cell.
@@ -359,6 +358,8 @@ pub enum Intrinsic<'db> {
     TxCommit,
     /// Closes a block whose value is an error.
     TxAbort,
+    /// Ends the attempt of the outermost block, which must rerun.
+    TxDiscard,
     /// Starts the next attempt of the outermost block.
     TxRetry,
     /// Leaves the attempt from code an `atomic` block of another function
@@ -660,6 +661,7 @@ impl Intrinsic<'_> {
             | Intrinsic::LeaveRegions
             | Intrinsic::TxCommit
             | Intrinsic::TxAbort
+            | Intrinsic::TxDiscard
             | Intrinsic::TxRetry
             | Intrinsic::TxThrow
             | Intrinsic::TxConflicted
@@ -811,6 +813,7 @@ impl Intrinsic<'_> {
             | Intrinsic::TrapCaughtText(_)
             | Intrinsic::TxCommit
             | Intrinsic::TxAbort
+            | Intrinsic::TxDiscard
             | Intrinsic::TxRetry
             | Intrinsic::TxThrow
             | Intrinsic::TxConflicted
@@ -1049,7 +1052,8 @@ pub enum Terminator<'db> {
     },
     /// Emits a signal or delivers those an outcome made deliverable:
     /// `Intrinsic::SignalEmit` or `SignalDrain` with its operands. A signal
-    /// handler may run, so it has the handlers of a call.
+    /// handler may run, so it has the handlers of a call. So has
+    /// `Intrinsic::LazyTrap`, which does not go on.
     Deliver {
         op: Intrinsic<'db>,
         args: Vec<Operand<'db>>,

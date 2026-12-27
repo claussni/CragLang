@@ -28,8 +28,12 @@
 //! again, whether the handler returned or a trap ended it. A trap that goes
 //! on past the code that asked takes them along. A cancellation waits while
 //! a dispose handler runs, and takes effect when the code that asked is
-//! through with them (§10.4). A transaction that the code runs is not the
-//! handler's (`stm::set_aside`).
+//! through with them (§10.4). In an `atomic` block or update closure no
+//! handler runs: its boxes wait until the block is over (`dropped`).
+//!
+//! The handler of a signal that such a block delivers runs among them, and
+//! what is left to do after it is set aside for it in the same way. A
+//! cancellation does not wait for it.
 //!
 //! What a task still held when its code stopped, because it was cancelled
 //! or trapped, or in the signal handlers it inherited, has no generated
@@ -47,12 +51,11 @@ use crate::cancel::{leave_regions, regions, stop_if_due};
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::leave::{Floor, Step, join, step};
-use crate::rc::{Disposal, Types, next_disposal, take_dispose_code};
+use crate::rc::{Disposal, next_disposal, take_dispose_code};
 use crate::sentinel::{StopReason, request};
-use crate::stm::{TxLog, bring_back, set_aside};
 use crate::system::worker_of;
 
-/// A dispose handler that runs.
+/// A dispose handler that runs, or that of a signal a block delivers.
 pub(crate) struct Disposing {
     /// How far below the top of the fiber's stack the call lies that asked
     /// for it, which stays when the stack moves; zero when the worker
@@ -68,21 +71,22 @@ pub(crate) struct Disposing {
     /// The trap a handler of the code around took last, which one that the
     /// dispose handler takes, or that ends it, must not replace.
     caught: (u64, u64, usize, Vec<Frame>),
-    /// The transaction it runs in, set aside until it is over.
-    pub(crate) tx: Option<Box<TxLog>>,
     /// The regions where cancellation waits that the fiber was in
-    /// (`cancel::regions`), but for that transaction.
+    /// (`cancel::regions`).
     regions: u64,
+    /// The reruns of the block between whose attempts it may run.
+    attempts: u32,
+    /// Whether a cancellation waits for it, as for a dispose handler.
+    pub(crate) holds: bool,
 }
 
-/// Records that the handler of a box just taken from the queue runs, for
-/// the call at `depth`.
-pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
+/// Records that a handler runs for the call at `depth`: that of a box just
+/// taken from the queue, or of a signal, which no cancellation waits for.
+pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize, holds: bool) {
     let floor = Floor::now(fiber);
-    let tx = set_aside(fiber);
     let regions = regions(fiber);
     let ctx = &fiber.ctx;
-    ctx.disposes.fetch_add(1, Ordering::SeqCst);
+    ctx.disposes.fetch_add(usize::from(holds), Ordering::SeqCst);
     fiber.disposing.push(Disposing {
         depth,
         queue: heap.take_disposals(),
@@ -98,21 +102,21 @@ pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
             ctx.caught_ret.load(Ordering::Relaxed),
             std::mem::take(&mut fiber.caught_stack),
         ),
-        tx,
         regions,
+        attempts: fiber.tx.as_ref().map_or(0, |log| log.attempts),
+        holds,
     });
 }
 
-/// Records that the handlers that calls at `depth` or deeper asked for run
-/// no more, and brings back what was set aside for them; whether there were
-/// any. They returned, or a trap ended them that the code which asked or the
-/// worker stopped.
-pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, types: &Types, depth: usize) -> bool {
+/// Records that the handlers that calls at `depth` or deeper asked for run no
+/// more, and brings back what was set aside for them; whether a cancellation
+/// waited for any. They returned, or a trap ended them that the code which
+/// asked or the worker stopped.
+pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) -> bool {
     let mut any = false;
     while let Some(done) = fiber.disposing.pop_if(|d| d.depth >= depth) {
-        any = true;
-        fiber.ctx.disposes.fetch_sub(1, Ordering::SeqCst);
-        bring_back(fiber, done.tx, heap, types);
+        any |= done.holds;
+        done.ends(&fiber.ctx);
         join(fiber, heap, done.queue, done.steps, done.side);
         let ctx = &fiber.ctx;
         let (kind, position, ret, stack) = done.caught;
@@ -120,6 +124,9 @@ pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, types: &Types, depth: usi
         ctx.caught_position.store(position, Ordering::Relaxed);
         ctx.caught_ret.store(ret, Ordering::Relaxed);
         fiber.caught_stack = stack;
+        if let Some(log) = &mut fiber.tx {
+            log.attempts = done.attempts;
+        }
     }
     if any {
         left(fiber);
@@ -127,11 +134,20 @@ pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, types: &Types, depth: usi
     any
 }
 
+impl Disposing {
+    /// It runs no more.
+    pub(crate) fn ends(&self, ctx: &TaskContext) {
+        ctx.disposes
+            .fetch_sub(usize::from(self.holds), Ordering::SeqCst);
+    }
+}
+
 /// Dispose handlers ended. The stack checks in them did not see a
 /// cancellation, so one that came meanwhile is due at the next.
 pub(crate) fn left(fiber: &Fiber) {
-    if fiber.disposing.is_empty() && fiber.ctx.cancel.load(Ordering::SeqCst) != 0 {
-        request(&fiber.ctx, StopReason::Cancel);
+    let ctx = &fiber.ctx;
+    if ctx.disposes.load(Ordering::SeqCst) == 0 && ctx.cancel.load(Ordering::SeqCst) != 0 {
+        request(ctx, StopReason::Cancel);
     }
 }
 
@@ -161,16 +177,21 @@ framed_fn!(
         unsafe {
             let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
             let (heap, types) = worker_of(ctx);
+            if fiber.signals.in_block() {
+                return Disposal::NONE;
+            }
             let depth = fiber.stack.top() - (*ctx).call_sp.load(Ordering::Relaxed);
-            let ran = over(fiber, heap, types, depth);
+            let ran = over(fiber, heap, depth);
             loop {
                 let next = next_disposal(heap, types);
                 if !next.is_none() {
-                    begin(fiber, heap, depth);
+                    begin(fiber, heap, depth, true);
                     return next;
                 }
-                // What a handler left that a trap ended here.
-                if !step(fiber, heap, types) {
+                // What a handler left that a trap ended here, or a block. The
+                // code that asks after a block asks for the signals too.
+                let signal = matches!(fiber.leaving.steps.front(), Some(Step::Signal(_)));
+                if signal || !step(fiber, heap, types) {
                     through(&*ctx, ran);
                     return next;
                 }
@@ -203,7 +224,7 @@ pub(crate) unsafe fn after_stop(worker: *mut Worker, fiber: *mut Fiber) -> bool 
     unsafe {
         let fiber = &mut *fiber;
         let (heap, types) = Worker::heap_and_types(worker);
-        over(fiber, heap, types, 0);
+        over(fiber, heap, 0);
         if fiber.ended.is_some()
             && let Some(trap) = fiber.trap.take()
         {
@@ -219,7 +240,7 @@ pub(crate) unsafe fn after_stop(worker: *mut Worker, fiber: *mut Fiber) -> bool 
                 if fiber.ended.is_none() {
                     fiber.ended = Some((fiber.state, fiber.trap.take()));
                 }
-                begin(fiber, heap, 0);
+                begin(fiber, heap, 0, true);
                 let code = take_dispose_code(types, ptr);
                 fiber.restart(stub, code as usize, ptr as u64);
                 return true;
@@ -227,6 +248,7 @@ pub(crate) unsafe fn after_stop(worker: *mut Worker, fiber: *mut Fiber) -> bool 
             if step(fiber, heap, types) {
                 continue;
             }
+            fiber.signals.clear(heap, types);
             fiber.signals.only_inherited();
             if !fiber.signals.give_up_inherited(heap, types) {
                 break;

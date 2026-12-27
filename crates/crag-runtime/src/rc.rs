@@ -36,13 +36,14 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crag_abi::{
-    BUFFER_HEADER, COUNT_OFFSET, CountedField, ElementLayout, STATIC_COUNT, TYPE_INDEX_OFFSET,
-    TypeDescriptor, member_box_field,
+    BUFFER_HEADER, COUNT_OFFSET, CountedField, ElementLayout, REF_DISPOSES, STATIC_COUNT,
+    TYPE_INDEX_OFFSET, TypeDescriptor, member_box_field,
 };
 
 use crate::die;
 use crate::fiber::TaskContext;
 use crate::heap::Heap;
+use crate::signals::signals_of;
 use crate::system::worker_of;
 use crate::{list, map};
 
@@ -90,9 +91,13 @@ impl Types {
     }
 
     /// How a ref cell holds a value of the elements of list type `list`,
-    /// which a ref gives for the layout of its values.
+    /// which a ref gives for the layout of its values, marked with
+    /// `REF_DISPOSES` or not.
     pub(crate) fn ref_cell_of(&self, list: u64) -> &ElementLayout {
-        match u32::try_from(list).ok().and_then(|i| self.get(i)) {
+        match u32::try_from(list & !REF_DISPOSES)
+            .ok()
+            .and_then(|i| self.get(i))
+        {
             Some(TypeDescriptor::List { ref_cell, .. }) => ref_cell,
             _ => die(&format!("values of type {list}, which is not a list type")),
         }
@@ -415,10 +420,25 @@ system_stack_fn!(
         unsafe {
             let (heap, types) = worker_of(ctx);
             release_box(heap, types, ptr);
-            heap.disposals() as u64
+            waiting(&*ctx, heap)
         }
     }
 );
+
+/// How many boxes wait whose dispose handlers the code that dropped them can
+/// run now: none in an `atomic` block or update closure (`dropped`).
+///
+/// # Safety
+///
+/// Called for the fiber of `ctx` while its worker, whose heap it is, runs it.
+pub(crate) unsafe fn waiting(ctx: &TaskContext, heap: &Heap) -> u64 {
+    match heap.disposals() {
+        0 => 0,
+        // SAFETY: as the caller promises.
+        _ if unsafe { signals_of(ctx) }.in_block() => 0,
+        n => n as u64,
+    }
+}
 
 /// Two words of a runtime function's result, in its two result registers.
 #[repr(C)]
@@ -428,6 +448,11 @@ pub struct Disposal {
 }
 
 impl Disposal {
+    pub(crate) const NONE: Disposal = Disposal {
+        ptr: null_mut(),
+        code: 0,
+    };
+
     /// Whether no box waits.
     pub(crate) fn is_none(&self) -> bool {
         self.ptr.is_null()
@@ -443,10 +468,7 @@ impl Disposal {
 /// Every box queued is live, with the reference the queue holds.
 pub unsafe fn next_disposal(heap: &mut Heap, types: &Types) -> Disposal {
     let Some(ptr) = heap.next_disposal() else {
-        return Disposal {
-            ptr: null_mut(),
-            code: 0,
-        };
+        return Disposal::NONE;
     };
     // SAFETY: as the caller promises.
     let code = unsafe { take_dispose_code(types, ptr) };

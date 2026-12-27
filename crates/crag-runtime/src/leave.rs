@@ -58,12 +58,13 @@ use crag_abi::{CountedField, TypeDescriptor, member_box_field};
 
 use crate::cancel::stop_if_due;
 use crate::dispose::{Disposing, begin, over};
+use crate::dropped::{boxes, cut, note};
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::rc::{
     Disposal, Types, boxes_in, drop_box, header, holds_box, is_static, next_disposal, retain,
 };
-use crate::stm::bring_back;
+use crate::signals::{Aside, Handler, Ready};
 use crate::system::worker_of;
 
 /// A step of giving up what code that is left held.
@@ -72,12 +73,25 @@ pub(crate) enum Step {
     Release(*mut u8),
     /// Ends the signal handlers registered past the first `count`, and the
     /// hiding of handlers past the first `hidden`.
-    Handlers { count: usize, hidden: usize },
+    Handlers {
+        count: usize,
+        hidden: usize,
+    },
     /// Boxes whose dispose handlers were due when code was left.
     Queued(VecDeque<*mut u8>),
+    /// Registers a signal handler of a block that is over again, for the
+    /// values dropped while it was active, or delivers a signal, which
+    /// `rt_signal_next` gives when its turn comes (`dropped`).
+    Handler(Handler),
+    Signal(Ready),
+    /// Brings back the handlers set aside for those.
+    Aside(Aside),
     /// Pops the side stack to where it was before a dispose handler that a
     /// trap or a rerun left.
-    Side { ptr: usize, end: usize },
+    Side {
+        ptr: usize,
+        end: usize,
+    },
 }
 
 /// What a fiber's code was left with and has not given up yet.
@@ -236,7 +250,10 @@ pub(crate) unsafe fn step(fiber: &mut Fiber, heap: &mut Heap, types: &Types) -> 
     match step {
         // SAFETY: the step owns the reference.
         Step::Release(ptr) => unsafe { drop_box(heap, types, ptr) },
-        Step::Handlers { count, hidden } => fiber.signals.cut(count, hidden),
+        Step::Handlers { count, hidden } => cut(fiber, heap, count, hidden),
+        Step::Handler(handler) => fiber.signals.register(handler),
+        Step::Signal(signal) => fiber.signals.deliver(signal),
+        Step::Aside(aside) => fiber.signals.bring_back(aside),
         Step::Queued(mut queue) => {
             let mut now = heap.take_disposals();
             now.append(&mut queue);
@@ -300,14 +317,10 @@ impl<'a> Gather<'a> {
         }
     }
 
-    /// Gives up a reference: at once when no step comes before.
+    /// Gives up a reference in its turn: the blocks and regions that are left
+    /// too end first, where the trap or the rerun lands.
     fn release(&mut self, ptr: *mut u8) {
-        if self.fiber.leaving.steps.is_empty() {
-            // SAFETY: the frame that was left owned the reference.
-            unsafe { drop_box(self.heap, self.types, ptr) };
-        } else {
-            self.fiber.leaving.steps.push_back(Step::Release(ptr));
-        }
+        self.fiber.leaving.steps.push_back(Step::Release(ptr));
     }
 
     /// The values the frame handed over whose call lay in it, the last one
@@ -337,12 +350,11 @@ impl<'a> Gather<'a> {
     }
 
     fn leave_disposing(&mut self, done: Disposing) {
-        self.fiber.ctx.disposes.fetch_sub(1, Ordering::SeqCst);
+        done.ends(&self.fiber.ctx);
         let ended = done.steps.iter().rev().find_map(|s| match s {
             Step::Handlers { count, hidden } => Some((*count, *hidden)),
             _ => None,
         });
-        bring_back(self.fiber, done.tx, self.heap, self.types);
         join(self.fiber, self.heap, done.queue, done.steps, done.side);
         if let Some((count, hidden)) = ended {
             (self.count, self.hidden) = (count.min(self.count), hidden.min(self.hidden));
@@ -503,11 +515,15 @@ framed_fn!(
             let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
             let (heap, types) = worker_of(ctx);
             let at = Extent::calling(fiber, &*ctx);
-            over(fiber, heap, types, at.entry);
+            over(fiber, heap, at.entry);
             loop {
+                // In a block none runs (`dropped`).
+                if fiber.signals.in_block() {
+                    boxes(fiber, heap);
+                }
                 let next = next_disposal(heap, types);
                 if !next.is_none() {
-                    begin(fiber, heap, at.entry);
+                    begin(fiber, heap, at.entry, true);
                     return next;
                 }
                 if step(fiber, heap, types) {
@@ -515,6 +531,9 @@ framed_fn!(
                 }
                 Gather::new(worker, fiber).settle(at, mark as usize, Vec::new());
                 if heap.disposals() == 0 && fiber.leaving.steps.is_empty() {
+                    if fiber.signals.in_block() {
+                        note(fiber, heap);
+                    }
                     stop_if_due(&*ctx);
                     return next;
                 }

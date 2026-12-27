@@ -27,10 +27,13 @@
 //! - an inner block that commits hands its emissions to the block around
 //!   it, and the outermost one that commits delivers the unqualified and
 //!   `ok` ones;
-//! - a block that fails delivers its `fail` ones at once, also an inner
-//!   one whose attempt is later rerun, and keeps its `retry` ones for the
-//!   attempt;
+//! - a block that fails delivers its `fail` ones, also an inner one whose
+//!   attempt is later rerun, and keeps its `retry` ones for the attempt;
 //! - a conflict delivers the attempt's `retry` ones.
+//!
+//! Nothing is delivered before the outermost block is over, since a handler
+//! may do what a block may not: `dropped` keeps what an inner one that failed
+//! delivers for the handlers it had around it.
 //!
 //! What an outcome does not deliver is given up. A task that stops inside
 //! a block, or before it took what was queued, gives everything up.
@@ -61,11 +64,22 @@ use crag_abi::{
 };
 
 use crate::die;
+use crate::dispose::{begin, over};
 use crate::fiber::{Fiber, TaskContext};
 use crate::heap::Heap;
+use crate::leave::Step;
 use crate::rc::{Types, drop_box, release_value, retain};
 use crate::system::worker_of;
 use crate::values::show;
+
+/// An emission to deliver.
+pub(crate) type Ready = (u64, [u64; 2], u64);
+
+/// Handlers that are set aside, with the notes about them (`outlive`).
+pub(crate) struct Aside {
+    handlers: Vec<Handler>,
+    outlive: Vec<(usize, *mut u8)>,
+}
 
 /// A fiber's signals.
 #[derive(Default)]
@@ -77,7 +91,7 @@ pub(crate) struct Signals {
     held: Vec<Held>,
     /// Emissions to deliver, oldest first, with their list types and
     /// type information.
-    ready: VecDeque<(u64, [u64; 2], u64)>,
+    ready: VecDeque<Ready>,
     /// The emission `rt_signal_next` gave last, which generated code
     /// borrows until the next call.
     taken: Option<(u64, [u64; 2])>,
@@ -229,12 +243,11 @@ impl Signals {
     }
 
     /// An attempt is discarded, a transaction's or an update's, that has the
-    /// first `around` blocks around it: it reruns if `rerun`, with its block
-    /// open again, as a transaction's does.
-    pub(crate) fn conflict(&mut self, around: u32, rerun: bool, heap: &mut Heap, types: &Types) {
+    /// first `around` blocks around it.
+    pub(crate) fn conflict(&mut self, around: u32, heap: &mut Heap, types: &Types) {
         let from = self.held.partition_point(|h| h.depth <= around);
         self.settle(from, heap, types, |h| h.qualifier == SIGNAL_RETRY, |_| None);
-        self.depth = around + u32::from(rerun);
+        self.depth = around;
     }
 
     /// Gives up everything but the handlers, as a task that stops does: the
@@ -249,6 +262,53 @@ impl Signals {
             release(heap, types, list, words);
         }
         self.depth = 0;
+    }
+
+    /// Whether there are emissions to deliver.
+    pub(crate) fn delivers(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    /// The emissions to deliver.
+    pub(crate) fn take_ready(&mut self) -> VecDeque<Ready> {
+        std::mem::take(&mut self.ready)
+    }
+
+    /// An emission is to deliver.
+    pub(crate) fn deliver(&mut self, signal: Ready) {
+        self.ready.push_back(signal);
+    }
+
+    /// The handler at `k`, with a reference to its environment.
+    pub(crate) fn keep(&self, k: usize) -> Handler {
+        let handler = self.handlers[k];
+        if handler.env != 0 {
+            // SAFETY: a handler registered has its environment.
+            unsafe { retain(handler.env as *mut u8) };
+        }
+        handler
+    }
+
+    /// Registers a handler that `keep` gave, whose reference the caller
+    /// has until it ends it.
+    pub(crate) fn register(&mut self, handler: Handler) {
+        self.handlers.push(handler);
+    }
+
+    /// Takes out the handlers past the first `count`, if there are any.
+    pub(crate) fn set_aside(&mut self, count: usize) -> Option<Aside> {
+        let known = self.outlive.partition_point(|&(k, _)| k < count);
+        (self.handlers.len() > count).then(|| Aside {
+            handlers: self.handlers.split_off(count),
+            outlive: self.outlive.split_off(known),
+        })
+    }
+
+    /// Brings back what `set_aside` took out, now that those that came in
+    /// their place have ended.
+    pub(crate) fn bring_back(&mut self, mut aside: Aside) {
+        self.handlers.append(&mut aside.handlers);
+        self.outlive.append(&mut aside.outlive);
     }
 
     /// How many handlers are registered, and how many ranges hidden.
@@ -430,7 +490,7 @@ system_stack_fn!(
     }
 );
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_signal_next(ctx, out) -> list`: see
     /// `crag_abi::RuntimeFn::SignalNext`.
     ///
@@ -439,18 +499,32 @@ system_stack_fn!(
     /// There is room for two words at `out`.
     fn rt_signal_next(ctx: *const TaskContext, out: *mut u64) -> u64 {
         // SAFETY: as the caller promises.
-        let (signals, (heap, types)) = unsafe { (signals_of(&*ctx), worker_of(ctx)) };
-        if let Some((list, words)) = signals.taken.take() {
+        let (fiber, (heap, types), depth) = unsafe {
+            let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
+            (fiber, worker_of(ctx), call_depth(&*ctx))
+        };
+        over(fiber, heap, depth);
+        if let Some((list, words)) = fiber.signals.taken.take() {
             release(heap, types, list, words);
         }
-        match signals.ready.pop_front() {
+        if fiber.signals.in_block() {
+            // A handler may do what a block may not (Specification §9.5).
+            return SIGNAL_NONE;
+        }
+        let steps = &mut fiber.leaving.steps;
+        let next = match steps.pop_front_if(|s| matches!(s, Step::Signal(_))) {
+            Some(Step::Signal(signal)) => Some(signal),
+            _ => fiber.signals.ready.pop_front(),
+        };
+        match next {
             Some((list, words, info)) => {
                 // SAFETY: as the caller promises.
                 unsafe {
                     out.cast::<[u64; 3]>()
                         .write_unaligned([words[0], words[1], info])
                 };
-                signals.taken = Some((list, words));
+                fiber.signals.taken = Some((list, words));
+                begin(fiber, heap, depth, false);
                 list
             }
             None => SIGNAL_NONE,
@@ -474,9 +548,10 @@ system_stack_fn!(
     /// `mark` is a mark of the fiber.
     fn rt_signal_reset(ctx: *const TaskContext, mark: u64) {
         // SAFETY: as the caller promises.
-        let signals = unsafe { signals_of(&*ctx) };
-        let hidden = signals.hidden.len();
-        signals.cut(mark as usize, hidden);
+        let fiber = unsafe { &mut *(*ctx).fiber.load(Ordering::Relaxed) };
+        let hidden = fiber.signals.hidden.len();
+        // SAFETY: as the caller promises.
+        crate::dropped::cut(fiber, unsafe { worker_of(ctx) }.0, mark as usize, hidden);
     }
 );
 
@@ -486,9 +561,9 @@ framed_fn!(
     ///
     /// # Safety
     ///
-    /// The caller keeps the function value until it resets the fiber's handlers to
-    /// `base`, on the heap unless the tasks started until then end before that, and
-    /// the type indices are a sorted array in static data.
+    /// The caller keeps the function value, which is on the heap, until it
+    /// resets the fiber's handlers to `base`, and the type indices are a sorted
+    /// array in static data.
     fn rt_signal_on(
         ctx: *const TaskContext,
         code: u64,
@@ -499,6 +574,13 @@ framed_fn!(
     ) {
         // SAFETY: as the caller promises.
         let (signals, depth) = unsafe { (signals_of(&*ctx), call_depth(&*ctx)) };
+        if signals.in_block() {
+            // SAFETY: as the caller promises.
+            unsafe {
+                let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
+                crate::dropped::note(fiber, worker_of(ctx).0);
+            }
+        }
         signals.handlers.push(Handler {
             code,
             env,
