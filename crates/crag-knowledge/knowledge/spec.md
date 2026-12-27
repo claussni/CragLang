@@ -1525,7 +1525,7 @@ atomic {
 
 No I/O of any kind is allowed in an atomic block or update closure, not even tracing. Use signals to defer effects (Chapter 11).
 
-Nothing that suspends or lets other tasks see an attempt is allowed there either: `put`, `next`, starting a task and waiting on a hub are compile errors in an atomic block or update closure, because the attempt may still be discarded.
+Nothing that suspends or lets other tasks see an attempt is allowed there either: `put`, `next`, starting a task and waiting on a hub are compile errors in an atomic block or update closure, because the attempt may still be discarded. A value dropped inside is disposed of when the outermost block or closure is over: after its commit or abort, and for an attempt that is discarded, before the next one starts (§13.3). So no dispose handler runs inside a transaction.
 
 #### 9.5.1 Failing a transaction
 
@@ -2051,7 +2051,7 @@ pub opaque type File(handle: RuntimeFile) is { Closable, Immediate } on Dispose 
 
 1. A type with a dispose handler and neither marker is `Deferred`. Standard library resource types *should* be `Immediate`.
 2. A type containing an `Immediate` value is `Immediate`, decided per generic instantiation: `List[T] for an Immediate T` is `Immediate`, `List[Int]` is not. This silently overrides a declared `Deferred`.
-3. An `Immediate` structure is never queued for deferred teardown.
+3. An `Immediate` structure is never queued for deferred teardown. Only inside an atomic block or update closure does its handler wait, until that is over (§9.5).
 4. A trap unwinding to its handler (§8.3.1) still runs the `Immediate` handlers of the values it drops.
 5. A trap inside a dispose handler emits a trap signal (§8.3), and teardown continues. The code that dropped the value goes on as if the handler had ended, and no trap handler around the drop takes the trap (§8.3.1). A type whose release can fail *should* offer an explicit `close` that reports errors; the handler is then a fallback.
 

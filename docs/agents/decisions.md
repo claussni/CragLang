@@ -1975,3 +1975,25 @@ Format:
   not the function), E0518 (rejected: the plan `declarations` names E0518 to
   E0524).
 - By: test-author, 2026-12-27
+
+## 2026-12-27: No dispose handler runs inside a transaction (ruling 53)
+- Context: §9.5, §10.4, §11.2, §13.3; seventh review of step 1 of the plan
+  `resource-declaration`. A dispose handler may do I/O, wait and start
+  tasks, which §9.5 forbids in an `atomic` block or update closure, yet it
+  ran "at the drop" in the middle of one.
+- Decision: what is dropped inside an `atomic` block or update closure is
+  disposed of when the outermost one is over: after its commit or abort, or
+  after a trap, and for an attempt that is discarded, before the next one
+  starts. Each value once, in the order of the drops. A waiting
+  cancellation takes effect after these handlers. An `ext` closure isn't
+  meant: there the handler runs at the drop. Ruling 34 stands: a signal
+  handler of the block stays until these values are gone.
+- This replaces the points on dispose handlers in the entries "Regions
+  where cancellation waits" and "Refs and dispose handlers in a
+  transaction" (a transaction set aside, a block that suspends in a dispose
+  handler, one that gives up running alone).
+- Open: whether these handlers or the signals the block emitted (§11.2) come
+  first.
+- Alternatives: running them in the block, as before; refusing such drops.
+- By: maintainer, 2026-12-27 (recorded by the session; §9.5, §13.3 of the
+  live specification, revision 1224)
