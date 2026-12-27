@@ -1820,3 +1820,20 @@ Format:
   running queued handlers at drops of types without any (rejected: what
   the runtime freed itself would wait longer, for at most 2 % in speed).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: A transaction that runs alone and suspends (resource-declaration, step 1, round 6)
+- Context: §9.5.1, §10.4, §13.3; Plan §11.7.7. Adds to "Regions where
+  cancellation waits (resource-declaration, step 1, round 6)". After 8
+  reruns a block runs alone, and the writes of others wait on their worker
+  threads. A dispose handler in the block may suspend: with all workers
+  waiting, none was left to go on with the block, and the program hung.
+- Decision: a fiber that suspends in its block gives up running alone
+  (`stm::suspends`; not at `rt_yield`, which waits for nothing and which no
+  Crag code calls), so the attempt may conflict again. As such a block may
+  then rerun without a bound, a cancelled task is given up at a conflict
+  after 16 reruns: the attempts wrote nothing, so the block isn't split.
+  A task that is not cancelled goes on rerunning (open).
+- Alternatives: letting the waiting writes suspend their fibers (rejected
+  here: the runtime calls that write would all have to suspend, and a
+  handler that waits for one of those writes would still never end).
+- By: implementer, 2026-12-27

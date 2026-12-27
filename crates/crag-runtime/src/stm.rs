@@ -36,7 +36,10 @@
 //! done, so the next attempt cannot fail but for writes already under
 //! way. The task is not preempted meanwhile, and a pause waits for the
 //! block's end: the writes that wait spin on their threads, so the task
-//! they wait for must keep its worker.
+//! they wait for must keep its worker. When a dispose handler in the block
+//! suspends, the task gives that up, and the attempt may conflict again. A
+//! cancelled task is then given up at a conflict after [`GIVE_UP_AFTER`]
+//! reruns, which have written nothing (Specification §10.4).
 //!
 //! The log belongs to the fiber and is kept between blocks, so a block
 //! allocates only when its log outgrows earlier ones. The values a block
@@ -49,7 +52,7 @@ use std::sync::atomic::Ordering;
 use crag_abi::{TX_CONFLICT, TX_OK};
 use crag_dur::{CommitBatch, CommitOutcome, HeadMove, StoreError};
 
-use crate::cancel::{leave_counted, stop_if_due};
+use crate::cancel::{due_after_block, leave_counted, stop_if_due};
 use crate::dur::{DurCell, DurStore};
 use crate::epoch::{pin, retire, unpin};
 use crate::fiber::{Fiber, TaskContext, Worker};
@@ -61,6 +64,9 @@ use crate::signals::signals_of;
 
 /// The reruns after which a block runs alone.
 pub(crate) const ALONE_AFTER: u32 = 8;
+
+/// The reruns after which a conflict ends the block of a cancelled task.
+const GIVE_UP_AFTER: u32 = 2 * ALONE_AFTER;
 
 /// The transaction of a fiber.
 #[derive(Default)]
@@ -86,6 +92,9 @@ pub(crate) struct TxLog {
     /// the block is in.
     region: usize,
     pinned: bool,
+    /// How many blocks held signals around the outermost: updates in whose
+    /// dispose handlers it is.
+    around: u32,
     /// The state of the random backoff.
     seed: u64,
     /// The durable cells the attempt touched: the head versions read and
@@ -156,7 +165,7 @@ impl TxLog {
     }
 
     /// Forgets the attempt: its writes are given up and the task is
-    /// unpinned, unless an update around the block pinned it. A task that ran alone no longer does.
+    /// unpinned, unless an update around the block pinned it.
     fn clear(&mut self, ctx: &TaskContext, heap: &mut Heap, types: &Types) {
         self.drop_writes(0, heap, types);
         self.reads.clear();
@@ -174,6 +183,11 @@ impl TxLog {
     fn finish(&mut self, ctx: &TaskContext, heap: &mut Heap, types: &Types) {
         self.clear(ctx, heap, types);
         self.attempts = 0;
+        self.no_longer_alone(ctx);
+    }
+
+    /// Lets the others write again, if the block runs alone.
+    fn no_longer_alone(&mut self, ctx: &TaskContext) {
         if self.alone {
             self.alone = false;
             leave_alone();
@@ -229,6 +243,16 @@ unsafe fn parts<'a>(ctx: &TaskContext) -> (&'a mut Heap, &'a Arc<Types>) {
     unsafe { Worker::heap_and_shared_types(ctx.worker.load(Ordering::Relaxed)) }
 }
 
+/// A fiber that suspends in its block, as a dispose handler there may, runs
+/// alone no longer: the writes that wait hold their workers, so none might be
+/// left to go on with it, and it may wait for one of them. If others write
+/// what it read meanwhile, it reruns once more.
+pub(crate) fn suspends(fiber: &mut Fiber, ctx: &TaskContext) {
+    if let Some(log) = &mut fiber.tx {
+        log.no_longer_alone(ctx);
+    }
+}
+
 /// Whether the fiber runs a block alone, so that it is not preempted.
 pub(crate) fn runs_alone(fiber: &Fiber) -> bool {
     fiber.tx.as_ref().is_some_and(|log| log.alone)
@@ -278,6 +302,7 @@ system_stack_fn!(
         let (ctx, log, signals) = unsafe { (&*ctx, log_of(&*ctx), signals_of(&*ctx)) };
         signals.open();
         if log.depth == 0 {
+            log.around = signals.blocks() - 1;
             log.region = ctx.no_cancel.load(Ordering::Relaxed);
             log.pinned = ctx.pinned.load(Ordering::Relaxed) != 0;
             log.start(ctx);
@@ -817,7 +842,7 @@ unsafe fn abort(ctx: *const TaskContext) {
     }
 }
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_tx_retry(ctx)`: see `crag_abi::RuntimeFn::TxRetry`.
     ///
     /// # Safety
@@ -827,7 +852,14 @@ system_stack_fn!(
         // SAFETY: as the caller promises.
         let (ctx, log, (heap, types)) = unsafe { (&*ctx, log_of(&*ctx), parts(&*ctx)) };
         // SAFETY: as the caller promises.
-        unsafe { signals_of(ctx) }.conflict(true, heap, types);
+        let signals = unsafe { signals_of(ctx) };
+        if log.attempts >= GIVE_UP_AFTER && log.around == 0 && due_after_block(ctx) {
+            signals.conflict(0, false, heap, types);
+            log.finish(ctx, heap, types);
+            stop_if_due(ctx);
+            return;
+        }
+        signals.conflict(log.around, true, heap, types);
         log.clear(ctx, heap, types);
         // Those that code the conflict left was in.
         // SAFETY: as the caller promises, a worker runs the fiber.

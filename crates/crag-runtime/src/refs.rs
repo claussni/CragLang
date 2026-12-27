@@ -97,8 +97,9 @@ pub(crate) fn tick_alone() -> u64 {
     (CLOCK.fetch_add(2, Ordering::SeqCst) & !ALONE) + 2
 }
 
-/// Waits until no task runs alone. The task that does is never preempted
-/// or suspended, so it is running on some worker and ends soon.
+/// Waits until no task runs alone. The task that does is never preempted,
+/// and runs alone no more once it suspends (`stm::suspends`), so it is
+/// running on some worker and ends soon.
 pub(crate) fn wait_alone() {
     let mut spins = 0;
     while CLOCK.load(Ordering::SeqCst) & ALONE != 0 {
@@ -359,7 +360,8 @@ framed_fn!(
         if status == crag_abi::REF_COMMITTED {
             signals.commit(heap, types);
         } else {
-            signals.conflict(false, heap, types);
+            let around = signals.blocks().saturating_sub(1);
+            signals.conflict(around, false, heap, types);
         }
         end_borrow(ctx, heap);
         // Before a rerun, too: the attempt wrote nothing.

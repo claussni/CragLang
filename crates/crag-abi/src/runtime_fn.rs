@@ -431,7 +431,8 @@ table! {
         ///
         /// After a conflict, drops the attempt's reads and writes, backs off
         /// and starts the outermost block's next attempt, after which the
-        /// block's code runs again from its start.
+        /// block's code runs again from its start. A cancelled task whose block
+        /// had many attempts stops here instead: it has written nothing.
         TxRetry = 50 => "rt_tx_retry",
 
         /// `rt_ref_apply(ctx, cell, op, ty, k, list) -> status`.

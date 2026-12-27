@@ -852,6 +852,10 @@ pub(crate) unsafe fn suspend(ctx: &TaskContext, reason: WaitReason) -> FiberRef 
     unsafe {
         let fiber = ctx.fiber.load(Ordering::Relaxed);
         (*fiber).wait = reason;
+        // A fiber that yields waits for nothing, and Crag code never yields.
+        if reason != WaitReason::Yield {
+            crate::stm::suspends(&mut *fiber, ctx);
+        }
         let worker = ctx.worker.load(Ordering::Relaxed);
         let shared = (*worker).sched.as_ref().map(|l| l.shared.clone());
         ctx.park.store(PARK_SUSPENDING, Ordering::SeqCst);

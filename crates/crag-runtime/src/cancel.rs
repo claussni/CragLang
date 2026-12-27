@@ -123,8 +123,13 @@ fn disposes(ctx: &TaskContext) -> bool {
 /// Called by the fiber itself: its blocks are not for other threads to read.
 pub(crate) fn due(ctx: &TaskContext) -> bool {
     // SAFETY: as promised, a worker runs the fiber.
-    let in_block = || unsafe { signals_of(ctx) }.in_block();
-    cancelled(ctx) && ctx.no_cancel.load(Ordering::Relaxed) == 0 && !in_block()
+    due_after_block(ctx) && !unsafe { signals_of(ctx) }.in_block()
+}
+
+/// Whether the task of `ctx` must stop once no `atomic` block or update
+/// closure holds its cancellation back.
+pub(crate) fn due_after_block(ctx: &TaskContext) -> bool {
+    cancelled(ctx) && ctx.no_cancel.load(Ordering::Relaxed) == 0
 }
 
 /// Makes the suspending runtime function running for `ctx`, or the one the
