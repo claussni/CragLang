@@ -166,6 +166,32 @@ impl<'a, 'db> Infer<'a, 'db> {
         Some(result)
     }
 
+    /// Whether a call of the derived `show` with a union goes by its members
+    /// instead, since one has a `show` of its own (§4.6.1). The text is the
+    /// same, and the errors of that function are then the caller's to handle.
+    /// The other derived functions tell the members apart themselves. What
+    /// stands for a type parameter may be a union, which has no one member.
+    pub(super) fn shows_members(&self, function: ItemId<'db>, args: &[Arg<'db>]) -> bool {
+        let (db, program) = (self.db, self.program);
+        let [Arg::Typed(_, ty) | Arg::Receiver(_, ty)] = args else {
+            return false;
+        };
+        let members = ty.members(db);
+        members.len() > 1
+            && derived_op(db, program, function) == Some(Derived::Show)
+            && !members
+                .iter()
+                .any(|m| matches!(m.kind(db), TyKind::Param(..)))
+            && members
+                .iter()
+                .any(|&m| match written_show(db, program, m, self.call_site()) {
+                    Written::By(Filling::Function(i)) => {
+                        derived_op(db, program, i.function).is_none()
+                    }
+                    _ => false,
+                })
+    }
+
     /// The split of a lifted call: the positional arguments split, their
     /// members, and for each combination of members the candidate chosen
     /// with the arguments it sees. The union arguments no candidate takes
@@ -698,7 +724,6 @@ impl<'a, 'db> Infer<'a, 'db> {
         CallSite {
             module: self.module,
             caller: self.generic,
-            settled: self.settled,
         }
     }
 

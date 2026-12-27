@@ -60,12 +60,13 @@ pub use def::{
     c_out, c_signature, is_cstr, is_public, place_positional, prelude_item, signature,
     success_type, type_def, type_header, type_parent, value_type,
 };
-pub use derive::{Derived, derived_op, derived_parts, hidden_types};
+pub use derive::{Derived, derived_op, derived_parts, hidden_types, opens};
 pub use effect::{EffectSet, Restriction};
 pub use escape::{BindingsOnly, EscapeLevel, Escapes, may_dispose};
 pub use generic::{
-    Bounds, CallSite, Filling, FitError, FormBound, FormDef, Instance, MarkerBound, Slot, Written,
-    bounds, form_def, instantiate, param_bound, slots, type_param_names, written_show,
+    Bounds, CallSite, Filling, FitError, FormBound, FormDef, Instance, MarkerBound, Part, Slot,
+    Unstated, Written, bounds, form_def, instantiate, param_bound, part_of, slots,
+    type_param_names, written_show,
 };
 pub use group::{
     Group, GroupMember, callees, error_members, error_type, function_effects, group_errors,
@@ -100,7 +101,7 @@ pub fn body_types<'db>(
     program: Program,
     owner: Owner<'db>,
 ) -> InferenceResult<'db> {
-    infer::infer_settled(db, program, owner)
+    infer::infer_checked(db, program, owner)
 }
 
 /// A body whose types depend on themselves gives the fetch inside the

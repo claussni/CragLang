@@ -70,7 +70,7 @@ use crate::generic::{
     Filling, FitError, FormBound, MarkerBound, bind, bounds, bounds_follow, form_def, mentions,
     mentions_any, slots, type_param_names,
 };
-use crate::group::result_type;
+use crate::group::stated_result;
 use crate::handler::{HandlerCode, declaring, dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
@@ -596,7 +596,7 @@ fn defines_for_every<'db>(
         return false;
     };
     defined_with(db, program, function, form, slot, ty).is_some_and(|args| {
-        let given = result_type(db, program, function);
+        let given = stated_result(db, program, function);
         gives(db, program, (function, &args, given), (form, slot), ty)
             && bounds_follow(db, program, function, &args, *item)
     })

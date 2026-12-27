@@ -1997,3 +1997,52 @@ Format:
 - Alternatives: running them in the block, as before; refusing such drops.
 - By: maintainer, 2026-12-27 (recorded by the session; §9.5, §13.3 of the
   live specification, revision 1224)
+
+## 2026-12-27: Functions of a form are chosen once, and checked afterwards (resource-declaration, steps 2 and 2a, round 7)
+- Context: §3.9, §3.13.3, §4 item 3, §4.6, §4.6.1, §5.6.1, §18.2, §19.11;
+  ruling 52; sixth review of steps 2 and 2a of the plan
+  `resource-declaration`.
+- Decision:
+  1. A function fills a form, a slot of a call and a function value by what
+     its signature states (`group::stated_result`): the written result, or
+     without one what its body gives without the errors. It is chosen while
+     the body is inferred and never again. `Infer::check_forms` then reports
+     each use whose function gives more (E0526). `infer/settle.rs` is gone,
+     and with it a body whose types came from another function than the one
+     called.
+     One rule still reads the errors a function leaves to inference: whether
+     a type parameter may stand for a resource (§23.1 item 2), which E0668
+     asks at the declaration, not where a body is inferred.
+  2. An error that is not stated is reported also where the form itself allows
+     that error: §4 item 3 makes no exception.
+  3. An error reported at such a use itself, or at the call made of its
+     value, is left out: it follows from E0526.
+  4. A call of `show` with a union goes by the members (§4.6.1) when one has a
+     `show` of its own, although the derived function takes the union whole.
+     The text is the same, and an error of that `show` is then the caller's,
+     as for any direct call. `equals`, `compare` and `hash` of a union stay
+     with the derived function, which tells the members apart.
+  5. The parts of a derived function are kept by their type and, for a type
+     parameter in a union, by that union: what stands for the parameter may
+     be a union, whose members are then members of the one around it
+     (`Part`). MIR looks up a member of a union by both, any other part by
+     its type.
+  6. MIR asserts that the walk of a derived function opens no `opaque` type of
+     another module than that of the call (`crag_types::opens`), so the
+     instance carries the module. Three things are not covered: a type that
+     names a type parameter without the bound (the known gap of §4.2 for `Eq`,
+     `Ordered` and `Hash`), a type asked for around itself, and a value of a
+     hidden subtype behind the type of its parent.
+  7. Every part of a type is asked, also after one that doesn't fit, since a
+     subtype that doesn't fit is still walked with the functions its parts
+     have.
+- Corrects: in the entry "Which function writes or compares a part" of round 6
+  the second choice by `Infer::settle` and "No type of another body depends on
+  it": the callers of an unwritten result did depend on it. In the round 4
+  entry "Which functions serve a resource type", point 6, "Ordinary forms
+  don't": the bound of a type is given for no form there, by ruling 50 and the
+  known gap "a type's own bound in its handlers and conditions".
+- Alternatives: 4: reporting `u.show()` as E0526 (rejected: a direct call needs
+  no form); 5: normalizing the parts by all unions around them (rejected: the
+  walk meets unions that no part names); 6: a silent walk, as before.
+- By: implementer, 2026-12-27

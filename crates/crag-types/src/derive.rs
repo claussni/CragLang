@@ -30,7 +30,7 @@ use crag_hir::{
 };
 
 use crate::def::{TypeDefKind, signature, type_def};
-use crate::generic::{CallSite, Filling, Within, form_def, own_filling};
+use crate::generic::{CallSite, Filling, Part, Within, form_def, own_filling, part_of};
 use crate::relate::{fields_of, parent, record_subtypes, subst};
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -192,13 +192,19 @@ pub(crate) struct Asked<'a, 'db> {
     outer: Option<&'a Asked<'a, 'db>>,
 }
 
+/// The parts of a derived function and the module it is called in, as
+/// `Instance` holds them.
+type Parts<'db> = (Vec<(Part<'db>, Filling<'db>)>, Option<ModuleId>);
+
 /// Whether a type fits a derived form by its structure where `at` is: the
 /// parts of its values, at any depth, that have a function of the form of
 /// their own there, each with that function, which the derived one calls
 /// (§19.11). None if some part has neither such a function nor a structure
 /// that fits. This is the one place that says which function writes or
-/// compares a part, and it takes only what gives no more than the form says
-/// (§4): what MIR finds no function for, it walks into.
+/// compares a part; what it names none for, MIR walks into. As for any form,
+/// a function is taken by its signature (§4 item 3): one that states more
+/// than the form says is passed over, and one that can give an error it
+/// doesn't state is taken, which `Infer::check_forms` reports.
 ///
 /// A type asked for while it is being asked has no parts here: it is the
 /// one around it (`Asked`).
@@ -209,10 +215,10 @@ pub(crate) fn derive<'db>(
     ty: Ty<'db>,
     at: CallSite<'db>,
     within: Within<'_, 'db>,
-) -> Option<Vec<(Ty<'db>, Filling<'db>)>> {
+) -> Option<Parts<'db>> {
     let around = std::iter::successors(within.asked, |a| a.outer);
     if around.into_iter().any(|a| a.op == op && a.ty == ty) {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     let asked = Asked {
         op,
@@ -231,6 +237,7 @@ pub(crate) fn derive<'db>(
         seen: Vec::new(),
         own: Vec::new(),
         subtypes: Vec::new(),
+        open: false,
     };
     if !walk.derives(ty) {
         return None;
@@ -240,7 +247,8 @@ pub(crate) fn derive<'db>(
     while let Some(subtype) = walk.subtypes.pop() {
         walk.fits(subtype);
     }
-    Some(walk.own)
+    let module = (!walk.open).then_some(at.module);
+    Some((walk.own, module))
 }
 
 struct Walk<'a, 'db> {
@@ -252,9 +260,11 @@ struct Walk<'a, 'db> {
     at: CallSite<'db>,
     within: Within<'a, 'db>,
     seen: Vec<Ty<'db>>,
-    own: Vec<(Ty<'db>, Filling<'db>)>,
+    own: Vec<(Part<'db>, Filling<'db>)>,
     /// The subtypes of the record types met.
     subtypes: Vec<Ty<'db>>,
+    /// Whether it met a type parameter that no function writes or compares.
+    open: bool,
 }
 
 impl<'db> Walk<'_, 'db> {
@@ -269,7 +279,7 @@ impl<'db> Walk<'_, 'db> {
         match self.own_function(ty) {
             Some(own) => {
                 self.seen.push(ty);
-                self.own.push((ty, own));
+                self.own.push((Part { ty, within: None }, own));
                 true
             }
             None => self.derives(ty),
@@ -319,9 +329,27 @@ impl<'db> Walk<'_, 'db> {
             // What a type parameter stands for is shown by the caller's
             // `show`, which a bound asks for (§4.2, §19.11). The prelude
             // still compares and hashes values of any type.
-            TyKind::Param(..) => op != Derived::Show,
+            TyKind::Param(..) => {
+                self.open = true;
+                op != Derived::Show
+            }
             TyKind::Fn { .. } => false,
-            TyKind::Union(members) => self.all(members.clone()),
+            TyKind::Union(members) => {
+                let (params, rest): (Vec<_>, Vec<_>) = members
+                    .iter()
+                    .partition(|m| matches!(m.kind(db), TyKind::Param(..)));
+                let mut fit = self.all(rest);
+                for member in params {
+                    match self.own_function(member) {
+                        Some(own) => {
+                            let within = Some(ty);
+                            self.own.push((Part { ty: member, within }, own));
+                        }
+                        None => fit &= self.fits(member),
+                    }
+                }
+                fit
+            }
             TyKind::Record { fields, .. } => self.all(fields.iter().map(|(_, t)| *t).collect()),
             TyKind::Builtin(builtin, args) => match builtin {
                 Builtin::List => self.all(args.clone()),
@@ -345,8 +373,10 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
+    /// Whether all the parts fit. Each is asked, also after one that does
+    /// not: a subtype that doesn't fit is walked with what its parts have.
     fn all(&mut self, parts: Vec<Ty<'db>>) -> bool {
-        parts.into_iter().all(|ty| self.fits(ty))
+        parts.into_iter().fold(true, |fit, ty| self.fits(ty) & fit)
     }
 }
 
@@ -370,6 +400,37 @@ pub fn hidden_types<'db>(
         }
     }
     out
+}
+
+/// The `opaque` type of another module than `at` that the walk of a derived
+/// function would open, though no function was found for it. Where type
+/// checking passed there is none, so that is a mistake of the compiler. The
+/// subtypes that a value may be of are not asked: whether a hidden one is
+/// shown as its parent is open.
+pub fn opens<'db, F>(
+    db: &'db dyn Db,
+    program: Program,
+    op: Derived,
+    ty: Ty<'db>,
+    parts: &[(Part<'db>, F)],
+    at: ModuleId,
+) -> Option<Ty<'db>> {
+    let (mut seen, mut pending) = (Vec::new(), vec![ty]);
+    while let Some(ty) = pending.pop() {
+        if seen.contains(&ty) {
+            continue;
+        }
+        seen.push(ty);
+        if matches!(ty.kind(db), TyKind::Named(item, _) if hidden(db, program, *item, at)) {
+            return Some(ty);
+        }
+        let subtypes = record_subtypes(db, program, ty);
+        let walked = derived_parts(db, program, op, ty).into_iter();
+        pending.extend(
+            walked.filter(|p| !subtypes.contains(p) && part_of(parts, *p, Some(ty)).is_none()),
+        );
+    }
+    None
 }
 
 /// The functions of a module that would make a type fit a form it forbids:

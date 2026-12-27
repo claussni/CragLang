@@ -48,7 +48,7 @@ use std::collections::HashSet;
 
 use crag_db::Db;
 use crag_hir::{ExprId, Owner, Program};
-use crag_types::{Filling, Handler, HandlerCode, Instance, Ty};
+use crag_types::{Filling, Handler, HandlerCode, Instance, Part, Ty};
 
 pub use borrow::borrows;
 pub use build::{has_derived_code, place};
@@ -82,9 +82,9 @@ pub struct InstanceKey<'db> {
     pub fillings: Vec<Instance<'db>>,
     /// For a derived function and its walk, the functions of their own
     /// that the parts of its type argument have where it is called
-    /// (§19.11), each with the part's type, as concrete as the instance.
+    /// (§19.11), as concrete as the instance.
     #[returns(ref)]
-    pub parts: Vec<(Ty<'db>, Instance<'db>)>,
+    pub parts: Vec<(Part<'db>, Instance<'db>)>,
     pub entry: Entry,
 }
 
@@ -102,10 +102,10 @@ impl<'db> InstanceKey<'db> {
             Filling::Slot(_) => None,
         };
         let fillings: Vec<Instance<'db>> = instance.fillings.iter().filter_map(function).collect();
-        let parts: Vec<(Ty<'db>, Instance<'db>)> = instance
+        let parts: Vec<(Part<'db>, Instance<'db>)> = instance
             .parts
             .iter()
-            .filter_map(|(ty, f)| Some((*ty, function(f)?)))
+            .filter_map(|(part, f)| Some((*part, function(f)?)))
             .collect();
         InstanceKey::new(
             db,

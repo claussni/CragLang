@@ -163,7 +163,13 @@ impl<'a, 'db> Infer<'a, 'db> {
             && !targs.is_empty()
             && !targs.iter().any(|t| t.is_error(db))
         {
-            instantiate(db, self.program, *identity, targs, self.call_site()).err()
+            match instantiate(db, self.program, *identity, targs, self.call_site()) {
+                Ok(instance) => {
+                    self.built.push((id, instance));
+                    None
+                }
+                Err(fit) => Some(fit),
+            }
         } else {
             None
         };
@@ -179,8 +185,9 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// An interpolated value is written by the `show` its type has where
-    /// the string is, which `settle` looks up; a string or a code point is
-    /// written as it is (§19.11).
+    /// the string is; a string or a code point is written as it is. A value
+    /// that does not fit `Show` gives the error of a call of `show` on it
+    /// (§19.11).
     pub(super) fn interpolated(&mut self, id: ExprId, ty: Ty<'db>) {
         let (db, program) = (self.db, self.program);
         // A union's members that are text are written as they are too, and
@@ -190,9 +197,41 @@ impl<'a, 'db> Infer<'a, 'db> {
             .into_iter()
             .filter(|&m| !is_text(db, program, m))
             .collect();
-        if !rest.is_empty() {
-            let shown = self.join_all(rest);
-            self.interpolated.push((id, shown));
+        let shown = self.join_all(rest);
+        if shown.is_never(db) || shown.is_error(db) {
+            return;
+        }
+        match written_show(db, program, shown, self.call_site()) {
+            Written::By(show) => self.shows.push((id, show)),
+            Written::Walked => {}
+            Written::Unfit => {
+                let name = Name::new(db, "show".to_string());
+                let functions = match module_scope(db, program, self.module).resolve(name) {
+                    Some(Resolution::Value { functions, .. }) => functions.clone(),
+                    _ => Vec::new(),
+                };
+                let text = self.builtin(Builtin::Str);
+                let receiver = Some(Arg::Receiver(id, shown));
+                let (errors, calls) = (self.lower.errors.len(), self.callees.len());
+                let given = self.resolve(
+                    id,
+                    None,
+                    name,
+                    &functions,
+                    None,
+                    receiver,
+                    &[],
+                    None,
+                    Some(text),
+                    None,
+                );
+                self.callees.truncate(calls);
+                self.expect(Site::Expr(id), given, text);
+                if self.lower.errors.len() == errors {
+                    let args = vec![shown];
+                    self.error(Site::Expr(id), ErrorKind::NoMatch { name, args });
+                }
+            }
         }
     }
 

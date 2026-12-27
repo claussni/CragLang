@@ -974,15 +974,18 @@ impl Repl {
         let at = CallSite {
             module: self.session.module,
             caller: None,
-            settled: true,
         };
         // `()` shows nothing, and a type's own `show` writes its value, as
         // those of its parts write them. The image writes any other, also
-        // one that does not fit `Show`.
-        let shown = written_show(db, self.project.program, ty, at);
+        // one that does not fit `Show` or whose `show` may give an error it
+        // doesn't state.
+        let own = match written_show(db, self.project.program, ty, at) {
+            Written::By(show) => show.unstated(db, self.project.program).is_none(),
+            Written::Walked | Written::Unfit => false,
+        };
         let ran = if ty == Ty::unit(db) {
             self.scratch.execute(&self.project, key)
-        } else if matches!(shown, Written::By(_)) {
+        } else if own {
             self.wrap = Wrap::OwnShow;
             self.apply();
             let (key, text) = root(&self.project, self.session.module, SHOWN);

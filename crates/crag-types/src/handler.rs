@@ -205,7 +205,6 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
         let at_type = CallSite {
             module: *item.module(db),
             caller: Some(item),
-            settled: true,
         };
         let mut fits = Vec::new();
         for &function in &functions {
@@ -285,7 +284,6 @@ pub fn lifecycle_handler<'db>(
             let at_type = CallSite {
                 module: *item.module(db),
                 caller: args.iter().find_map(|&t| param_owner(db, t)),
-                settled: true,
             };
             let function =
                 instantiate_handler(db, program, function.function, &function_args, at_type)

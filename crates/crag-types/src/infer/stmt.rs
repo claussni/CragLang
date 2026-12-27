@@ -496,7 +496,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// Whether a function `name` in the body's scope that is not generic
-    /// takes `params` and returns a `result`.
+    /// takes `params` and by its signature returns a `result`.
     fn has_function(&self, name: &str, params: &[Ty<'db>], result: Ty<'db>) -> bool {
         let db = self.db;
         let scope = module_scope(db, self.program, self.module);
@@ -514,7 +514,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                     .zip(&sig.params)
                     .all(|(&p, s)| self.fits(p, s.ty))
                 && self
-                    .result_of(function)
+                    .success_of(function)
                     .is_some_and(|r| self.fits(r, result))
         })
     }
