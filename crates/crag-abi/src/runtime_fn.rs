@@ -409,41 +409,24 @@ table! {
         /// says ([`REF_VERSION_OFFSET`]), and the log leaves it out.
         TxBegin = 45 => "rt_tx_begin",
 
-        /// `rt_tx_read(ctx, cell, out) -> status`.
-        ///
-        /// Reads a ref cell in the block: [`TX_OK`] with the value's two words
-        /// at `out`, borrowed, which is what the block wrote to it if it did,
-        /// else [`TX_CONFLICT`], and the outermost block must rerun.
-        /// Generated code reads with `RefRead`; this and `TxWrite` are for the
-        /// tests of the runtime.
-        TxRead = 46 => "rt_tx_read",
-
-        /// `rt_tx_write(ctx, cell, list, w0, w1)`.
-        ///
-        /// Writes a value, laid out as for `RefCommit`, with its references, to
-        /// a ref cell at the commit. One identical to what the block sees is
-        /// not written, and its references are given up.
-        TxWrite = 47 => "rt_tx_write",
-
         /// `rt_tx_commit(ctx) -> status`.
         ///
         /// Closes the block: an inner one keeps its writes for the outermost,
         /// which writes them all at once, [`TX_OK`], or [`TX_CONFLICT`] and it
         /// must rerun.
-        TxCommit = 48 => "rt_tx_commit",
+        TxCommit = 46 => "rt_tx_commit",
 
         /// `rt_tx_abort(ctx)`.
         ///
         /// Closes a block whose value is an error: its writes are dropped, and
         /// those of the blocks around it stay (Specification §9.5.1).
-        TxAbort = 49 => "rt_tx_abort",
+        TxAbort = 47 => "rt_tx_abort",
 
         /// `rt_tx_retry(ctx)`.
         ///
         /// Backs off after `TxDiscard` and starts the outermost block's next
         /// attempt, after which the block's code runs again from its start.
-        /// Discards the running attempt first if there is one.
-        TxRetry = 50 => "rt_tx_retry",
+        TxRetry = 48 => "rt_tx_retry",
 
         /// `rt_ref_apply(ctx, cell, op, ty, k, list) -> status`.
         ///
@@ -456,13 +439,13 @@ table! {
         /// the type, and then the cell is unchanged and the caller traps.
         /// `list` is the type index of a list of the integers, which a
         /// transaction's log keeps the write with.
-        RefApply = 51 => "rt_ref_apply",
+        RefApply = 49 => "rt_ref_apply",
 
         /// `rt_ext_new(ctx) -> ext`.
         ///
         /// Makes the lock of an `ext` binding (Specification §9.6), whose value
         /// generated code keeps and touches only while it holds the lock.
-        ExtNew = 52 => "rt_ext_new",
+        ExtNew = 50 => "rt_ext_new",
 
         /// `rt_ext_lock(ctx, ext)`.
         ///
@@ -470,19 +453,19 @@ table! {
         /// another task holds it; a point where a cancelled task traps. A task
         /// holds at most one lock, and one more in each dispose handler that
         /// runs in a closure; one that stops gives them up.
-        ExtLock = 53 => "rt_ext_lock",
+        ExtLock = 51 => "rt_ext_lock",
 
         /// `rt_ext_unlock(ctx, ext)`.
         ///
         /// Gives the lock up after the closure, to the task that waited
         /// longest.
-        ExtUnlock = 54 => "rt_ext_unlock",
+        ExtUnlock = 52 => "rt_ext_unlock",
 
         /// `rt_ext_free(ctx, ext)`.
         ///
         /// Frees the lock when the binding's scope ends, which no task holds
         /// or waits for any more (§10.1).
-        ExtFree = 55 => "rt_ext_free",
+        ExtFree = 53 => "rt_ext_free",
 
         /// `rt_signal_emit(ctx, qualifier, list, w0, w1, code) -> status`.
         ///
@@ -496,21 +479,13 @@ table! {
         /// Elsewhere generated code delivers it itself: [`SIGNAL_DELIVER`].
         /// `code` is the code that delivers it, which takes the first word,
         /// zero for a signal of no words, with its reference.
-        SignalEmit = 56 => "rt_signal_emit",
-
-        /// `rt_signal_next(ctx, out) -> list`.
-        ///
-        /// Takes the next signal that `Drain` would give out, and gives it
-        /// up: its list type, with its two words at `out`, or
-        /// [`SIGNAL_NONE`]. For code of the runtime's tests, which has no
-        /// handlers.
-        SignalNext = 57 => "rt_signal_next",
+        SignalEmit = 54 => "rt_signal_emit",
 
         /// `rt_lazy_new(ctx, list) -> lazy`.
         ///
         /// Makes a lazy cell (Specification §6.10) for a value laid out as the
         /// elements of the list type with index `list`.
-        LazyNew = 58 => "rt_lazy_new",
+        LazyNew = 55 => "rt_lazy_new",
 
         /// `rt_lazy_get(ctx, lazy, out) -> status`.
         ///
@@ -520,18 +495,18 @@ table! {
         /// with `LazySet`; or [`LAZY_TRAPPED`] with the kind of the trap at
         /// `out`, at which the caller traps. Suspends while another task
         /// computes the value; a point where a cancelled task traps.
-        LazyGet = 59 => "rt_lazy_get",
+        LazyGet = 56 => "rt_lazy_get",
 
         /// `rt_lazy_set(ctx, lazy, w0, w1)`.
         ///
         /// Stores the value the caller computed, with its references, and
         /// hands it to the reads that wait.
-        LazySet = 60 => "rt_lazy_set",
+        LazySet = 57 => "rt_lazy_set",
 
         /// `rt_lazy_free(ctx, lazy)`.
         ///
         /// Frees the cell, which no task reads any more, with its value.
-        LazyFree = 61 => "rt_lazy_free",
+        LazyFree = 58 => "rt_lazy_free",
 
         /// `rt_release_deferred(ctx, ptr) -> queued`.
         ///
@@ -541,7 +516,7 @@ table! {
         /// runs the `Deferred` dispose handlers in it as tasks of their own
         /// (Implementation Plan §11.7.12). The handlers of the part freed at
         /// once are queued for `Disposal`, as `Release` queues them.
-        ReleaseDeferred = 62 => "rt_release_deferred",
+        ReleaseDeferred = 59 => "rt_release_deferred",
 
         /// `rt_tx_throw(ctx) -> !`.
         ///
@@ -549,42 +524,42 @@ table! {
         /// called: releases what the frames hold, as a trap does, up to the
         /// first frame whose call has a handler, and continues at the handler
         /// (Implementation Plan §11.7.14).
-        TxThrow = 63 => "rt_tx_throw",
+        TxThrow = 60 => "rt_tx_throw",
 
         /// `rt_io_listen(ctx, port) -> (fd, errno)`.
         ///
         /// A non-blocking TCP socket listening on the loopback interface at
         /// `port`, any free one for zero (Implementation Plan §11.7.14).
-        IoListen = 64 => "rt_io_listen",
+        IoListen = 61 => "rt_io_listen",
 
         /// `rt_io_port(ctx, fd) -> port`.
         ///
         /// The port a socket is bound to.
-        IoPort = 65 => "rt_io_port",
+        IoPort = 62 => "rt_io_port",
 
         /// `rt_io_socket(ctx) -> (fd, errno)`.
         ///
         /// A new non-blocking TCP socket, for `IoConnectLocal`.
-        IoSocket = 66 => "rt_io_socket",
+        IoSocket = 63 => "rt_io_socket",
 
         /// `rt_io_connect_local(ctx, fd, port) -> (0, errno)`.
         ///
         /// Connects a socket to `port` on the loopback interface, suspending
         /// until the connection is made, as `IoConnect` does.
-        IoConnectLocal = 67 => "rt_io_connect_local",
+        IoConnectLocal = 64 => "rt_io_connect_local",
 
         /// `rt_io_buffer(ctx, len) -> buffer`.
         ///
         /// A buffer of a string or bytes with room for `len` bytes, for a read
         /// into it after its header.
-        IoBuffer = 68 => "rt_io_buffer",
+        IoBuffer = 65 => "rt_io_buffer",
 
         /// `rt_io_bytes(ctx, buffer, n) -> (w0, w1)`.
         ///
         /// The bytes value of the first `n` bytes of a buffer from `IoBuffer`,
         /// whose reference it takes: inline when they fit, and the buffer is
         /// freed.
-        IoBytes = 69 => "rt_io_bytes",
+        IoBytes = 66 => "rt_io_bytes",
 
         /// `rt_io_write_bytes(ctx, fd, w0, w1, left) -> (left, errno)`.
         ///
@@ -592,20 +567,20 @@ table! {
         /// `u64::MAX`, suspending until some can go: how many are left
         /// afterwards, or the error number. The caller holds the value until
         /// the call returns.
-        IoWriteBytes = 70 => "rt_io_write_bytes",
+        IoWriteBytes = 67 => "rt_io_write_bytes",
 
         /// `rt_signal_mark(ctx) -> mark`.
         ///
         /// How many signal handlers the task has registered: the base of a
         /// block's handlers, which `SignalReset` returns to when the block
         /// ends (Implementation Plan §11.7.14).
-        SignalMark = 71 => "rt_signal_mark",
+        SignalMark = 68 => "rt_signal_mark",
 
         /// `rt_signal_reset(ctx, mark)`.
         ///
         /// Forgets the handlers registered since the mark. A block with
         /// values named by `Outlive` ends its handlers with `Unwound` instead.
-        SignalReset = 72 => "rt_signal_reset",
+        SignalReset = 69 => "rt_signal_reset",
 
         /// `rt_signal_on(ctx, code, env, types, packed, base)`.
         ///
@@ -620,7 +595,7 @@ table! {
         /// the environment and keeps it until it stops, and in a transaction a
         /// value dropped while the handler is active keeps it until the
         /// transaction is over. So the environment is a box on the heap.
-        SignalOn = 73 => "rt_signal_on",
+        SignalOn = 70 => "rt_signal_on",
 
         /// `rt_signal_find(ctx, index, out) -> found`.
         ///
@@ -629,12 +604,12 @@ table! {
         /// its code, its environment and the words of its parameter at `out`,
         /// and hides its block and those above while it runs, until
         /// `SignalLeave`; else 0.
-        SignalFind = 74 => "rt_signal_find",
+        SignalFind = 71 => "rt_signal_find",
 
         /// `rt_signal_leave(ctx)`.
         ///
         /// Shows what `SignalFind` hid, once the handler returned.
-        SignalLeave = 75 => "rt_signal_leave",
+        SignalLeave = 72 => "rt_signal_leave",
 
         /// `rt_signal_default(ctx, info, w0)`.
         ///
@@ -643,7 +618,7 @@ table! {
         /// `info` points at static data: the length of `Shapes::encode` of the
         /// signal's type and the root shape's index, four bytes each, and the
         /// bytes. `w0` is the signal's first word.
-        SignalDefault = 76 => "rt_signal_default",
+        SignalDefault = 73 => "rt_signal_default",
 
         /// `rt_step(ctx, cell, words, count, fp, inlined)`.
         ///
@@ -656,26 +631,26 @@ table! {
         /// frame's code the step is (Implementation Plan §11.10.1). The
         /// debugger may stop the task here; it returns once the task is
         /// resumed.
-        Step = 77 => "rt_step",
+        Step = 74 => "rt_step",
 
         /// `rt_io_print(ctx, w0, w1, newline) -> errno`.
         ///
         /// Writes a string to standard output, with a newline when `newline`
         /// is 1, as one write that other prints do not interleave with: 0, or
         /// the error number (Specification §15.6).
-        IoPrint = 78 => "rt_io_print",
+        IoPrint = 75 => "rt_io_print",
 
         /// `rt_io_read_file(ctx, w0, w1, out) -> errno`.
         ///
         /// Reads the whole file the string names into a bytes value, whose
         /// two words it writes at `out`: 0, or the error number.
-        IoReadFile = 79 => "rt_io_read_file",
+        IoReadFile = 76 => "rt_io_read_file",
 
         /// `rt_io_socket_any(ctx) -> (fd, errno)`.
         ///
         /// A new non-blocking TCP socket for `IoConnectHost`, which reaches
         /// IPv6 and IPv4 addresses alike where the system has IPv6.
-        IoSocketAny = 80 => "rt_io_socket_any",
+        IoSocketAny = 77 => "rt_io_socket_any",
 
         /// `rt_io_connect_host(ctx, fd, w0, w1, port) -> (0, errno)`.
         ///
@@ -683,25 +658,25 @@ table! {
         /// `IoSocketAny` to `port` there, suspending until the connection is
         /// made: 0, the error number, or [`UNKNOWN_HOST`] when the name has no
         /// address.
-        IoConnectHost = 81 => "rt_io_connect_host",
+        IoConnectHost = 78 => "rt_io_connect_host",
 
         /// `rt_text_utf8(ctx, w0, w1) -> 1 | 0`.
         ///
         /// Whether the bytes of a value are valid UTF-8.
-        TextUtf8 = 82 => "rt_text_utf8",
+        TextUtf8 = 79 => "rt_text_utf8",
 
         /// `rt_text_measure(ctx, op, w0, w1) -> n`.
         ///
         /// A count of a string or bytes value, by the operation of
         /// [`text_op`]: `BYTE_COUNT` or `CODE_POINT_COUNT`.
-        TextMeasure = 83 => "rt_text_measure",
+        TextMeasure = 80 => "rt_text_measure",
 
         /// `rt_text_at(ctx, op, w0, w1, at) -> n`.
         ///
         /// What is at a byte offset: `IS_BOUNDARY`, `NEXT`, `PREVIOUS`,
         /// `CODE_POINT_AT` or `BYTE_AT` of [`text_op`]; -1 where there is
         /// nothing.
-        TextAt = 84 => "rt_text_at",
+        TextAt = 81 => "rt_text_at",
 
         /// `rt_text_find(ctx, a0, a1, b0, b1, packed) -> n`.
         ///
@@ -710,37 +685,37 @@ table! {
         /// search from above them: `INDEX_OF` and `LAST_INDEX_OF` give a byte
         /// offset or -1, `STARTS_WITH` and `ENDS_WITH` 1 or 0, and `COMPARE`
         /// 0, 1 or 2 for less, equal and greater, by the bytes.
-        TextFind = 85 => "rt_text_find",
+        TextFind = 82 => "rt_text_find",
 
         /// `rt_text_map(ctx, op, w0, w1) -> (w0, w1)`.
         ///
         /// A new string from one: `TRIM`, `TRIM_START`, `TRIM_END`,
         /// `TO_UPPER`, `TO_LOWER` or `HEX` of [`text_op`].
-        TextMap = 86 => "rt_text_map",
+        TextMap = 83 => "rt_text_map",
 
         /// `rt_text_slice(ctx, w0, w1, from, to) -> (w0, w1)`.
         ///
         /// The bytes from `from` up to `to`, both clamped to the value.
-        TextSlice = 87 => "rt_text_slice",
+        TextSlice = 84 => "rt_text_slice",
 
         /// `rt_code_point(ctx, op, value) -> n`.
         ///
         /// A property or mapping of a code point, by the `CP_…` operations of
         /// [`text_op`].
-        CodePointOp = 88 => "rt_code_point",
+        CodePointOp = 85 => "rt_code_point",
 
         /// `rt_text_parse(ctx, op, w0, w1, base) -> (value, ok)`.
         ///
         /// A number from text: `PARSE_INT` in the base, or `PARSE_FLOAT` as
         /// its bits; `ok` is 0 when the text is no such number.
-        TextParse = 89 => "rt_text_parse",
+        TextParse = 86 => "rt_text_parse",
 
         /// `rt_value_shapes(ctx, w0, w1) -> handle`.
         ///
         /// The runtime's handle of a type's shapes: the bytes of
         /// `Shapes::encode` after the root shape's index, four bytes little
         /// endian, decoded once for each distinct table.
-        ValueShapes = 90 => "rt_value_shapes",
+        ValueShapes = 87 => "rt_value_shapes",
 
         /// `rt_value_op(ctx, packed, a0, a1, b0, b1) -> n`.
         ///
@@ -749,30 +724,30 @@ table! {
         /// bits and a handle of `ValueShapes` above them. `EQUALS` gives 1 or
         /// 0, `COMPARE` 0, 1 or 2 for less, equal and greater, or `UNORDERED`,
         /// and `HASH` the hash of the first value.
-        ValueOp = 91 => "rt_value_op",
+        ValueOp = 88 => "rt_value_op",
 
         /// `rt_value_show(ctx, handle, w0, w1) -> (w0, w1)`.
         ///
         /// A value written as source, as the REPL shows it.
-        ValueShow = 92 => "rt_value_show",
+        ValueShow = 89 => "rt_value_show",
 
         /// `rt_list_set(ctx, list, at, w0, w1) -> list`.
         ///
         /// The list with element `at` replaced. It takes the list's reference
         /// and the value's; `at` is inside the list.
-        ListSet = 93 => "rt_list_set",
+        ListSet = 90 => "rt_list_set",
 
         /// `rt_list_concat(ctx, a, b) -> list`.
         ///
         /// A new list of the elements of `a`, then those of `b`. It borrows
         /// both.
-        ListConcat = 94 => "rt_list_concat",
+        ListConcat = 91 => "rt_list_concat",
 
         /// `rt_map_remove(ctx, map, k0, k1) -> map`.
         ///
         /// The map or set without the key. It takes the map's reference and
         /// borrows the key.
-        MapRemove = 95 => "rt_map_remove",
+        MapRemove = 92 => "rt_map_remove",
 
         /// `rt_map_list(ctx, map, list, values) -> list`.
         ///
@@ -780,39 +755,39 @@ table! {
         /// with the values for `values` 1, in the map's order, each with a
         /// reference of its own. It borrows the map and takes the list's
         /// reference.
-        MapList = 96 => "rt_map_list",
+        MapList = 93 => "rt_map_list",
 
         /// `rt_test_record(ctx, w0, w1, position)`.
         ///
         /// Records a failed assertion of a test, its message and the byte
         /// offset of the assertion in its module (Specification §19.12).
-        TestRecord = 97 => "rt_test_record",
+        TestRecord = 94 => "rt_test_record",
 
         /// `rt_env_args(ctx, list) -> list`.
         ///
         /// The list of bytes values with the program's arguments after its
         /// elements, without the program's name (Specification §19.7). It takes
         /// the list's reference.
-        EnvArgs = 98 => "rt_env_args",
+        EnvArgs = 95 => "rt_env_args",
 
         /// `rt_env_var(ctx, w0, w1, out) -> found`.
         ///
         /// Whether the environment has the variable the string names: 1, with
         /// its value's bytes written at `out`, or 0.
-        EnvVar = 99 => "rt_env_var",
+        EnvVar = 96 => "rt_env_var",
 
         /// `rt_env_vars(ctx, map) -> map`.
         ///
         /// The map of strings with the environment's variables bound, those
         /// whose name or value is not UTF-8 left out. It takes the map's
         /// reference.
-        EnvVars = 100 => "rt_env_vars",
+        EnvVars = 97 => "rt_env_vars",
 
         /// `rt_env_platform(ctx, which) -> code`.
         ///
         /// The system for `which` 0, by the order of `Os` in `std.env`, or the
         /// processor for 1, by the order of `Arch`.
-        EnvPlatform = 101 => "rt_env_platform",
+        EnvPlatform = 98 => "rt_env_platform",
 
         /// `rt_bytes_read(ctx, packed, w0, w1, at) -> (value, ok)`.
         ///
@@ -821,57 +796,57 @@ table! {
         /// integer sign- or zero-extended, a float as the bits of a `Float`;
         /// `ok` is 0 when it does not fit before the end, or a float is not
         /// finite.
-        BytesRead = 102 => "rt_bytes_read",
+        BytesRead = 99 => "rt_bytes_read",
 
         /// `rt_bytes_write(ctx, packed, w0, w1, at, value) -> (w0, w1)`.
         ///
         /// New bytes with the number written at the offset, as `BytesRead`
         /// reads it; the offset is inside the bytes.
-        BytesWrite = 103 => "rt_bytes_write",
+        BytesWrite = 100 => "rt_bytes_write",
 
         /// `rt_bytes_of_list(ctx, list) -> (w0, w1)`.
         ///
         /// The bytes of a list of `UInt8` values. It borrows the list.
-        BytesOfList = 104 => "rt_bytes_of_list",
+        BytesOfList = 101 => "rt_bytes_of_list",
 
         /// `rt_trap_catch(ctx, kind, position)`.
         ///
         /// A trap that a handler of its own frame takes (Specification
         /// §8.3.1): records it, as `rt_trap` records one it unwinds to a
         /// handler, and returns, so the frame goes on at the handler.
-        TrapCatch = 105 => "rt_trap_catch",
+        TrapCatch = 102 => "rt_trap_catch",
 
         /// `rt_trap_rethrow(ctx) -> !`.
         ///
         /// Raises the trap a handler took again, for the handlers around it.
-        TrapRethrow = 106 => "rt_trap_rethrow",
+        TrapRethrow = 103 => "rt_trap_rethrow",
 
         /// `rt_trap_caught(ctx, which) -> u64`.
         ///
         /// Of the trap a handler took: its kind (0), the line (1) and the
         /// column (2) of its origin, from one.
-        TrapCaught = 107 => "rt_trap_caught",
+        TrapCaught = 104 => "rt_trap_caught",
 
         /// `rt_trap_caught_text(ctx, which) -> (w0, w1)`.
         ///
         /// Of the trap a handler took, as a string: the module of its origin
         /// (0), its message (1), and what it names (2), such as the type of
         /// the error `!!` met.
-        TrapCaughtText = 108 => "rt_trap_caught_text",
+        TrapCaughtText = 105 => "rt_trap_caught_text",
 
         /// `rt_regions(ctx) -> mark`.
         ///
         /// The regions the task is in where cancellation waits, for
         /// `LeaveRegions`: `atomic` blocks, update and `ext` closures, and
         /// those of `EnterNoCancel`.
-        Regions = 109 => "rt_regions",
+        Regions = 106 => "rt_regions",
 
         /// `rt_leave_regions(ctx, mark)`.
         ///
         /// Leaves the regions entered since `Regions` gave the mark, as a trap
         /// does for a handler outside (Specification §8.3.1): transactions
         /// abort, updates write nothing and locks are given up.
-        LeaveRegions = 110 => "rt_leave_regions",
+        LeaveRegions = 107 => "rt_leave_regions",
 
         /// `rt_c_call(ctx, library, func, desc, buf) -> (result, class)`.
         ///
@@ -885,20 +860,20 @@ table! {
         /// after them gets `errno` as read right after the call. The result
         /// comes back extended to a word, a `CF32` as its bits, with the class
         /// of a float: 0 finite, 1 NaN, 2 positive, 3 negative infinity.
-        CCall = 111 => "rt_c_call",
+        CCall = 108 => "rt_c_call",
 
         /// `rt_c_str_of(ctx, address, nul) -> (w0, w1)`.
         ///
         /// A copy of the NUL-terminated bytes at the address, which is not
         /// null, as `Bytes`: with the NUL when `nul` is not zero.
-        CStrOf = 112 => "rt_c_str_of",
+        CStrOf = 109 => "rt_c_str_of",
 
         /// `rt_value_decode(ctx, handle, b0, b1) -> word`.
         ///
         /// The value whose encoding the bytes `b0`, `b1` are, of a type of one
         /// word and a handle of `ValueShapes`, built on the heap: the tree of
         /// an `Expr`, which the compiler wrote (Plan §11.10.11).
-        ValueDecode = 113 => "rt_value_decode",
+        ValueDecode = 110 => "rt_value_decode",
 
         /// `rt_transport_run(ctx, scratch, x0, x1, i0, i1) -> status`.
         ///
@@ -920,13 +895,13 @@ table! {
         /// code is the call's. 7 when the `Expr` arrived under a budget that
         /// cannot run it, or 8 when the budget ran out while it ran, with the
         /// budget's index in `scratch[0]` (Specification §18.7).
-        TransportRun = 114 => "rt_transport_run",
+        TransportRun = 111 => "rt_transport_run",
         /// `rt_transport_encode(ctx, scratch, env, stamp) -> status`: the bytes
         /// that send the `Expr` of the environment `env` (Plan §11.10.9),
         /// stamped with the process's sending budget `stamp`, or none when it
         /// is negative. The status is 0 with the `Bytes` in `scratch[0..2]`,
         /// or 1 with why it cannot be sent, a `Str`, there.
-        TransportEncode = 115 => "rt_transport_encode",
+        TransportEncode = 112 => "rt_transport_encode",
         /// `rt_transport_decode(ctx, scratch, x0, x1, b0, b1) -> status`: the
         /// `Expr` that the bytes `b0`, `b1` send, checked against the function
         /// type `x0`, `x1` as `TransportRun` checks code, under the policy in
@@ -935,11 +910,11 @@ table! {
         /// missing or not valid, with why as a `Str` there; 8 when its budget
         /// is used up, with the budget's index there; 9 when the bytes are not
         /// code, with why as a `Str` there.
-        TransportDecode = 116 => "rt_transport_decode",
+        TransportDecode = 113 => "rt_transport_decode",
         /// `rt_budget_op(ctx, scratch, op, side, index) -> value`: an
         /// operation on the process's budgets (`budget_op`), on side 0, those
         /// it enforces, or 1, those it sends under.
-        BudgetOp = 117 => "rt_budget_op",
+        BudgetOp = 114 => "rt_budget_op",
 
         /// `rt_leave(ctx)`.
         ///
@@ -951,7 +926,7 @@ table! {
         /// of the call lists one slot, which holds the reference and, as
         /// `StackMap::slots` says, tells its turn among the frame's values, in
         /// whatever order they are handed over.
-        Leave = 118 => "rt_leave",
+        Leave = 115 => "rt_leave",
 
         /// `rt_unwound(ctx, mark, signals) -> (ptr, code)`.
         ///
@@ -968,7 +943,7 @@ table! {
         /// call goes on asking then too. Signals come due only where a trap
         /// landed, which `signals` says with 1: after a rerun the block is still
         /// open.
-        Unwound = 119 => "rt_unwound",
+        Unwound = 116 => "rt_unwound",
 
         /// `rt_outlive(ctx, ptr)`.
         ///
@@ -976,20 +951,20 @@ table! {
         /// before the signal handler just registered, and lives on: a trap
         /// gives it up after the handler has ended. Generated code calls it
         /// only for values that may have dispose handlers to run.
-        Outlive = 120 => "rt_outlive",
+        Outlive = 117 => "rt_outlive",
 
         /// `rt_outlived(ctx, ptr)`.
         ///
         /// Takes the calling frame's notes about the box back, as it gives up
         /// or hands on the value.
-        Outlived = 121 => "rt_outlived",
+        Outlived = 118 => "rt_outlived",
 
         /// `rt_tx_discard(ctx)`.
         ///
         /// After a conflict, ends the attempt of the outermost block, which
         /// has written nothing. Generated code then asks for what waited for its
         /// end (`Drain`), before `TxRetry` starts the next one.
-        TxDiscard = 122 => "rt_tx_discard",
+        TxDiscard = 119 => "rt_tx_discard",
 
         /// `rt_ref_take(ctx, cell, list, out) -> version`.
         ///
@@ -997,7 +972,7 @@ table! {
         /// out as for `RefCommit`: the task takes references of its own until
         /// the read or the transaction ends, so that a write that replaces the
         /// value need not wait to give it up (Specification §13.3).
-        RefTake = 123 => "rt_ref_take",
+        RefTake = 120 => "rt_ref_take",
 
         /// `rt_drain(ctx) -> (ptr, code)`.
         ///
@@ -1008,7 +983,7 @@ table! {
         /// `TxAbort`, `TxDiscard`, `RefCommit` and `RefDone`. The calls of what
         /// it gives have the trap handlers of that place: a trap in a signal's
         /// handler goes on as from any call.
-        Drain = 124 => "rt_drain",
+        Drain = 121 => "rt_drain",
     }
     /// The symbol the loader looks up.
     fn symbol -> &'static str;
@@ -1211,8 +1186,7 @@ pub const REF_MAX: u64 = 7;
 /// The flag of `rt_ref_apply`'s type for an unsigned integer.
 pub const REF_UNSIGNED: u64 = 1 << 8;
 
-/// A status of the transaction functions: the read gave a value, or the
-/// block committed.
+/// A status of `rt_tx_commit`: the block committed.
 pub const TX_OK: u64 = 0;
 
 /// The transaction saw a change by another: its outermost block reruns.
@@ -1225,9 +1199,6 @@ pub const SIGNAL_PLAIN: u64 = 0;
 pub const SIGNAL_OK: u64 = 1;
 pub const SIGNAL_FAIL: u64 = 2;
 pub const SIGNAL_RETRY: u64 = 3;
-
-/// What `rt_signal_next` gives when no signal is left to deliver.
-pub const SIGNAL_NONE: u64 = u64::MAX;
 
 /// What `rt_signal_emit` gives: the signal is held, or the caller delivers
 /// it.

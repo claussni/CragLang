@@ -42,12 +42,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crag_abi::{SIGNAL_DELIVER, SIGNAL_HELD, SIGNAL_NONE, Shapes};
+use crag_abi::{SIGNAL_DELIVER, SIGNAL_HELD, Shapes};
 
 use crate::die;
 use crate::dropped::{Signal, emitted, note_drops};
 use crate::fiber::TaskContext;
-use crate::leave::Act;
 use crate::rc::{drop_box, retain};
 use crate::system::worker_of;
 use crate::values::show;
@@ -379,35 +378,6 @@ system_stack_fn!(
         };
         emitted(fiber, heap, qualifier, signal);
         SIGNAL_HELD
-    }
-);
-
-system_stack_fn!(
-    /// `rt_signal_next(ctx, out) -> list`: see
-    /// `crag_abi::RuntimeFn::SignalNext`.
-    ///
-    /// # Safety
-    ///
-    /// There is room for two words at `out`.
-    fn rt_signal_next(ctx: *const TaskContext, out: *mut u64) -> u64 {
-        // SAFETY: as the caller promises.
-        let (fiber, (heap, types)) =
-            unsafe { (&mut *(*ctx).fiber.load(Ordering::Relaxed), worker_of(ctx)) };
-        while let Some(step) = fiber.leaving.steps.pop_front() {
-            let taken = match &step.act {
-                Act::Signal(_, signal) => Some((signal.list, signal.words)),
-                _ => None,
-            };
-            if let Some(step) = step.give_up(heap, types) {
-                fiber.leaving.steps.push_front(step);
-            }
-            if let Some((list, words)) = taken {
-                // SAFETY: as the caller promises.
-                unsafe { out.cast::<[u64; 2]>().write_unaligned(words) };
-                return list;
-            }
-        }
-        SIGNAL_NONE
     }
 );
 
