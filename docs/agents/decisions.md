@@ -2261,9 +2261,9 @@ Format:
      `rt_disposal`, which never gives out a signal of a finished block: that
      code has no trap handlers. It stops before the first one, and what it freed
      goes behind that. The end of a block asks with a function of its own,
-     `rt_drain`, and carries the trap handlers of its place. `rt_unwound` is told whether a trap
-     landed, and only then has trap handlers and gives out such signals.
-     Protocol version 44.
+     `rt_drain`, and carries the trap handlers of its place. `rt_unwound` is told
+     whether a trap landed, and only then has trap handlers and gives out such
+     signals. Protocol version 44.
   5. The signals that a dispose handler left when a trap ended it are marked: a
      trap in their handlers ends only that delivery, as one in the dispose
      handler does. So any caller may work them off.
@@ -2272,4 +2272,23 @@ Format:
   (rejected: code size, and the trap would leave a block that is not due yet);
   copying the handlers into each step (rejected: cost by the number of
   handlers).
+- By: implementer, 2026-12-27
+
+## 2026-12-27: Signal handlers end one by one at a block's normal end (step 1 of `resource-declaration`, after round ten)
+- Context: rulings 34 and 36; §11.3, §13.1. All handlers of a block ended
+  together, and what they had captured was disposed of after that. The trap path
+  was right.
+- Decision:
+  1. Each handler has a mark of its own, and every normal way out ends the
+     handlers from the last to the first (`end_handlers`), each with its function
+     value and what goes with it before the next.
+  2. A captured value is given up after the handlers that were registered since
+     it was made, also those before the one that captured it. For that a handler
+     holds what later ones hold and was there before it (`liveness::holds`).
+  3. What dies at one statement goes in the reverse order of creation.
+- Alternatives: the reset consuming the function values (rejected: a captured
+  value that was there before an earlier handler would go with the later one,
+  against ruling 36).
+- Not part of this: a binding that no handler captures still goes with its last
+  use on the normal path (ruling 35, a task of its own).
 - By: implementer, 2026-12-27

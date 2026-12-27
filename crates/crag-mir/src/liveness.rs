@@ -65,8 +65,8 @@ pub struct Liveness<'db> {
     pub live_out: Vec<LocalSet>,
     /// The locals each local's value borrows: the captures of a closure on
     /// the side stack, for it, its copies and the lazy value it computes. Those
-    /// of a signal handler count too, so that what was there before the handler
-    /// is given up after it.
+    /// of a signal handler count too, and of what those registered after it
+    /// hold, what was there before it: it is given up after it (§13.1).
     pub holds: Vec<LocalSet>,
     /// The function values of the signal handlers registered at the end of
     /// each block.
@@ -122,9 +122,18 @@ pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
             }
         }
         if !changed {
-            return holds;
+            break;
         }
     }
+    // Locals are numbered in the order of creation (`Statement::Leave`).
+    Handlers::of(body).each_registered(body, |handler, before| {
+        for earlier in before {
+            let there = holds[handler.index()].range(..earlier).copied();
+            let there: Vec<Local> = there.collect();
+            holds[earlier.index()].extend(there);
+        }
+    });
+    holds
 }
 
 /// How a statement or terminator uses locals.
@@ -590,7 +599,9 @@ fn insert_rc_ops<'db>(
                 let lives_on = noted.intersection(&set).copied();
                 after.extend(lives_on.map(Statement::Outlive));
             }
-            for x in distinct(&uses.all().collect::<Vec<_>>()) {
+            // What dies here goes in the reverse order of creation (§13.1), so
+            // a signal handler before what it holds.
+            for x in uses.all().collect::<LocalSet>().into_iter().rev() {
                 let count = uses.consumed.iter().filter(|&&l| l == x).count();
                 let borrowed = uses.borrowed.contains(&x);
                 let (retains, release) = if set.contains(&x) {

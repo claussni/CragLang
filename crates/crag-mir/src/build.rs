@@ -270,13 +270,9 @@ struct AtomicFrame {
     handlers: usize,
 }
 
-/// A block that registers signal handlers (§11.3): the mark they go back
-/// to when it ends, and their function values.
-#[derive(Clone)]
-struct HandlerBlock<'db> {
-    mark: Operand<'db>,
-    closures: Vec<Operand<'db>>,
-}
+/// A signal handler that a block registers (§11.3): its mark, which its end
+/// goes back to, and its function value.
+type SignalHandler<'db> = [Operand<'db>; 2];
 
 /// An access function of a ref (Specification §9.3).
 #[derive(Clone, Copy)]
@@ -437,7 +433,7 @@ pub struct MirBuilder<'a, 'db> {
     atomic: Vec<AtomicFrame>,
     /// The blocks around what is being built that register signal handlers,
     /// the innermost last.
-    handlers: Vec<HandlerBlock<'db>>,
+    handlers: Vec<Vec<SignalHandler<'db>>>,
     bool_ty: Ty<'db>,
     true_ty: Ty<'db>,
     false_ty: Ty<'db>,

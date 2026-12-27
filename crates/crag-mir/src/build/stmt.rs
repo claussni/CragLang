@@ -230,14 +230,17 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let f = self.expr(*handler);
                 let f_ty = self.ty(*handler);
                 let f = Operand::Local(self.materialize(f, f_ty));
+                let int = self.int();
+                let mark = self.assign(int, Rvalue::Intrinsic(Intrinsic::SignalMark, Vec::new()));
                 let Some(block) = self.handlers.last_mut() else {
                     self.trap(TrapKind::Error, Some(*handler));
                     return;
                 };
-                block.closures.push(f.clone());
-                let mark = block.mark.clone();
+                block.push([mark, f.clone()]);
+                // The block's handlers are those since its first.
+                let base = block[0][0].clone();
                 let unit = Ty::unit(self.db);
-                self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalOn, vec![f, mark]));
+                self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalOn, vec![f, base]));
             }
             Stmt::Fn { binding, function } => {
                 let Some(root) = function.body else {
