@@ -118,11 +118,6 @@ pub(crate) fn in_closure(fiber: &Fiber) -> bool {
     fiber.ext.first().is_some_and(|held| held.2 < regions)
 }
 
-/// Gives up the locks a task held or waited for when it stopped.
-pub(crate) fn stopped(fiber: &mut Fiber) {
-    unwind(fiber, 0);
-}
-
 /// Gives up the locks taken in regions past the first `count` that
 /// `no_cancel` counts, the innermost first.
 pub(crate) fn unwind(fiber: &mut Fiber, count: usize) {

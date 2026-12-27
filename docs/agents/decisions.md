@@ -2236,3 +2236,40 @@ Format:
   signal's handler through a stub (rejected: it needs a second kind of entry
   stub in every image).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Each step has the handlers of its place, and one place saves a task's state (step 1 of `resource-declaration`, round ten)
+- Context: rulings 34, 36, 53 to 55; §8.3.1, §9.5, §10.4, §11.2, §11.3, §13.3;
+  Plan §11.4.14, §11.7.10. Which signal handlers are active when a step is
+  worked off was found by replaying steps that end, add and set aside handlers.
+  Three reviews in a row found an order in which the replay went wrong.
+- Decision:
+  1. The registered handlers are a list that never changes, shared and counted
+     (`signals::Place`). A step of what is left to do has the place it belongs
+     to, and a handler's environment is given up with the last place that has
+     it. No step says that handlers end or are hidden, so nothing is replayed
+     and no step depends on those before it.
+  2. A signal's handler runs at the place below its block. What the code had
+     that called it is kept in a list of calls, by their depth on the stack, and
+     comes back when the handler returns or is left.
+  3. `dispose::Saved` is the one place that takes and gives back what a handler
+     run in between may change: signal handlers with the notes about them,
+     steps and values handed over, the whole transaction log, the side stack's
+     position, the trap taken last, the number of regions. Its documentation
+     says why the rest of the fiber's fields need no saving; `Saved::idle`
+     asserts that in builds with debug assertions.
+  4. The code after a release or a runtime call that frees asks with
+     `rt_disposal`, which never gives out a signal of a finished block: that
+     code has no trap handlers. It stops before the first one, and what it freed
+     goes behind that. The end of a block asks with a function of its own,
+     `rt_drain`, and carries the trap handlers of its place. `rt_unwound` is told whether a trap
+     landed, and only then has trap handlers and gives out such signals.
+     Protocol version 44.
+  5. The signals that a dispose handler left when a trap ended it are marked: a
+     trap in their handlers ends only that delivery, as one in the dispose
+     handler does. So any caller may work them off.
+- Alternatives: keeping the replay with an assertion at every step (rejected:
+  the assertion needs the places anyway); trap handlers at every release
+  (rejected: code size, and the trap would leave a block that is not due yet);
+  copying the handlers into each step (rejected: cost by the number of
+  handlers).
+- By: implementer, 2026-12-27

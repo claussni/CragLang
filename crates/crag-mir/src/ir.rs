@@ -611,9 +611,11 @@ pub enum Intrinsic<'db> {
     /// Gives up what a trap or a rerun left on its way here, `Leave`d
     /// values of this code included, runs the dispose handlers of it, and
     /// ends the signal handlers since the mark, each once every value
-    /// created under it is gone (§8.3.1, §11.3, §13.3). It comes before the
-    /// side stack is reset, where the handlers' environments may be.
-    Unwound,
+    /// created under it is gone (§8.3.1, §11.3, §13.3). Where a trap landed
+    /// in a block's code that is over, it delivers the block's signals too.
+    Unwound {
+        trapped: bool,
+    },
 }
 
 impl<'db> Rvalue<'db> {
@@ -685,7 +687,7 @@ impl Intrinsic<'_> {
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
             | Intrinsic::SignalReset
-            | Intrinsic::Unwound
+            | Intrinsic::Unwound { .. }
             | Intrinsic::TestFailure
             | Intrinsic::Site(_) => true,
             Intrinsic::Sleep
@@ -901,7 +903,7 @@ impl Intrinsic<'_> {
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
             | Intrinsic::SignalReset
-            | Intrinsic::Unwound => false,
+            | Intrinsic::Unwound { .. } => false,
         }
     }
 }
@@ -1058,8 +1060,8 @@ pub enum Terminator<'db> {
     },
     /// Emits a signal or delivers one, or those of a block that is over:
     /// `Intrinsic::SignalEmit`, `SignalRun` or `SignalDrain` with its
-    /// operands. A signal handler may run, so it has the handlers of a call. So has
-    /// `Intrinsic::LazyTrap`, which does not go on.
+    /// operands. A signal handler may run, so it has the handlers of a call.
+    /// So has `Intrinsic::LazyTrap`, which does not go on.
     Deliver {
         op: Intrinsic<'db>,
         args: Vec<Operand<'db>>,

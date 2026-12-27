@@ -240,7 +240,7 @@ pub struct Fiber {
     /// The `ext` locks it holds, the innermost last, and the one it waits
     /// for (Plan §11.7.9).
     pub(crate) ext: Vec<crate::ext::Held>,
-    /// The signals of the blocks it runs in (Plan §11.7.10).
+    /// The signal handlers it has (Plan §11.7.10).
     pub(crate) signals: crate::signals::Signals,
     /// The boxes it dropped whose dispose handlers have yet to run, while it
     /// is on no worker; the worker's heap has them while it runs.
@@ -629,7 +629,7 @@ impl Worker {
                 // if it stopped in one, failed (Specification §9.5.1), it
                 // holds no lock, and others compute the lazy values it computed.
                 crate::stm::stopped(&mut *fiber, &*ctx, &mut (*worker).heap, &(*worker).types);
-                crate::ext::stopped(&mut *fiber);
+                crate::cancel::leave_counted(&mut *fiber, 0);
                 crate::lazy::stopped(&*ctx, (*fiber).trap.as_ref().map(|t| t.kind));
                 let (heap, types) = Worker::heap_and_types(worker);
                 let failed = crate::dropped::Outcome::Fail;

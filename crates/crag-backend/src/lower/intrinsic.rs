@@ -877,7 +877,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             (Intrinsic::SignalReset, [mark, ..]) => {
                 let mark = word(&self.operand(mark, int)?)?;
                 if self.outlives {
-                    self.unwound(mark);
+                    self.unwound(mark, false);
                     return Ok(Vec::new());
                 }
                 self.push(Inst::CallRuntime {
@@ -887,9 +887,9 @@ impl<'a, 'db> Lower<'a, 'db> {
                 });
                 Ok(Vec::new())
             }
-            (Intrinsic::Unwound, [mark]) => {
+            (Intrinsic::Unwound { trapped }, [mark]) => {
                 let mark = word(&self.operand(mark, int)?)?;
-                self.unwound(mark);
+                self.unwound(mark, trapped);
                 Ok(Vec::new())
             }
             (Intrinsic::SignalOn, [handler, base]) => {

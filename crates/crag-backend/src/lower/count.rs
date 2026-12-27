@@ -454,25 +454,32 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// Runs the dispose code of each box the runtime queued, until none is
     /// left (§11.6.11): after a release that may have freed boxes, so that
     /// each handler runs at the drop, on the fiber that dropped the box.
+    /// The signals of a block that is over are not for it: `drain` has the trap
+    /// handlers for those (`RuntimeFn::Drain`).
     pub(super) fn dispose(&mut self) {
-        self.drain(Vec::new());
+        let next = self.new_block();
+        self.dispose_by(next, RuntimeFn::Disposal, Vec::new(), Vec::new());
     }
 
     /// As `dispose` after the end of a block, which also leaves signals to
     /// deliver. A trap in a signal handler goes on to the `handlers`.
     pub(super) fn drain(&mut self, handlers: Vec<(HandlerKind, LirBlockId)>) {
         let next = self.new_block();
-        self.dispose_by(next, RuntimeFn::Disposal, Vec::new(), handlers);
+        self.dispose_by(next, RuntimeFn::Drain, Vec::new(), handlers);
     }
 
     /// Gives up what a trap or a rerun left, and ends the signal handlers
     /// since the mark in their turn (`RuntimeFn::Unwound`). A trap in a
     /// signal handler that runs meanwhile takes the place of the one that
-    /// landed.
-    pub(super) fn unwound(&mut self, mark: VReg) {
+    /// landed; with a rerun, or at the end of a scope, no signal is due.
+    pub(super) fn unwound(&mut self, mark: VReg, trapped: bool) {
+        let signals = self.constant(i64::from(trapped));
         let next = self.new_block();
-        let handlers = vec![(HandlerKind::Trap, next)];
-        self.dispose_by(next, RuntimeFn::Unwound, vec![mark], handlers);
+        let handlers = match trapped {
+            true => vec![(HandlerKind::Trap, next)],
+            false => Vec::new(),
+        };
+        self.dispose_by(next, RuntimeFn::Unwound, vec![mark, signals], handlers);
     }
 
     /// From the block `next` on, asks the runtime for dispose code, or code
