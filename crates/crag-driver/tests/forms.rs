@@ -151,10 +151,25 @@ fn stated(modules: &[(&str, &str)]) -> Vec<(String, usize, String)> {
     stated
 }
 
+/// The diagnostics of the modules: path, line, code and message. If the compiler
+/// panics, its message, so that a table goes on with its other programs.
+fn places(
+    name: &str,
+    modules: &[(&str, &str)],
+) -> Result<Vec<(String, usize, String, String)>, String> {
+    let files = files(modules);
+    let found =
+        std::panic::catch_unwind(|| common::diagnose_places(&format!("forms-{name}"), &files));
+    found.map_err(|panic| format!("{name}: the compiler panicked: {}", message_of(&*panic)))
+}
+
 /// What is wrong with the diagnostics of the modules: they should be those the
 /// lines state, and the message of each E0526 should have all of `names` in it.
 fn wrong_places(name: &str, modules: &[(&str, &str)], names: &[&str]) -> Option<String> {
-    let found = common::diagnose_places(&format!("forms-{name}"), &files(modules));
+    let found = match places(name, modules) {
+        Ok(found) => found,
+        Err(message) => return Some(message),
+    };
     let mut places: Vec<_> = found
         .iter()
         .map(|(path, line, code, _)| (path.clone(), *line, code.clone()))
@@ -835,9 +850,11 @@ fn wrong_group(name: &str, app: &str, missing: &[&str]) -> Option<String> {
             path == "app.crag"
                 && code == "E0472"
                 && (text.contains("// @link") || text.contains("// @close"))
-                && ["show", "equals", "compare", "close", "told"]
-                    .iter()
-                    .all(|name| after.contains(&format!("`{name}`")) == missing.contains(name))
+                && [
+                    "show", "equals", "compare", "close", "told", "convert", "step",
+                ]
+                .iter()
+                .all(|name| after.contains(&format!("`{name}`")) == missing.contains(name))
         }
         _ => false,
     };
@@ -967,6 +984,397 @@ fn an_effect_in_a_cycle_reaches_a_pure_function() {
                     &[("app.crag", app), ("lib.crag", LIB)],
                     &[],
                 ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The program with its declarations in every order, each with its number.
+fn orders(name: &str, parts: [&str; 3], rest: &str) -> Vec<(String, String)> {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    ORDERS
+        .iter()
+        .enumerate()
+        .map(|(at, order)| {
+            let parts = order.map(|k| format!("{}\n", parts[k])).concat();
+            (
+                format!("{name}-{at}"),
+                format!("import std.io\n\n{ODD}{parts}{rest}"),
+            )
+        })
+        .collect()
+}
+
+/// The message of a panic.
+fn message_of(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
+}
+
+/// What is wrong when a program that nothing refuses runs: it should print `expected`.
+fn runs_wrong(name: &str, app: &str, expected: &str) -> Option<String> {
+    let ran = std::panic::catch_unwind(|| prints(name, &[("app.crag", app)], expected));
+    ran.err()
+        .map(|panic| format!("{name}: it ran wrong: {}", message_of(&*panic)))
+}
+
+/// Asserts of each program that nothing refuses it and that it prints `expected`.
+fn all_print(programs: &[(String, String)], expected: &str) {
+    let wrong: Vec<String> = programs
+        .iter()
+        .filter_map(|(name, app)| {
+            wrong_places(name, &[("app.crag", app)], &[])
+                .or_else(|| runs_wrong(name, app, expected))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Asserts of each program that it is refused where it says, as `wrong_places`.
+fn all_refused(programs: &[(String, String)], names: &[&str]) {
+    let wrong: Vec<String> = programs
+        .iter()
+        .filter_map(|(name, app)| wrong_places(name, &[("app.crag", app)], names))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const CEL: &str = "type Cel(d: Int)\n";
+
+/// `convert` and `step`, which call each other, `step` by `call`. In place of `@C` and
+/// `@S` are their results, and of `@E` and `@G` their first statements.
+const CONVERT: &str = "fn convert(n: Int)@C {\n@E  if n <= 0 { Cel(d: 7) } else {\n    \
+                       step(n) // @link\n  }\n}\n";
+const STEP: &str = "fn step(n: Int)@S {\n@G  $C // @close\n}\n";
+
+/// §5.6: "`T(x)` calls the `convert` that takes `x` and whose success type is `T`, as
+/// `T.convert(x)` would". So both ways to write the call mean the same.
+const CONVERSIONS: [(&str, &str); 2] = [("type", "Cel(n - 1)"), ("name", "Cel.convert(n - 1)")];
+
+fn conversion(call: &str, written: [bool; 2], firsts: [&str; 2]) -> [String; 2] {
+    let results = written.map(|written| if written { " -> Cel" } else { "" });
+    [
+        CONVERT.replace("@C", results[0]).replace("@E", firsts[0]),
+        STEP.replace("$C", call)
+            .replace("@S", results[1])
+            .replace("@G", firsts[1]),
+    ]
+}
+
+#[test]
+fn a_circle_through_a_conversion_with_written_results_is_a_correct_program() {
+    // §3.13.1: a recursive function "states its success type". Both do, and §5.6, as
+    // above, says which function `Cel(n - 1)` calls. So nothing is to be inferred.
+    for (name, call) in CONVERSIONS {
+        let [convert, step] = conversion(call, [true, true], ["", ""]);
+        let main = "fn main() -> () { printLine(\"{step(3).d} {Cel(4).d}\") }\n";
+        let programs = orders(&format!("convert-{name}"), [CEL, &convert, &step], main);
+        all_print(&programs, "7 7\n");
+    }
+}
+
+#[test]
+fn each_member_of_a_circle_through_a_conversion_states_its_success_type() {
+    // §3.13.1: "each member states its success type, even where one written type would
+    // already break the cycle; the diagnostic names every member missing one". A
+    // conversion needs the success type of `convert` (§5.6, as above).
+    let mut wrong = Vec::new();
+    for (name, call) in CONVERSIONS {
+        for (written, missing) in [
+            ([false, false], &["convert", "step"][..]),
+            ([false, true], &["convert"]),
+            ([true, false], &["step"]),
+        ] {
+            let functions = conversion(call, written, ["", ""]);
+            for (at, app) in both_orders(&functions, CEL, &[]).iter().enumerate() {
+                let name = format!("convert-{name}-{}-{at}", missing.join("-"));
+                wrong.extend(wrong_group(&name, app, missing));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_unstated_error_or_effect_in_a_circle_through_a_conversion_is_not_lost() {
+    // §8.1: "The error part of a return type is inferred from the function body", and
+    // §3.13.2: the errors of a group "grow by the errors the bodies produce until
+    // nothing changes", "The effects of a recursive group are inferred the same way".
+    // Each function returns what the other gives, so both have the error of either.
+    // These are direct calls, which need no form (E0301, not E0526).
+    let uses = "fn uses() -> () {\n  let a: Cel = convert(1) // @odd\n  \
+                let b: Cel = step(1) // @odd\n  let c: Cel = Cel(1) // @odd\n  \
+                let d: Cel = Cel.convert(1) // @odd\n}\n\n\
+                fn pure(n: Int) -> Cel is Pure {\n  step(n) // @io\n}\n\n\
+                fn pureToo(n: Int) -> Cel is Pure {\n  Cel(n) // @io\n}\n\n";
+    let odd = "  if n == 5 { return Odd(n: 1) }\n";
+    let print = "  printLine(\"x\")\n";
+    let mut wrong = Vec::new();
+    for (name, call) in CONVERSIONS {
+        for (what, firsts, marks) in [
+            ("none", ["", ""], &[][..]),
+            ("odd-convert", [odd, ""], &[("odd", "E0301")]),
+            ("odd-step", ["", odd], &[("odd", "E0301")]),
+            ("io-convert", [print, ""], &[("io", "E0601")]),
+            ("io-step", ["", print], &[("io", "E0601")]),
+        ] {
+            let functions = conversion(call, [true, true], firsts);
+            // `pure` states only `Cel`, which its errors are not part of (§8.1).
+            let rest = format!("{CEL}\n{uses}");
+            for (at, app) in both_orders(&functions, &rest, marks).iter().enumerate() {
+                wrong.extend(wrong_places(
+                    &format!("convert-{name}-{what}-{at}"),
+                    &[("app.crag", app), ("lib.crag", LIB)],
+                    &[],
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A type whose condition writes the value, with a `show` that holds the value in a
+/// closure. `@E` and `@G` are places for first statements.
+const CONDITION: [&str; 3] = [
+    "type P(n: Int) where valid(this) // @type\n",
+    "fn valid(p: P) -> Bool {\n@G  \"{p}\" != \"5\" // @use\n}\n",
+    "fn show(p: P) -> Str {\n@E  [1].map({ x -> \"{p.n}\" }).join(\"\")\n}\n",
+];
+
+/// The declarations with `firsts` in place of `@E` and `@G`, and the lines named in
+/// `marks` stating their codes.
+fn with_firsts(
+    parts: [&str; 3],
+    firsts: [&str; 2],
+    marks: &[(&str, &str)],
+    rest: &str,
+) -> ([String; 3], String) {
+    let mark = |text: &str| {
+        let mut text = text.replace("@E", firsts[0]).replace("@G", firsts[1]);
+        for (mark, code) in marks {
+            text = text.replace(&format!("// @{mark}\n"), &format!("// !{code}\n"));
+        }
+        text
+    };
+    (parts.map(mark), mark(rest))
+}
+
+#[test]
+fn a_circle_through_a_condition_with_written_results_is_a_correct_program() {
+    // §3.13.1, as above: every function here states its result. §3.10.1: "Constructing
+    // a value that fails its `where` condition at runtime traps with
+    // `ConditionFailed`", and §3.10: a condition without a name "reports […] its source
+    // text". So 4 is written, and 5 is refused.
+    let main = "fn made(n: Int) -> Str {\n  \
+                on ConditionFailed { t -> \"refused by {t.condition}\" }\n  \
+                \"{P(n: n)}\"\n}\n\n\
+                fn main() -> () {\n  let zero = \"\".byteCount()\n  let p = P(n: 4)\n  \
+                printLine(\"{p}\")\n  printLine(made(6 + zero))\n  printLine(made(5 + zero))\n}\n";
+    let (parts, main) = with_firsts(CONDITION, ["", ""], &[], main);
+    let programs = orders("condition", parts.each_ref().map(String::as_str), &main);
+    all_print(&programs, "4\n6\nrefused by valid(this)\n");
+}
+
+#[test]
+fn an_unstated_error_or_effect_in_a_circle_through_a_condition_is_not_lost() {
+    // §4 item 3: an interpolation whose `show` gives an unstated error is an error, in
+    // the function of the condition too. An error of `valid` itself makes the condition
+    // no `Bool`, and that of a direct call is in its inferred result (§8.1).
+    let uses = "fn uses(p: P) -> () {\n  let a = \"{p}\" // @use\n  \
+                let b: Str = show(p) // @show\n  let c: Bool = valid(p) // @valid\n}\n\n\
+                fn pure(p: P) -> Str is Pure {\n  \"{p}\" // @io\n}\n\n\
+                fn pureToo(p: P) -> Bool is Pure {\n  valid(p) // @io\n}\n";
+    let odd = "  if p.n == 1 { return Odd(n: 1) }\n";
+    let print = "  printLine(\"x\")\n";
+    let odd_show = &[("use", "E0526"), ("show", "E0301"), ("io", "E0526")][..];
+    let cases = [
+        ("none", ["", ""], &[][..]),
+        ("odd-show", [odd, ""], odd_show),
+        (
+            "odd-valid",
+            ["", odd],
+            &[("type", "E0301"), ("valid", "E0301")],
+        ),
+        ("io", [print, ""], &[("io", "E0601")]),
+    ];
+    let mut programs = Vec::new();
+    for (what, firsts, marks) in cases {
+        let uses = match what {
+            // `pureToo` calls `valid`, which has the one error, at its own line.
+            "odd-show" => uses.replace("valid(p) // @io", "valid(p)"),
+            _ => uses.to_string(),
+        };
+        let (parts, uses) = with_firsts(CONDITION, firsts, marks, &uses);
+        let parts = parts.each_ref().map(String::as_str);
+        programs.extend(orders(&format!("condition-{what}"), parts, &uses));
+    }
+    all_refused(&programs, &["show", "P", "Odd"]);
+}
+
+/// A type whose condition asks whether the type is `Solid`.
+const SOLID: [&str; 3] = [
+    "type P(n: Int) where good(n)\n",
+    "fn solid[T](n: Int) -> Bool where T is Solid { n > 0 }\n",
+    "fn good(n: Int) -> Bool {\n@E  solid[P](n) // @solid\n}\n",
+];
+
+#[test]
+fn a_condition_may_ask_whether_its_type_is_solid() {
+    // §3.11: "A declared type is Solid when its fields are, its `where` conditions are
+    // Pure, and it has no `on Dispose` handler." The effects of `good` "start from
+    // none" (§3.13.2) and stay so, hence `P` is Solid. If `good` prints, it is not.
+    let main = "fn main() -> () { printLine(\"{P(n: 4).n}\") }\n";
+    let (parts, _) = with_firsts(SOLID, ["", ""], &[], "");
+    let programs = orders("solid", parts.each_ref().map(String::as_str), main);
+    all_print(&programs, "4\n");
+
+    let marks = [("solid", "E0506")];
+    let (parts, _) = with_firsts(SOLID, ["  printLine(\"x\")\n", ""], &marks, "");
+    let programs = orders("solid-io", parts.each_ref().map(String::as_str), main);
+    all_refused(&programs, &[]);
+}
+
+/// A type with a default whose function makes a value of the type.
+const DEFAULT: [&str; 3] = [
+    "type Cfg(n: Int, label: Str = labelOf(1)) // @type\n",
+    "fn labelOf(n: Int) -> Str {\n@G  describe(Cfg(n: n, label: \"x\"))\n}\n",
+    "fn describe(c: Cfg) -> Str {\n@E  [1].map({ x -> c.label }).join(\"\")\n}\n",
+];
+
+#[test]
+fn a_circle_through_a_field_default_with_written_results_is_a_correct_program() {
+    // §3.13.1, as above.
+    let main =
+        "fn main() -> () { printLine(\"{Cfg(n: 1).label} {Cfg(n: 1, label: \"y\").label}\") }\n";
+    let (parts, _) = with_firsts(DEFAULT, ["", ""], &[], "");
+    let programs = orders("default", parts.each_ref().map(String::as_str), main);
+    all_print(&programs, "x y\n");
+}
+
+#[test]
+fn an_unstated_error_or_effect_in_a_circle_through_a_field_default_is_not_lost() {
+    // §8.1 and §3.13.2, as above: `labelOf` has the errors and effects of `describe`,
+    // so the default is no `Str`. The catalogue on §3.14: "An `is Pure` function,
+    // compile-time code and a field default allow no effects."
+    let uses = "fn uses() -> () {\n  let a: Str = labelOf(2) // @odd\n}\n\n\
+                fn pure(n: Int) -> Str is Pure {\n  labelOf(n) // @io\n}\n";
+    let odd = "  if 1 == 2 { return Odd(n: 1) }\n";
+    let print = "  printLine(\"x\")\n";
+    let mut programs = Vec::new();
+    for (what, firsts, marks) in [
+        ("none", ["", ""], &[][..]),
+        (
+            "odd-describe",
+            [odd, ""],
+            &[("type", "E0301"), ("odd", "E0301")],
+        ),
+        (
+            "odd-label",
+            ["", odd],
+            &[("type", "E0301"), ("odd", "E0301")],
+        ),
+        ("io", [print, ""], &[("type", "E0601"), ("io", "E0601")]),
+    ] {
+        let (parts, uses) = with_firsts(DEFAULT, firsts, marks, uses);
+        let parts = parts.each_ref().map(String::as_str);
+        programs.extend(orders(&format!("default-{what}"), parts, &uses));
+    }
+    all_refused(&programs, &[]);
+}
+
+/// The functions that a diagnostic of recursion asks to state their success types.
+fn asked_to_state(message: &str) -> Vec<&str> {
+    // "this call makes `a` and `b` recursive, so `b` must state its success type", and
+    // "`a` is recursive, so it must state its success type".
+    let quoted = |text| str::split(text, '`').skip(1).step_by(2).collect::<Vec<_>>();
+    match message.rsplit_once(", so ") {
+        Some((_, after)) if after.contains('`') => quoted(after),
+        Some((before, _)) => quoted(before),
+        None => Vec::new(),
+    }
+}
+
+#[test]
+fn an_error_for_recursion_names_only_functions_without_a_written_result() {
+    // §3.13.1: "the diagnostic names every member missing one". So it names none that
+    // states its result. Whether a circle that inference needs only for a marker or an
+    // effect is a recursive group is not said, so a program that is not refused is
+    // right too, if it runs.
+    let circles: [(&str, [&str; 3], &str, &str); 3] = [
+        (
+            "condition",
+            CONDITION,
+            "fn main() -> () { printLine(\"{P(n: 4)}\") }\n",
+            "4\n",
+        ),
+        (
+            "solid",
+            SOLID,
+            "fn main() -> () { printLine(\"{P(n: 4).n}\") }\n",
+            "4\n",
+        ),
+        (
+            "default",
+            DEFAULT,
+            "fn main() -> () { printLine(Cfg(n: 1).label) }\n",
+            "x\n",
+        ),
+    ];
+    let functions = ["valid", "show", "good", "labelOf", "describe"];
+    let mut wrong = Vec::new();
+    for (circle, parts, main, expected) in circles {
+        let (parts, _) = with_firsts(parts, ["", ""], &[], "");
+        let own: Vec<&str> = functions
+            .into_iter()
+            .filter(|f| parts.iter().any(|p| p.starts_with(&format!("fn {f}("))))
+            .collect();
+        for unwritten in 1..1 << own.len() {
+            let missing: Vec<&str> = (0..own.len())
+                .filter(|k| unwritten >> k & 1 == 1)
+                .map(|k| own[k])
+                .collect();
+            let parts = parts.each_ref().map(|part| {
+                let bare = missing
+                    .iter()
+                    .any(|f| part.starts_with(&format!("fn {f}(")));
+                match part.split_once(" -> ") {
+                    Some((head, tail)) if bare => {
+                        format!("{head} {}", &tail[tail.find('{').unwrap()..])
+                    }
+                    _ => part.clone(),
+                }
+            });
+            let name = format!("unwritten-{circle}-{}", missing.join("-"));
+            for (name, app) in orders(&name, parts.each_ref().map(String::as_str), main) {
+                let found = match places(&name, &[("app.crag", &app)]) {
+                    Ok(found) => found,
+                    Err(message) => {
+                        wrong.push(message);
+                        continue;
+                    }
+                };
+                let right = found.iter().all(|(_, _, code, message)| {
+                    let asked = asked_to_state(message);
+                    ["E0471", "E0472"].contains(&code.as_str())
+                        && !asked.is_empty()
+                        && asked.iter().all(|f| missing.contains(f))
+                });
+                if !right {
+                    wrong.push(format!("{name}: missing {missing:?}, found {found:?}"));
+                } else if found.is_empty() {
+                    wrong.extend(runs_wrong(&name, &app, expected));
+                }
             }
         }
     }
