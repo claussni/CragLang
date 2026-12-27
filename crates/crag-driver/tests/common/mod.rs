@@ -21,6 +21,7 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod modes;
 
 use std::fs;
 use std::path::PathBuf;

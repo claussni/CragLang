@@ -22,13 +22,15 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crag_driver::{EXIT_TRAP, crag_run};
 
+use common::modes::{self, ALL_MODES, BASELINE, Mode};
+
 /// The test process ends if the tests take longer than this together.
-const WATCHDOG_SECS: u64 = 300;
+const WATCHDOG_SECS: u64 = 600;
 
 /// Runs the project's `main`: its exit status and what it printed.
 fn run(name: &str, app: &str) -> (u8, String) {
@@ -840,57 +842,6 @@ fn prints(name: &str, app: &str, expected: &[String], sorted: bool) {
     });
 }
 
-/// How a child process runs a program.
-#[derive(Clone, Copy, Debug)]
-struct Mode {
-    /// Whether `CRAG_TORTURE` is set, which varies the reuse of memory.
-    torture: bool,
-    /// Whether the optimizing tier compiles the program.
-    optimize: bool,
-}
-
-/// The baseline tier, with torture and without.
-const BASELINE: [Mode; 2] = [
-    Mode {
-        torture: true,
-        optimize: false,
-    },
-    Mode {
-        torture: false,
-        optimize: false,
-    },
-];
-
-/// Both tiers, each with torture and without.
-const ALL_MODES: [Mode; 4] = [
-    BASELINE[0],
-    BASELINE[1],
-    Mode {
-        torture: true,
-        optimize: true,
-    },
-    Mode {
-        torture: false,
-        optimize: true,
-    },
-];
-
-impl Mode {
-    /// `crag run` in this mode.
-    fn command(self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crag"));
-        command.arg("run");
-        for (name, on) in [("CRAG_TORTURE", self.torture), ("CRAG_OPT", self.optimize)] {
-            if on {
-                command.env(name, "1");
-            } else {
-                command.env_remove(name);
-            }
-        }
-        command
-    }
-}
-
 /// Runs the project's `main` in a child process, once in each of `modes`,
 /// asserts that every run ends with exit status 0, and gives `check` what
 /// each printed and which run it was.
@@ -903,51 +854,10 @@ fn in_children(name: &str, app: &str, modes: &[Mode], check: impl Fn(&str, &str)
     }
 }
 
-/// Runs the project's `main` in a child process: what it wrote to its
-/// output and its error output, or what is wrong if it doesn't end with
-/// exit status 0 in time.
+/// As `modes::child`, under the watchdog of this file.
 fn child(name: &str, app: &str, mode: Mode) -> Result<(String, String), String> {
     common::watchdog(WATCHDOG_SECS, "the concurrency tests hung");
-    let root = common::project(
-        &format!("conc-child-{name}"),
-        &[
-            (
-                "package.crag",
-                "package demo 0.1\nruntime 0.0\nmain demo.app\n",
-            ),
-            (
-                "app.crag",
-                &format!("import std.io\nimport std.task\nimport std.time\n\n{app}"),
-            ),
-        ],
-    );
-    let mut child = mode
-        .command()
-        .current_dir(&root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&root);
-            return Err(format!(
-                "{name} ({mode:?}) did not finish within 20 seconds"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().unwrap();
-    let _ = fs::remove_dir_all(&root);
-    let out = String::from_utf8_lossy(&output.stdout).into_owned();
-    let err = String::from_utf8_lossy(&output.stderr).into_owned();
-    match output.status.code() {
-        Some(0) => Ok((out, err)),
-        _ => Err(format!("{name} ({mode:?}): {}\n{out}{err}", output.status)),
-    }
+    modes::child(name, app, mode)
 }
 
 /// Runs `app` as `in_children` does, in front of it the type `Token`, whose
@@ -3651,7 +3561,7 @@ fn returned(k: Int) -> Int {
         &["disposed x", "the other task goes on", "gave 7"],
     ),
     // "A trap aborts it" (§9.5.1), but none reaches the `atomic` block or the
-    // update closure.
+    // update closure: the handlers of what they drop run after them (§9.5).
     (
         "atomically",
         r#"fn atomically(k: Int) -> Int {
@@ -4383,8 +4293,12 @@ fn {name}Cancelled(by: Int) -> () {{
 /// of these lines counts. `seen` counts what the function did.
 type Whole = (&'static str, &'static str, &'static [&'static str], bool);
 
-/// The cancellation comes while the dispose handler of a `Slow` runs, which
-/// takes 400 milliseconds, 100 milliseconds after the function was called.
+/// The block or closure drops a `Slow`, whose dispose handler takes 400
+/// milliseconds and runs when the outermost one is over (§9.5, ruling 53). The
+/// cancellation comes 100 milliseconds after the function was called, so while that
+/// handler runs: the block has committed or not, and the handlers of all it dropped
+/// come before the cancellation takes effect. `COMPUTING` has the cases in which the
+/// cancellation comes in the block itself.
 const WHOLE: [Whole; 17] = [
     (
         "block",
@@ -4428,7 +4342,7 @@ const WHOLE: [Whole; 17] = [
         ],
         true,
     ),
-    // The value goes at the end of the block, after its last update.
+    // The value is dropped at the end of the block.
     (
         "end",
         r#"fn end(seen: Ref[Int], rounds: Int) -> Int {
@@ -4460,7 +4374,7 @@ const WHOLE: [Whole; 17] = [
         &["slow disposed", "kept disposed", "gave 7, seen 11"],
         true,
     ),
-    // The inner block ends inside the outer one, which goes on to its end.
+    // The value is dropped in the inner block, and the outer one counts.
     (
         "inner",
         r#"fn inner(seen: Ref[Int], rounds: Int) -> Int {
@@ -4559,7 +4473,7 @@ fn handler(seen: Ref[Int], rounds: Int) -> Int {
         ],
         true,
     ),
-    // The same handler, run in a block that goes on after it.
+    // The handler of a value that a block dropped has a block of its own.
     (
         "both",
         r#"pub opaque type Pages(name: Str) is Immediate on Dispose pages
@@ -4587,7 +4501,7 @@ fn both(seen: Ref[Int], rounds: Int) -> Int {
         &["pages slow disposed", "kept disposed", "gave 7, seen 11"],
         true,
     ),
-    // The cancellation waits already when the second value goes.
+    // The cancellation waits already when the second value is disposed of.
     (
         "twice",
         r#"fn twice(seen: Ref[Int], rounds: Int) -> Int {
@@ -4828,8 +4742,7 @@ const COMPUTING: [Whole; 5] = [
         &["gave 7, seen 11"],
         true,
     ),
-    // No handler runs when the cancellation comes, but one ran before and one
-    // runs after.
+    // One value is dropped before the cancellation comes, and one after.
     (
         "between",
         r#"fn between(seen: Ref[Int], rounds: Int) -> Int {
@@ -4879,9 +4792,7 @@ const COMPUTING: [Whole; 5] = [
     ),
 ];
 
-/// The types and functions of the cases. A signal of a dispose handler in an
-/// atomic block waits for the commit (§11.2), so it can't tell that the handler
-/// runs. `paced` gives how many calls of `spin` take about 50 milliseconds.
+/// The types and functions of the cases. `paced` gives how many calls of `spin` take about 50 milliseconds.
 const WAITING: &str = r#"pub opaque type Loud(name: Str) is Immediate on Dispose loud
 
 fn loud(l: Loud) -> () { printLine("{l.name} disposed") }
@@ -4981,9 +4892,11 @@ fn a_cancellation_never_splits_an_atomic_block_or_update_closure() {
     // an `ext` closure, a foreign call, or a dispose handler, and takes effect when
     // that finishes. Code whose changes must happen together already uses `atomic`
     // (§9.5), which cancellation never splits." "A cancelled task never runs on."
-    // So a dispose handler that ends in the block doesn't end the wait: the block
-    // commits, or aborts by its own error or trap (§9.5.1), and nothing after it
-    // runs. §13.3: each value is disposed of once.
+    // So the block commits, or aborts by its own error or trap (§9.5.1), and nothing
+    // after it runs but the dispose handlers of what it dropped: such a value "is
+    // disposed of when the outermost block or closure is over" (§9.5), and "a waiting
+    // cancellation takes effect after these handlers" (ruling 53). §13.3: each value
+    // is disposed of once.
     let app = waiting_program();
     let mut wrong = Vec::new();
     for mode in ALL_MODES {
@@ -5026,7 +4939,8 @@ fn a_block_that_conflicts_after_a_cancellation_ends_and_is_never_split() {
     // dispose handlers in the block, one for each attempt, are only checked to be
     // there. In `once`, a single write conflicts with the attempt in which the
     // cancellation comes; in `often`, another task writes until the block has
-    // ended.
+    // ended. In `after`, the block has committed when both come, as the handler of its
+    // `Slow` runs after it (§9.5, ruling 53): it was `once` before that ruling.
     let app = format!(
         r#"{WAITING}
 fn told(name: Str, a: Int, b: Int, won: Option[Int]) -> () {{
@@ -5034,7 +4948,7 @@ fn told(name: Str, a: Int, b: Int, won: Option[Int]) -> () {{
   if won is Int {{ printLine("{{name}}: gave {{won}}") }}
 }}
 
-fn once() -> () {{
+fn once(rounds: Int) -> () {{
   ref a = 0
   ref b = 0
   ref other = 0
@@ -5047,7 +4961,39 @@ fn once() -> () {{
         let o = other.use()
         a.update {{ n -> n + 1 }}
         if o >= 0 {{
-          let s = Slow(name: "once: tried")
+          let l = Loud(name: "once: tried")
+          if l.name == "" {{ a.update {{ n -> n + 100 }} }}
+        }}
+        let x = spins(rounds)
+        b.update {{ n -> n + 1 + x - x }}
+      }}
+      printLine("{{kept.name}} ran on")
+      Empty
+    }}
+    g.start {{ ->
+      await(begun)
+      sleep(millis(100))
+      other.update {{ n -> n + 1 }}
+      7
+    }}
+  }}
+  told("once", a.use(), b.use(), won)
+}}
+
+fn after() -> () {{
+  ref a = 0
+  ref b = 0
+  ref other = 0
+  ref begun: Bool = False
+  let won = firstResult[Int] {{ g ->
+    g.start {{ ->
+      let kept = Loud(name: "after: kept")
+      begun.update {{ x -> True }}
+      atomic {{
+        let o = other.use()
+        a.update {{ n -> n + 1 }}
+        if o >= 0 {{
+          let s = Slow(name: "after: tried")
           if s.name == "" {{ a.update {{ n -> n + 100 }} }}
         }}
         b.update {{ n -> n + 1 }}
@@ -5062,7 +5008,7 @@ fn once() -> () {{
       7
     }}
   }}
-  told("once", a.use(), b.use(), won)
+  told("after", a.use(), b.use(), won)
 }}
 
 fn often(rounds: Int) -> () {{
@@ -5112,7 +5058,8 @@ fn often(rounds: Int) -> () {{
 
 fn main() {{
   let rounds = paced()
-  once()
+  once(rounds * 8)
+  after()
   often(rounds)
 }}
 "#
@@ -5126,7 +5073,7 @@ fn main() {{
                 continue;
             }
         };
-        for name in ["once", "often"] {
+        for name in ["once", "after", "often"] {
             let start = format!("{name}: ");
             let (tried, found): (Vec<&str>, Vec<&str>) = out
                 .lines()
@@ -5260,8 +5207,10 @@ const EVERYWHERE: &[&str] = &["atomic", "update", "ext", "handler"];
 
 /// The waits. §9.5: "Nothing that suspends or lets other tasks see an attempt is
 /// allowed" in an atomic block or update closure, but §10.1.1 names the reading of
-/// "a `Lazy` another task is computing", and a dispose handler may do all of it.
-/// In a `conflict`, another task writes what the region's transaction has read.
+/// "a `Lazy` another task is computing". A dispose handler may do all of it, for it
+/// runs when the outermost of these is over (ruling 53). In a `conflict`, another
+/// task writes what the region's transaction has read, or has written before the
+/// handler runs.
 const WAITS: [Wait; 9] = [
     Wait {
         name: "lazy",
@@ -5324,9 +5273,9 @@ const CONFLICT: &str = "conflict";
 
 /// What the cases share.
 ///
-/// Nobody outside a transaction sees how far it is (§9.5), and a value holds no ref
-/// (§9.2). But a dispose handler may do I/O, so `ask` drops a value whose handler
-/// connects to the `port` of its case, and goes on once it has its answer:
+/// A value holds no ref (§9.2), but a dispose handler may do I/O, so `ask` drops a
+/// value whose handler connects to the `port` of its case, and goes on once it has its
+/// answer:
 ///
 /// - "mark" says that the region is entered. With `after`, the answer comes once
 ///   the task is cancelled, else at once, and the cancellation follows.
@@ -5335,9 +5284,17 @@ const CONFLICT: &str = "conflict";
 ///   it.
 /// - "lazy" is asked by the `Lazy`, which another task computes: like "gate".
 ///
+/// Nobody outside a transaction sees how far it is (§9.5), and what it drops is
+/// disposed of after it (ruling 53), so it can't ask. If the innermost region is one,
+/// `inside`, "mark" is asked right before the outermost transaction and answered at
+/// once. A conflict is written 20 milliseconds later, and the cancellation comes 80
+/// after that: these the task has to enter the region. That reads the `Lazy` in place
+/// of "gate": before its wait as well if the case is one with `after`, so that the wait
+/// begins with the cancellation there.
+///
 /// A task that is cancelled together with the region's, after it, tells of that by
-/// the signal of a dispose handler (§11.3). So no expected result depends on how fast
-/// the machine is. Only whether the wait has begun when the cancellation or its end
+/// the signal of a dispose handler (§11.3). So no other expected result depends on how
+/// fast the machine is. Only whether the wait has begun when the cancellation or its end
 /// comes does, for which the region has the 15 or 20 milliseconds: were they too
 /// short, the case would pass without having been met.
 const MATRIX: &str = r#"type Gone(..Signal)
@@ -5430,12 +5387,13 @@ fn locks(port: Int) -> Int {
 fn plays(
   name: Str,
   after: Bool,
+  inside: Bool,
   region: (Int, Lazy[Int]) -> Int,
   conflict: () -> (),
   take: () -> (),
 ) -> Option[Int] {
   case listen(0) {
-    l: Listener -> played(name, after, region, conflict, take, l, l.port())
+    l: Listener -> played(name, after, inside, region, conflict, take, l, l.port())
     _ -> Empty
   }
 }
@@ -5443,6 +5401,7 @@ fn plays(
 fn played(
   name: Str,
   after: Bool,
+  inside: Bool,
   region: (Int, Lazy[Int]) -> Int,
   conflict: () -> (),
   take: () -> (),
@@ -5468,20 +5427,30 @@ fn played(
               h.start { ->
                 if what == "lazy".bytes() { computing.update { x -> True } }
                 if what == "mark".bytes() {
-                  if after {
+                  if after and not inside {
                     entered.update { x -> True }
                     await(cancelled)
                   }
                   marks.update { n -> n + 1 }
-                  if marks.use() == 1 { conflict() }
-                  entered.update { x -> True }
+                  if not inside {
+                    if marks.use() == 1 { conflict() }
+                    entered.update { x -> True }
+                  }
                 } else {
                   await(cancelled)
                   await(answered)
                   sleep(millis(20))
                 }
                 if c.write("go".bytes()) is IoError { printLine("not answered") }
-                if what == "mark".bytes() { answered.update { x -> True } }
+                if what == "mark".bytes() {
+                  answered.update { x -> True }
+                  if inside {
+                    sleep(millis(20))
+                    conflict()
+                    sleep(millis(80))
+                    entered.update { x -> True }
+                  }
+                }
               }
             }
           }
@@ -5543,8 +5512,18 @@ fn name_of(nest: &Nest) -> String {
 fn transaction(nest: &Nest) -> Option<&'static Region> {
     nest.iter()
         .take_while(|region| region.name != "handler")
-        .find(|region| ["atomic", "update"].contains(&region.name))
+        .find(|region| is_transaction(region))
         .copied()
+}
+
+fn is_transaction(region: &Region) -> bool {
+    ["atomic", "update"].contains(&region.name)
+}
+
+/// Whether the wait is in a transaction, and not in a dispose handler, which comes
+/// after it.
+fn inside(nest: &Nest) -> bool {
+    is_transaction(nest[nest.len() - 1])
 }
 
 /// The waits that the last region of the nest allows.
@@ -5566,10 +5545,19 @@ fn code_of(nest: &Nest) -> String {
             wait.name, wait.code
         )
     });
-    let mut region = format!(
-        "{{\n  let mark = ask(port, \"mark\")\n  let w = {waits}\n  \
-         let gate = ask(port, \"gate\")\n  w + mark - gate\n}}"
-    );
+    let inside = inside(nest);
+    let mut region = if inside {
+        format!(
+            "{{\n  let first = if name.contains(\"True\") {{ slow.value }} else {{ 7 }}\n  \
+             let w = {waits}\n  let gate = slow.value\n  w + first - gate\n}}"
+        )
+    } else {
+        format!(
+            "{{\n  let mark = ask(port, \"mark\")\n  let w = {waits}\n  \
+             let gate = ask(port, \"gate\")\n  w + mark - gate\n}}"
+        )
+    };
+    let outermost = nest.iter().position(|region| is_transaction(region));
     let mut declares = String::new();
     for (at, outer) in nest.iter().enumerate().rev() {
         let text = |text: &str| {
@@ -5580,7 +5568,14 @@ fn code_of(nest: &Nest) -> String {
         };
         declares += &text(outer.declares);
         region = text(outer.code);
+        if inside && outermost == Some(at) {
+            region = format!(
+                "{{\n  let mark = ask(port, \"mark\")\n  let whole = {region}\n  \
+                 whole + mark - 7\n}}"
+            );
+        }
     }
+    let inside_text = if inside { "True" } else { "False" };
     let conflict = match transaction(nest).map(|region| region.name) {
         Some("update") => "seen.update { n -> n + 100000 }",
         Some(_) => "other.update { n -> n + 1 }",
@@ -5611,6 +5606,7 @@ fn {nested}Plays(what: Str, after: Bool) -> () {{
   let won = plays(
     name,
     after,
+    {inside_text},
     {{ port, slow -> {nested}Runs(name, what, seen, other, lock, port, slow) }},
     {{ -> if what == "{CONFLICT}" {{ {conflict} }} }},
     {{ -> lock.update {{ n -> n + 1 }} }},
@@ -5637,9 +5633,10 @@ fn fits(nest: &Nest, wait: &Wait, found: &[&str]) -> Result<(), Vec<String>> {
         lock += region.adds.1;
     }
     lines.push("kept disposed".into());
-    let conflicts = wait.name == CONFLICT;
+    // A handler runs after the commit, which the other task then can't undo.
+    let conflicts = wait.name == CONFLICT && inside(nest);
     let by_other = match transaction(nest) {
-        Some(region) if conflicts && region.name == "update" => 100_000,
+        Some(region) if wait.name == CONFLICT && region.name == "update" => 100_000,
         _ => 0,
     };
     // Another task has taken the lock once.
@@ -5715,7 +5712,10 @@ fn every_region_finishes_before_a_cancellation_whatever_it_waits_for() {
     // task as a trap does, running dispose handlers and releasing `ext` locks".
     // §10.1.1: "reading a `Lazy` another task is computing [...] suspends only that
     // task". §13.3: each value is disposed of once, in reverse order of creation
-    // (ruling 36).
+    // (ruling 36). §9.5: "A value dropped inside is disposed of when the outermost
+    // block or closure is over: after its commit or abort, and for an attempt that is
+    // discarded, before the next one starts", in the order of the drops, and a waiting
+    // cancellation takes effect after these handlers (ruling 53).
     // So the outermost region finishes whole, whatever happens in it, nothing after
     // it runs, and another task gets the lock.
     let mut wrong = Vec::new();
@@ -5794,8 +5794,9 @@ fn wrong_lived(name: &str, shared: &str, cases: &[Lived]) -> Vec<String> {
     wrong
 }
 
-/// Dispose handlers that run in a block and whose own refs other tasks write. What
-/// a handler prints tells how often the block ran.
+/// Dispose handlers of values that a block dropped, whose own refs other tasks write.
+/// They run after the block (§9.5, ruling 53), and what a handler prints tells how
+/// often that ran.
 const HANDLED: [Lived; 9] = [
     (
         "counts",
@@ -6069,7 +6070,8 @@ fn contends() -> () {
 fn a_block_whose_dispose_handler_waits_for_tasks_commits_once() {
     // §9.5.1: "a conflict reruns the block". Here nothing outside touches what the
     // block uses: the refs are the dispose handler's own, and gone with it. So the
-    // block runs and commits once. §10.4 has a dispose handler finish in a block.
+    // block runs and commits once, and its values are disposed of when it is over
+    // (§9.5), before the code after it.
     // §9.1: "resolving it always yields the latest value within the lifetime of the
     // scope"; §10.1: a scope "awaits all of them before it completes".
     let wrong = wrong_lived("handled", "", &HANDLED);
