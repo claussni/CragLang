@@ -47,6 +47,7 @@ use std::sync::atomic::Ordering;
 
 use crate::sync::{AtomicU64, fence};
 
+use crate::cancel::stop_if_due;
 use crate::epoch::{pin, retire, unpin};
 use crate::fiber::{TaskContext, Worker};
 use crate::heap::Heap;
@@ -96,8 +97,9 @@ pub(crate) fn tick_alone() -> u64 {
     (CLOCK.fetch_add(2, Ordering::SeqCst) & !ALONE) + 2
 }
 
-/// Waits until no task runs alone. The task that does is never preempted
-/// or suspended, so it is running on some worker and ends soon.
+/// Waits until no task runs alone. The task that does is never preempted,
+/// and runs alone no more once it suspends (`stm::suspends`), so it is
+/// running on some worker and ends soon.
 pub(crate) fn wait_alone() {
     let mut spins = 0;
     while CLOCK.load(Ordering::SeqCst) & ALONE != 0 {
@@ -228,6 +230,30 @@ unsafe fn parts<'a>(ctx: &TaskContext) -> (&'a mut Heap, &'a Arc<Types>) {
     unsafe { Worker::heap_and_shared_types(ctx.worker.load(Ordering::Relaxed)) }
 }
 
+/// A read or an update ended: the task borrows no value any more, unless a
+/// dispose handler in an update closure did it.
+fn end_borrow(ctx: &TaskContext, heap: &mut Heap) {
+    // SAFETY: called by a runtime function of the fiber.
+    if !unsafe { signals_of(ctx) }.in_block() {
+        unpin(ctx, heap);
+    }
+}
+
+/// Ends the updates of the fiber past the first `blocks` blocks, once the
+/// transactions among those are aborted: they write nothing.
+///
+/// # Safety
+///
+/// Called on the system stack while a worker runs the fiber of `ctx`.
+pub(crate) unsafe fn unwind(ctx: &TaskContext, blocks: u32) {
+    // SAFETY: as the caller promises.
+    let (signals, (heap, types)) = unsafe { (signals_of(ctx), parts(ctx)) };
+    while signals.blocks() > blocks {
+        signals.fail(heap, types);
+        end_borrow(ctx, heap);
+    }
+}
+
 system_stack_fn!(
     /// `rt_ref_read(ctx, cell, out) -> version`: see
     /// `crag_abi::RuntimeFn::RefRead`.
@@ -258,7 +284,7 @@ system_stack_fn!(
     }
 );
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_ref_commit(ctx, cell, version, list, w0, w1) -> status`: see
     /// `crag_abi::RuntimeFn::RefCommit`.
     ///
@@ -334,14 +360,17 @@ system_stack_fn!(
         if status == crag_abi::REF_COMMITTED {
             signals.commit(heap, types);
         } else {
-            signals.conflict(false, heap, types);
+            let around = signals.blocks().saturating_sub(1);
+            signals.conflict(around, false, heap, types);
         }
-        unpin(ctx, heap);
+        end_borrow(ctx, heap);
+        // Before a rerun, too: the attempt wrote nothing.
+        stop_if_due(ctx);
         status
     }
 );
 
-system_stack_fn!(
+framed_fn!(
     /// `rt_ref_done(ctx)`: see `crag_abi::RuntimeFn::RefDone`.
     fn rt_ref_done(ctx: *const TaskContext) {
         // A transaction's reads end with it.
@@ -353,7 +382,8 @@ system_stack_fn!(
         unsafe {
             let (heap, types) = parts(&*ctx);
             signals_of(&*ctx).fail(heap, types);
-            unpin(&*ctx, heap);
+            end_borrow(&*ctx, heap);
+            stop_if_due(&*ctx);
         }
     }
 );

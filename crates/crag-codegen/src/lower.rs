@@ -17,7 +17,7 @@
 //! Lowering from LIR to machine code through Cranelift. Cranelift types stay
 //! inside this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crag_abi::{
@@ -34,8 +34,8 @@ use cranelift_codegen::ir::types::{F64, I64};
 use cranelift_codegen::ir::{
     self, AbiParam, AtomicRmwOp, BlockArg, ExceptionTableData, ExceptionTableItem, ExceptionTag,
     ExtFuncData, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, InstBuilder,
-    InstructionData, MemFlagsData, Signature, SourceLoc, StackSlot, StackSlotData, StackSlotKind,
-    TrapCode, UserExternalName, UserFuncName, UserStackMapEntry, Value,
+    InstructionData, MemFlagsData, Opcode, Signature, SourceLoc, StackSlot, StackSlotData,
+    StackSlotKind, TrapCode, UserExternalName, UserFuncName, UserStackMapEntry, Value,
 };
 use cranelift_codegen::isa::{self, CallConv, OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -1435,31 +1435,66 @@ impl Compiled {
     }
 }
 
-/// Computes the address of a stack slot anew before each instruction that
-/// uses it. The optimizer gives equal addresses one register and may keep it
+/// Computes what depends on where the stack lies anew before each instruction
+/// that uses it: the address of a slot, the stack or frame pointer, and sums
+/// of these. The optimizer gives equal values one register and may keep it
 /// across a call, but a call can move the stack (Plan §11.3.2), and then the
-/// address points into the old one.
+/// value points into the old one.
 fn addresses_at_uses(func: &mut Function) {
+    let mut fixed = HashSet::new();
     let mut cursor = FuncCursor::new(func);
     while cursor.next_block().is_some() {
         while let Some(inst) = cursor.next_inst() {
+            // A sum is made anew where it is used, not where it stands.
+            if cursor.func.dfg.insts[inst].opcode() == Opcode::Iadd {
+                continue;
+            }
             let args: Vec<Value> = cursor.func.dfg.inst_values(inst).collect();
             for arg in args {
-                let Some(def) = cursor.func.dfg.value_def(arg).inst() else {
-                    continue;
-                };
-                let InstructionData::StackAddr {
-                    stack_slot, offset, ..
-                } = cursor.func.dfg.insts[def]
-                else {
-                    continue;
-                };
-                let anew = cursor.ins().stack_addr(I64, stack_slot, offset);
-                let dfg = &mut cursor.func.dfg;
-                dfg.map_inst_values(inst, |v| if v == arg { anew } else { v });
+                if let Some(anew) = address_anew(&mut cursor, arg, &mut fixed) {
+                    let dfg = &mut cursor.func.dfg;
+                    dfg.map_inst_values(inst, |v| if v == arg { anew } else { v });
+                }
             }
         }
     }
+}
+
+/// The value computed anew at the cursor, if it depends on where the stack
+/// lies; else it is one of the `fixed` ones from then on.
+fn address_anew(
+    cursor: &mut FuncCursor,
+    value: Value,
+    fixed: &mut HashSet<Value>,
+) -> Option<Value> {
+    if fixed.contains(&value) {
+        return None;
+    }
+    let def = cursor.func.dfg.value_def(value).inst();
+    let anew = def.and_then(|def| {
+        let data = cursor.func.dfg.insts[def];
+        match (data.opcode(), data) {
+            (
+                _,
+                InstructionData::StackAddr {
+                    stack_slot, offset, ..
+                },
+            ) => Some(cursor.ins().stack_addr(I64, stack_slot, offset)),
+            (Opcode::GetStackPointer, _) => Some(cursor.ins().get_stack_pointer(I64)),
+            (Opcode::GetFramePointer, _) => Some(cursor.ins().get_frame_pointer(I64)),
+            (Opcode::Iadd, InstructionData::Binary { args: [a, b], .. }) => {
+                let x = address_anew(cursor, a, fixed);
+                let y = address_anew(cursor, b, fixed);
+                (x.is_some() || y.is_some())
+                    .then(|| cursor.ins().iadd(x.unwrap_or(a), y.unwrap_or(b)))
+            }
+            _ => None,
+        }
+    });
+    if anew.is_none() {
+        fixed.insert(value);
+    }
+    anew
 }
 
 fn run_backend(

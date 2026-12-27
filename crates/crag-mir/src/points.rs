@@ -30,8 +30,8 @@ use crate::liveness::{Lent, LocalSet, borrows, named_liveness, statement_uses};
 
 /// Which statements of a body can leave it.
 pub(crate) struct Points {
-    /// For the results of `Rvalue::updates`, whether the collection may hold
-    /// a value with a dispose handler.
+    /// The collections made by `Rvalue::updates` that may hold a value with a
+    /// dispose handler.
     disposes: Vec<bool>,
 }
 
@@ -39,11 +39,10 @@ impl Points {
     pub(crate) fn of(db: &dyn Db, program: Program, body: &MirBody<'_>) -> Points {
         let mut disposes = vec![false; body.locals.len()];
         for statement in body.blocks.iter().flat_map(|block| &block.statements) {
-            if let Statement::Assign(dst, rvalue) = statement
-                && rvalue.updates()
-            {
+            if let Statement::Assign(dst, rvalue) = statement {
                 let ty = body.locals[dst.index()].ty;
-                disposes[dst.index()] = crag_types::may_dispose(db, program, ty);
+                disposes[dst.index()] |=
+                    rvalue.updates(db, ty) && crag_types::may_dispose(db, program, ty);
             }
         }
         Points { disposes }
@@ -53,7 +52,13 @@ impl Points {
     /// dispose handler of a value it held.
     pub(crate) fn drops(&self, statement: &Statement<'_>) -> bool {
         match statement {
-            Statement::Assign(dst, rvalue) => rvalue.updates() && self.disposes[dst.index()],
+            Statement::Assign(dst, rvalue) => {
+                let collects = matches!(
+                    rvalue,
+                    Rvalue::List(_) | Rvalue::Map(_) | Rvalue::Intrinsic(..)
+                );
+                collects && self.disposes[dst.index()]
+            }
             _ => false,
         }
     }

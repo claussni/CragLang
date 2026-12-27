@@ -1786,6 +1786,57 @@ Format:
   steps 1, 2 and 2a of the plan `resource-declaration`.
 - By: the session, from the text of §4.2
 
+## 2026-12-27: Regions where cancellation waits (resource-declaration, step 1, round 6)
+- Context: plan `resource-declaration`, step 1; §10.4, §9.5, §9.6, §8.3.1.
+  Adds to "How a drop goes on after a trap (resource-declaration, step 1,
+  round 5)".
+- Decision:
+  1. `atomic` blocks and update closures hold a cancellation back from their
+     start to their end, a transaction's reruns included. Nothing counts
+     them: they are the blocks that hold signals (`Signals::in_block`), which
+     every way out already closes. `ext` closures and scopes keep the count
+     `no_cancel`.
+  2. The cancellation takes effect in the runtime call that ends the outermost
+     block: the commit, the abort, the end of the update, or `rt_unwound` where
+     a trap landed. An update that conflicted wrote nothing, so there it
+     takes effect before the rerun. The signals of a block that committed
+     are not delivered then: their handlers are code after the block.
+     The specification doesn't say (open).
+  3. A trap that a handler takes leaves all regions entered since the
+     handler's block began: `rt_regions` and `rt_leave_regions` replace
+     `rt_tx_depth` and `rt_tx_unwind` (protocol 40). Before, a trap in an
+     update closure left its signals held for good, and one in an `ext`
+     closure the lock.
+  4. A fiber records all locks it holds, as a dispose handler that runs in
+     an `ext` closure may take one of its own. Such a handler in an update
+     closure doesn't end the outer read's pin either.
+  5. A foreign call has no check inside, so a cancellation takes effect at the
+     first one after it. The call itself does not raise it: a resource it
+     gave would be lost before anything owned it.
+  6. `rt_release` says whether boxes wait for their dispose handlers, and
+     code asks for those (`rt_disposal`) only then.
+- Alternatives: 1: raising `no_cancel` in `rt_tx_begin` and `rt_ref_read`
+  (rejected: a second count to keep right on every way out); 6: not
+  running queued handlers at drops of types without any (rejected: what
+  the runtime freed itself would wait longer, for at most 2 % in speed).
+- By: implementer, 2026-12-27
+
+## 2026-12-27: A transaction that runs alone and suspends (resource-declaration, step 1, round 6)
+- Context: §9.5.1, §10.4, §13.3; Plan §11.7.7. Adds to "Regions where
+  cancellation waits (resource-declaration, step 1, round 6)". After 8
+  reruns a block runs alone, and the writes of others wait on their worker
+  threads. A dispose handler in the block may suspend: with all workers
+  waiting, none was left to go on with the block, and the program hung.
+- Decision: a fiber that suspends in its block gives up running alone
+  (`stm::suspends`; not at `rt_yield`, which waits for nothing and which no
+  Crag code calls), so the attempt may conflict again. As such a block may
+  then rerun without a bound, a cancelled task is given up at a conflict
+  after 16 reruns: the attempts wrote nothing, so the block isn't split.
+  A task that is not cancelled goes on rerunning (open).
+- Alternatives: letting the waiting writes suspend their fibers (rejected
+  here: the runtime calls that write would all have to suspend, and a
+  handler that waits for one of those writes would still never end).
+
 ## 2026-12-27: Which function writes or compares a part (resource-declaration, steps 2 and 2a, round 6)
 - Context: rulings 47, 48 and 50; §3.9, §4, §4.2, §5.6.1, §19.11. Inference
   and MIR each decided which function of a part the derived `show`, `equals`,

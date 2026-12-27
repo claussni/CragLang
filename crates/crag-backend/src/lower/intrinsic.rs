@@ -980,12 +980,12 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Ok(Vec::new())
             }
             (Intrinsic::TxBegin, []) => Ok(vec![self.runtime(RuntimeFn::TxBegin, Vec::new())]),
-            (Intrinsic::TxDepth, []) => Ok(vec![self.runtime(RuntimeFn::TxDepth, Vec::new())]),
-            (Intrinsic::TxUnwind, [depth]) => {
-                let depth = word(&self.operand(depth, int)?)?;
+            (Intrinsic::Regions, []) => Ok(vec![self.runtime(RuntimeFn::Regions, Vec::new())]),
+            (Intrinsic::LeaveRegions, [mark]) => {
+                let mark = word(&self.operand(mark, int)?)?;
                 self.push(Inst::CallRuntime {
-                    func: RuntimeFn::TxUnwind,
-                    args: vec![depth],
+                    func: RuntimeFn::LeaveRegions,
+                    args: vec![mark],
                     dsts: Vec::new(),
                 });
                 Ok(Vec::new())

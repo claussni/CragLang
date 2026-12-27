@@ -156,6 +156,17 @@ impl Signals {
         self.depth += 1;
     }
 
+    /// How many blocks are open around the code that runs.
+    pub(crate) fn blocks(&self) -> u32 {
+        self.depth
+    }
+
+    /// Whether the code that runs is in an `atomic` block or an update
+    /// closure, where cancellation waits (Specification §10.4).
+    pub(crate) fn in_block(&self) -> bool {
+        self.depth != 0
+    }
+
     /// Keeps the emissions for which `keep` gives a depth, queues those
     /// for which `deliver` holds, and gives up the rest.
     fn settle(
@@ -217,11 +228,13 @@ impl Signals {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    /// The attempt of the outermost block is discarded: it reruns if
-    /// `rerun`, with its block open again, as a transaction's does.
-    pub(crate) fn conflict(&mut self, rerun: bool, heap: &mut Heap, types: &Types) {
-        self.settle(0, heap, types, |h| h.qualifier == SIGNAL_RETRY, |_| None);
-        self.depth = u32::from(rerun);
+    /// An attempt is discarded, a transaction's or an update's, that has the
+    /// first `around` blocks around it: it reruns if `rerun`, with its block
+    /// open again, as a transaction's does.
+    pub(crate) fn conflict(&mut self, around: u32, rerun: bool, heap: &mut Heap, types: &Types) {
+        let from = self.held.partition_point(|h| h.depth <= around);
+        self.settle(from, heap, types, |h| h.qualifier == SIGNAL_RETRY, |_| None);
+        self.depth = around + u32::from(rerun);
     }
 
     /// Gives up everything but the handlers, as a task that stops does: the

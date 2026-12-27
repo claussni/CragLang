@@ -409,8 +409,16 @@ impl<'a, 'db> Lower<'a, 'db> {
 
     fn release_by(&mut self, ptr: VReg, func: RuntimeFn) {
         self.release_with(ptr, |this| {
-            this.tell(func, ptr);
+            let queued = this.runtime(func, vec![ptr]);
+            let (some, none) = (this.new_block(), this.new_block());
+            let term = Term::Branch {
+                cond: queued,
+                then: some,
+                otherwise: none,
+            };
+            this.end(term, Some(some));
             this.dispose();
+            this.end(Term::Jump(none), Some(none));
         });
     }
 

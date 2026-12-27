@@ -739,9 +739,10 @@ pub enum HandlerKind {
     Transaction,
     /// A trap (Specification §8.3.1).
     Trap,
-    /// A trap in a dispose handler that runs because of an earlier trap: it
-    /// is reported, and the code goes on giving up what that left
-    /// (Specification §13.3).
+    /// What ends the dispose code of a value, wherever it is dropped, and
+    /// that code did not make a `TrapSignal` of: a stack without room for it,
+    /// or a trap in the handler of that signal. It is reported, and the code
+    /// that dropped the value goes on (Specification §13.3).
     Dispose,
 }
 

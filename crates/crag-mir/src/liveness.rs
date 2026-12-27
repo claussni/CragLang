@@ -430,7 +430,7 @@ impl Leaving {
         match statement {
             Statement::Assign(_, Rvalue::Intrinsic(op, _)) => match op {
                 Intrinsic::Unwound | Intrinsic::TxThrow => true,
-                Intrinsic::TxUnwind => after,
+                Intrinsic::LeaveRegions => after,
                 op => after && op.is_pure(),
             },
             Statement::Assign(..)

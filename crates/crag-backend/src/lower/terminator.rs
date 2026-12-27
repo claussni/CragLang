@@ -368,7 +368,9 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     /// The fields of a record in a box the code owns, loaded with
-    /// references of their own as it gives up the box's.
+    /// references of their own as it gives up the box's. No dispose handler
+    /// becomes due: a record that is not always boxed has none itself, and
+    /// no subtypes, and what its fields hold lives on.
     pub(super) fn owned_fields(
         &mut self,
         ty: Ty<'db>,
@@ -377,10 +379,8 @@ impl<'a, 'db> Lower<'a, 'db> {
     ) -> Result<Vec<VReg>, Unsupported> {
         let regs = self.unboxed(ty, f, words)?;
         self.count_form(f, ty, &regs, Count::Retain)?;
-        // The box may be a subtype's, whose other fields go with it.
-        self.track(f, ty, &regs);
         let layout = self.layout_of(ty)?;
-        self.count_form(&Form::Words(layout), ty, words, Count::Release)?;
+        self.count_form(&Form::Words(layout), ty, words, Count::Quiet)?;
         Ok(regs)
     }
 

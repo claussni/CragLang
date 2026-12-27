@@ -229,7 +229,7 @@ pub struct Fiber {
     /// §11.7.7).
     pub(crate) tx: Option<Box<TxLog>>,
     /// The `ext` lock it holds or waits for (Plan §11.7.9).
-    pub(crate) ext: Option<crate::ext::Held>,
+    pub(crate) ext: Vec<crate::ext::Held>,
     /// The signals of the blocks it runs in (Plan §11.7.10).
     pub(crate) signals: crate::signals::Signals,
     /// The boxes it dropped whose dispose handlers have yet to run, while it
@@ -316,7 +316,7 @@ impl Fiber {
             task: None,
             received: None,
             tx: None,
-            ext: None,
+            ext: Vec::new(),
             signals: Default::default(),
             disposals: VecDeque::new(),
             leaving: Default::default(),

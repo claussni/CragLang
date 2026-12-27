@@ -345,10 +345,10 @@ pub enum Intrinsic<'db> {
     },
     /// Opens an `atomic` block: the number of blocks open, an `Int`.
     TxBegin,
-    /// How many `atomic` blocks the task is in, and abandoning those begun
-    /// inside a depth, for a trap handler (§8.3.1).
-    TxDepth,
-    TxUnwind,
+    /// A mark of the regions the task is in where cancellation waits (§10.4),
+    /// and leaving those entered since a mark, for a trap handler (§8.3.1).
+    Regions,
+    LeaveRegions,
     /// Of the trap a handler took: its kind, the line or the column of its
     /// origin, by `rt_trap_caught`'s numbering; and its module, message or
     /// detail as a `Str`.
@@ -611,21 +611,23 @@ pub enum Intrinsic<'db> {
     Unwound,
 }
 
-impl Rvalue<'_> {
-    /// Whether it makes a collection from others by replacing or taking out
-    /// what they held, which may then be dropped.
-    pub fn updates(&self) -> bool {
-        matches!(
-            self,
-            Rvalue::Map(_)
-                | Rvalue::Intrinsic(
-                    Intrinsic::ListSet
-                        | Intrinsic::MapInsert
-                        | Intrinsic::SetInsert
-                        | Intrinsic::MapRemove,
-                    _
-                )
-        )
+impl<'db> Rvalue<'db> {
+    /// Whether it makes a collection of type `ty` by replacing or taking out
+    /// what others held, or what a literal gave twice, which may then be
+    /// dropped. A set's literal is a list of its elements.
+    pub fn updates(&self, db: &'db dyn Db, ty: Ty<'db>) -> bool {
+        match self {
+            Rvalue::List(_) => matches!(ty.as_builtin(db), Some((Builtin::Set, _))),
+            Rvalue::Map(_) => true,
+            Rvalue::Intrinsic(op, _) => matches!(
+                op,
+                Intrinsic::ListSet
+                    | Intrinsic::MapInsert
+                    | Intrinsic::SetInsert
+                    | Intrinsic::MapRemove
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -654,8 +656,8 @@ impl Intrinsic<'_> {
     pub fn keeps_frame_state(self) -> bool {
         match self {
             Intrinsic::TxBegin
-            | Intrinsic::TxDepth
-            | Intrinsic::TxUnwind
+            | Intrinsic::Regions
+            | Intrinsic::LeaveRegions
             | Intrinsic::TxCommit
             | Intrinsic::TxAbort
             | Intrinsic::TxRetry
@@ -803,8 +805,8 @@ impl Intrinsic<'_> {
             | Intrinsic::RefSwap
             | Intrinsic::RefApply { .. }
             | Intrinsic::TxBegin
-            | Intrinsic::TxDepth
-            | Intrinsic::TxUnwind
+            | Intrinsic::Regions
+            | Intrinsic::LeaveRegions
             | Intrinsic::TrapCaught(_)
             | Intrinsic::TrapCaughtText(_)
             | Intrinsic::TxCommit
