@@ -71,7 +71,7 @@ use crate::generic::{
     mentions_any, slots, type_param_names,
 };
 use crate::group::{Solving, stated_in};
-use crate::handler::{HandlerCode, declaring, dispose_handler};
+use crate::handler::{declaring, is_dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -819,8 +819,7 @@ fn disposes<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> Op
     if !resource_type(db, program, first) {
         return None;
     }
-    let (_, handler) = dispose_handler(db, program, first)?;
-    matches!(&handler.code, HandlerCode::Function(i) if i.function == function).then_some(first)
+    is_dispose_handler(db, program, first, function).then_some(first)
 }
 
 /// The resource a declared type holds, as a parent or as a field.

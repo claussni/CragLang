@@ -2331,3 +2331,45 @@ Format:
 - Not part of this: a binding that no handler captures still goes with its last
   use on the normal path (ruling 35, a task of its own).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Solutions no longer depend on a complete graph (resource-declaration, steps 2 and 2a, round 10)
+- Context: §3.8, §3.10.1, §3.13.1, §5.5, §5.6, §5.6.1, §11.5, §18.4.1, §18.6,
+  §21.7, §23.3.3; Plan §11.5.2; ninth review of steps 2 and 2a of the plan
+  `resource-declaration`. Three rounds had each found a query that `reaches`
+  lacked an edge for.
+- Decision:
+  1. While declarations are solved, the inference of a body asks for others only
+     through `Solving`. It gives what is known of a member, and the solution of
+     another group. A query for a final answer asserts the stage it is asked in
+     (`Stage`), whether its answer is there or not, and names itself.
+  2. A group that asks for one that waits for it stays open, and so does what
+     asks for an open one. The open declarations of a module are solved together,
+     with each open one that they ask for taken in and the solution begun
+     again, until none is missing (`open_solution`). This asks only for closed
+     groups, so nothing waits for it. `reaches` only keeps groups small.
+  3. What only gives errors runs once everything is solved: the checks of `Expr`
+     literals now too. The check of a body asks for the types of no other body;
+     whether a function is a `Dispose` handler is read from the clause.
+  4. What a body uses decides whether it depends on itself, never the graph.
+     For §3.13.1 a use is a function whose result inference asks for, which of
+     several overloads are those that can take the arguments, for every kind of
+     call and for a function used as a value.
+  5. A value depends on itself (E0473) through what building a value runs of the
+     type: its conditions and those of its parents, the defaults of the fields
+     left out, and the `Dispose` handler unless the type is a resource, as no
+     module-level value holds one that has a handler (§3.11); for an `embed`, its
+     `on Embed` handler. No other default or handler counts.
+- Corrects: in the entry "Types with conditions are solved with the functions they
+  need" (round 9) point 2, whose edges missed the errors that the language adds
+  and which no answer rests on any more; point 3, which counted every `convert`
+  for E0472 (point 4 here); in point 4, that every part of a type counts for
+  E0473 (point 5 here); and point 5, whose E0901 for a declaration without a
+  solution is gone, as `solution` finds one for each. E0901 stays for a body, the
+  handlers of a type and a use that would wait for themselves all the same.
+- Alternatives: 2: more edges (rejected: it can't be shown that none is missing);
+  Salsa's fixed-point iteration (rejected: its rounds depend on who asks first,
+  and which function a call means may change with the errors of an argument); no
+  graph at all (rejected: it gives the same answers, but a single recursive
+  function would open every declaration that leads to it, and a change of one
+  would solve all of them again).
+- By: implementer, 2026-12-27

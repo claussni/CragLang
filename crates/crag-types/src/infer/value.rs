@@ -443,18 +443,25 @@ impl<'a, 'db> Infer<'a, 'db> {
             .enumerate()
             .filter_map(|(i, c)| {
                 let params: Vec<Ty<'db>> = c.params.iter().map(|p| p.ty).collect();
-                let result = match c.kind {
-                    CandidateKind::Slot(k) => self.slots()[k as usize].result,
-                    _ => self.success_of(c.function).unwrap_or_else(|| self.err_ty()),
-                };
-                let ty = Ty::new(
-                    db,
-                    TyKind::Fn {
-                        params,
+                let of_result = |result| {
+                    let kind = TyKind::Fn {
+                        params: params.clone(),
                         result,
                         pure: false,
-                    },
-                );
+                    };
+                    Ty::new(db, kind)
+                };
+                // The results are asked only of those that the parameters do
+                // not rule out, which the expected type then compares.
+                let open = of_result(self.err_ty());
+                let ruled_out = c.kind == CandidateKind::Plain
+                    && candidates.len() > 1
+                    && expected.is_some_and(|expected| !self.fits(open, expected));
+                let ty = match c.kind {
+                    CandidateKind::Slot(k) => of_result(self.slots()[k as usize].result),
+                    _ if ruled_out => open,
+                    _ => self.success_of(c.function).map_or(open, of_result),
+                };
                 if c.kind != CandidateKind::Generic {
                     return Some((i, ty, Vec::new()));
                 }
