@@ -140,6 +140,7 @@ mod derive;
 mod entry;
 mod expr;
 mod record;
+mod scope;
 mod stmt;
 
 pub use derive::has_derived_code;
@@ -266,13 +267,21 @@ struct AtomicFrame {
     outcome: BlockId,
     /// The block's value.
     value: Local,
-    /// How many blocks with signal handlers are around the block.
-    handlers: usize,
+    /// How much of `MirBuilder::scope` is around the block.
+    scope: usize,
 }
 
 /// A signal handler that a block registers (§11.3): its mark, which its end
 /// goes back to, and its function value.
 type SignalHandler<'db> = [Operand<'db>; 2];
+
+/// What a scope holds until its end (Specification §13.1).
+#[derive(Clone)]
+enum Held<'db> {
+    /// A binding whose value may have a dispose handler to run.
+    Binding(Local),
+    Handler(SignalHandler<'db>),
+}
 
 /// An access function of a ref (Specification §9.3).
 #[derive(Clone, Copy)]
@@ -431,9 +440,15 @@ pub struct MirBuilder<'a, 'db> {
     loops: u32,
     /// The `atomic` blocks around what is being built, the innermost last.
     atomic: Vec<AtomicFrame>,
-    /// The blocks around what is being built that register signal handlers,
-    /// the innermost last.
-    handlers: Vec<Vec<SignalHandler<'db>>>,
+    /// What the scopes around what is being built hold, in the order of the
+    /// source.
+    scope: Vec<Held<'db>>,
+    /// Where what the innermost block holds starts in `scope`.
+    block_start: usize,
+    /// In the code of a closure, its environment and what it reads out of it.
+    env_parts: Option<(Local, Vec<Local>)>,
+    /// In the code of a local function, the local it names itself by.
+    own: Option<Local>,
     bool_ty: Ty<'db>,
     true_ty: Ty<'db>,
     false_ty: Ty<'db>,
@@ -499,7 +514,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             test: false,
             loops: 0,
             atomic: Vec::new(),
-            handlers: Vec::new(),
+            scope: Vec::new(),
+            block_start: 0,
+            env_parts: None,
+            own: None,
             bool_ty,
             true_ty,
             false_ty,
@@ -936,6 +954,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         // So does a trap in a trap handler's block, and in the code a call
         // there calls, to its handler (§8.3.1).
         let landing = self.catches.last().copied();
+        if matches!(terminator, Terminator::Trap { .. }) {
+            self.keep_held();
+        }
         match &mut terminator {
             Terminator::Call { catch, .. }
             | Terminator::CallValue { catch, .. }

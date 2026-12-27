@@ -51,6 +51,7 @@ use crag_hir::{ExprId, ItemKind, Name, Owner, Program, c_function};
 use crag_types::{Step, Ty, fields_of};
 
 use crate::borrow::assigned;
+use crate::build::counted;
 use crate::ir::{
     Block, BlockId, ClosurePlacement, Inlined, Local, LocalDecl, MirBody, Operand, Place, Rvalue,
     Statement, Terminator, TrapKind,
@@ -58,7 +59,7 @@ use crate::ir::{
 use crate::{Entry, InstanceKey, built};
 
 /// The size of code by the inliner's measure: a unit for each statement
-/// but steps, and for each block's terminator.
+/// but steps and the ends of scopes, and for each block's terminator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InlineCost(pub usize);
 
@@ -72,7 +73,7 @@ impl InlineCost {
         let units = body.blocks.iter().map(|block| {
             let statements = block.statements.iter();
             1 + statements
-                .filter(|s| !matches!(s, Statement::Step { .. }))
+                .filter(|s| !matches!(s, Statement::Step { .. } | Statement::End(_)))
                 .count()
         });
         InlineCost(units.sum())
@@ -111,7 +112,7 @@ pub(crate) fn inline_calls<'db>(
         b += 1;
     }
     if specialized {
-        remove_unused_closures(db, body);
+        remove_unused_closures(db, program, body);
     }
 }
 
@@ -340,7 +341,7 @@ fn reads_env<'db>(
                 } if *e == env => *c == func && code.locals[dst.index()].ty == value_ty,
                 _ => !mentions(s),
             },
-            Statement::Step { .. } => true,
+            Statement::Step { .. } | Statement::End(_) => true,
             _ => !mentions(s),
         });
         statements
@@ -436,9 +437,10 @@ pub fn specialize_closure_call<'db>(
 
 /// Removes what makes function values that nothing uses: closures, and
 /// their copies, which the specialized calls left. Steps no longer show
-/// them.
-fn remove_unused_closures<'db>(db: &'db dyn Db, body: &mut MirBody<'db>) {
+/// them, and the end of a scope that held one ends what it was made of.
+fn remove_unused_closures<'db>(db: &'db dyn Db, program: Program, body: &mut MirBody<'db>) {
     let mut removed = HashSet::new();
+    let made = made_of(db, program, body);
     loop {
         let mut used = vec![false; body.locals.len()];
         for block in &mut body.blocks {
@@ -450,6 +452,7 @@ fn remove_unused_closures<'db>(db: &'db dyn Db, body: &mut MirBody<'db>) {
                         }
                     }
                     Statement::Step { .. } => {}
+                    Statement::End(l) if made[l.index()].is_some() => {}
                     _ => {
                         for l in s.locals_mut() {
                             used[l.index()] = true;
@@ -487,11 +490,52 @@ fn remove_unused_closures<'db>(db: &'db dyn Db, body: &mut MirBody<'db>) {
         }
     }
     for block in &mut body.blocks {
+        let statements = std::mem::take(&mut block.statements).into_iter();
+        let ended = statements.flat_map(|s| match s {
+            Statement::End(l) => {
+                let held = held_by(l, &removed, &made).into_iter();
+                held.map(Statement::End).collect()
+            }
+            s => vec![s],
+        });
+        block.statements = ended.collect();
         for s in &mut block.statements {
             if let Statement::Step { locals, .. } = s {
                 locals.retain(|l| !removed.contains(l));
             }
         }
+    }
+}
+
+/// Of each function value that `remove_unused_closures` may remove, what it is
+/// made of: the values that may have a dispose handler, which it holds until
+/// the scope of its binding ends (Specification §13.1). None where the end
+/// cannot name them instead, as they may be others there.
+fn made_of<'db>(db: &'db dyn Db, program: Program, body: &MirBody<'db>) -> Vec<Option<Vec<Local>>> {
+    let made = body.locals.iter().enumerate().map(|(l, decl)| {
+        let l = Local(l as u32);
+        if !decl.ty.is_fn(db) || definitions(body, l) != 1 {
+            return None;
+        }
+        let mut rvalue = definition(body, l)?.clone();
+        let mut of: Vec<Local> = rvalue.locals_mut().into_iter().map(|l| *l).collect();
+        of.retain(|&l| {
+            let ty = body.locals[l.index()].ty;
+            counted(db, program, ty) && crag_types::may_dispose(db, program, ty)
+        });
+        let once = |l: &Local| definitions(body, *l) <= usize::from(l.index() >= body.params);
+        of.iter().all(once).then_some(of)
+    });
+    made.collect()
+}
+
+/// The values that hold what the removed function value did.
+fn held_by(l: Local, removed: &HashSet<Local>, made: &[Option<Vec<Local>>]) -> Vec<Local> {
+    match &made[l.index()] {
+        Some(of) if removed.contains(&l) => {
+            of.iter().flat_map(|&l| held_by(l, removed, made)).collect()
+        }
+        _ => vec![l],
     }
 }
 
@@ -815,6 +859,8 @@ fn read_captures<'db>(
             }
         }
         Statement::Step { locals, .. } => locals.retain(|&l| l != env),
+        // The closure holds what its environment does.
+        Statement::End(l) if *l == env => *l = value,
         _ => {}
     }
 }

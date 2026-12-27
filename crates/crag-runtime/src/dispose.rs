@@ -52,6 +52,7 @@ use std::sync::atomic::Ordering;
 use crag_abi::{Frame, TrapKind};
 
 use crate::cancel::{leave_regions, regions, stop_if_due};
+use crate::dropped::in_turn;
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::leave::{Act, Leaving, Step, done, drops};
@@ -155,6 +156,7 @@ impl Saved {
         debug_assert!(fiber.tx.as_ref().is_none_or(|log| log.idle()));
         debug_assert_eq!(fiber.ctx.tx_conflict.load(Ordering::Relaxed), 0);
         debug_assert_eq!(fiber.ctx.ref_version.load(Ordering::Relaxed), 0);
+        debug_assert_eq!(fiber.ctx.waits.load(Ordering::Relaxed), 0);
         debug_assert_eq!(fiber.ctx.pinned.load(Ordering::Relaxed), 0);
     }
 }
@@ -233,6 +235,10 @@ pub(crate) unsafe fn next(
 ) -> Disposal {
     while let Some(Step { place, act }) = fiber.leaving.steps.pop_front() {
         match act {
+            // SAFETY: the step owns the reference.
+            Act::Release(ptr) if unsafe { in_turn(fiber, types, ptr) } => {
+                fiber.dropped.steps.push_back(Step { place, act });
+            }
             Act::Release(ptr) => {
                 // SAFETY: the step owns the reference.
                 unsafe { drop_box(heap, types, ptr) };

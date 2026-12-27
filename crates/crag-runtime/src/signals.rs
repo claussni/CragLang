@@ -45,7 +45,7 @@ use std::sync::atomic::Ordering;
 use crag_abi::{SIGNAL_DELIVER, SIGNAL_HELD, Shapes};
 
 use crate::die;
-use crate::dropped::{Signal, emitted, note_drops};
+use crate::dropped::{Signal, emitted, handlers_end, note_drops};
 use crate::fiber::TaskContext;
 use crate::rc::{drop_box, retain};
 use crate::system::worker_of;
@@ -399,7 +399,7 @@ system_stack_fn!(
         // SAFETY: as the caller promises, a worker runs the fiber.
         let (fiber, (heap, types)) =
             unsafe { (&mut *(*ctx).fiber.load(Ordering::Relaxed), worker_of(ctx)) };
-        note_drops(fiber, heap);
+        handlers_end(fiber, heap);
         while fiber.signals.count() > mark as usize {
             let env = fiber.signals.end();
             if !env.is_null() {

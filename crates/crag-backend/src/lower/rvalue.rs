@@ -283,6 +283,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                     .filter(|(n, ..)| n.text(self.db).starts_with('$'))
                     .count();
                 let mut regs = Vec::new();
+                // The environments it takes over, and whether it holds a value
+                // that may have a dispose handler (`ENV_DISPOSES`).
+                let mut taken = Vec::new();
+                let mut disposes = false;
                 for (name, t, f) in places {
                     let i = match name.text(self.db).as_str() {
                         TREE_HASH => 0,
@@ -292,6 +296,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                         n => n.parse::<usize>().map_err(|_| "captures of this type")? + tree,
                     };
                     let op = captures.get(i).ok_or("captures of this type")?;
+                    match t.is_fn(self.db) {
+                        true => taken.push(regs.len() + 1),
+                        false => disposes |= may_dispose(self.db, self.program, *t),
+                    }
                     regs.extend(match (f, op) {
                         (Form::Words(_), _) => self.operand(op, *t)?,
                         (_, Operand::Local(l)) if borrows => {
@@ -310,7 +318,16 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let ptr = match placement {
                     ClosurePlacement::Heap => {
                         self.describe(*env)?;
-                        self.alloc(b.size, index)
+                        let flag = match disposes {
+                            true => ENV_DISPOSES as i64,
+                            false => 0,
+                        };
+                        let ptr = self.alloc(b.size, index | flag);
+                        if !disposes {
+                            let taken: Vec<VReg> = taken.iter().map(|&k| regs[k]).collect();
+                            self.flag_env(ptr, index, &taken);
+                        }
+                        ptr
                     }
                     ClosurePlacement::SideStack => {
                         // The runtime finds what a signal handler's

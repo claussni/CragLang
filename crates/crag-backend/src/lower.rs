@@ -41,12 +41,13 @@ use std::ops::Range;
 
 use crag_abi::{
     BUFFER_HEADER, CELL_FULL, CELL_STATE_OFFSET, CELL_VALUE_OFFSET, COUNT_OFFSET, CountedField,
-    FUNCTION_BOX_HEADER, HEADER_SIZE, HEAP_OFFSET, HandlerKind, INLINE_TEXT_MAX, INLINED_POSITION,
-    InlinedCode, LEN_OFFSET, LIST_SIZE, MAP_SIZE, MEMBER_BOX_SIZE, NO_POSITION, NativeSymbol,
-    PAGE_FREE_OFFSET, PAGE_USED_OFFSET, REF_ADD, REF_CELL_SIZE, REF_DISPOSES, REF_MUL, REF_SUB,
-    REF_UNSIGNED, REF_VERSION_OFFSET, SCOPE_DONE, SIDE_END_OFFSET, SIDE_PTR_OFFSET, START_EXEMPT,
-    STATIC_COUNT, TEXT_BOX_HEADER, TEXT_LEN_MAX, TX_CONFLICT_OFFSET, TYPE_INDEX_OFFSET,
-    TrapKind as AbiTrap, TrapOrigin, TypeDescriptor, c_kind, inline_text, size_class, threading,
+    ENV_DISPOSES, FUNCTION_BOX_HEADER, HEADER_SIZE, HEAP_OFFSET, HandlerKind, INLINE_TEXT_MAX,
+    INLINED_POSITION, InlinedCode, LEN_OFFSET, LIST_SIZE, MAP_SIZE, MEMBER_BOX_SIZE, NO_POSITION,
+    NativeSymbol, PAGE_FREE_OFFSET, PAGE_USED_OFFSET, REF_ADD, REF_CELL_SIZE, REF_DISPOSES,
+    REF_MUL, REF_SUB, REF_UNSIGNED, REF_VERSION_OFFSET, SCOPE_DONE, SIDE_END_OFFSET,
+    SIDE_PTR_OFFSET, START_EXEMPT, STATIC_COUNT, TEXT_BOX_HEADER, TEXT_LEN_MAX, TX_CONFLICT_OFFSET,
+    TYPE_INDEX_OFFSET, TrapKind as AbiTrap, TrapOrigin, TypeDescriptor, WAITS_OFFSET, c_kind,
+    inline_text, size_class, threading,
 };
 use crag_codegen::{
     BinOp as LirBin, Block as LirBlock, BlockId as LirBlockId, CallTarget, Cond, FuncId, Inst,
@@ -935,6 +936,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Statement::Retain(local) => self.count(*local, Count::Retain),
             Statement::Release(local) => self.count(*local, Count::Release),
             Statement::Leave(local) => self.count(*local, Count::Leave),
+            Statement::End(_) => unreachable!("placing the reference counts replaced it"),
             Statement::Outlive(local) => self.count(*local, Count::Outlive),
             Statement::Outlived(local) => self.count(*local, Count::Outlived),
             Statement::Reclaim { local, token, kept } => self.reclaim(*local, *token, kept),

@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use crag_abi::{
     FUEL_OFFSET, HEAP_OFFSET, REF_VERSION_OFFSET, SIDE_END_OFFSET, SIDE_PTR_OFFSET,
-    STACK_LIMIT_OFFSET, STACK_MARGIN, TX_CONFLICT_OFFSET,
+    STACK_LIMIT_OFFSET, STACK_MARGIN, TX_CONFLICT_OFFSET, WAITS_OFFSET,
 };
 
 use crate::cancel::Wait;
@@ -73,6 +73,9 @@ pub struct TaskContext {
     /// The version of the ref cells that generated code makes
     /// (`crag_abi::REF_VERSION_OFFSET`).
     pub(crate) ref_version: AtomicU64,
+    /// Nonzero while something waits for the end of a block that may hold a
+    /// value (`crag_abi::WAITS_OFFSET`).
+    pub(crate) waits: AtomicU64,
     /// The worker running the fiber. The assembly routines find the system
     /// stack through it.
     pub(crate) worker: AtomicPtr<Worker>,
@@ -134,6 +137,7 @@ const _: () = assert!(offset_of!(TaskContext, heap) == HEAP_OFFSET as usize);
 const _: () = assert!(offset_of!(TaskContext, fuel) == FUEL_OFFSET as usize);
 const _: () = assert!(offset_of!(TaskContext, tx_conflict) == TX_CONFLICT_OFFSET as usize);
 const _: () = assert!(offset_of!(TaskContext, ref_version) == REF_VERSION_OFFSET as usize);
+const _: () = assert!(offset_of!(TaskContext, waits) == WAITS_OFFSET as usize);
 
 pub(crate) const STATUS_FINISHED: usize = 1;
 pub(crate) const STATUS_TRAPPED: usize = 2;
@@ -287,6 +291,7 @@ impl Fiber {
             fuel: AtomicI64::new(i64::MAX),
             tx_conflict: AtomicU64::new(0),
             ref_version: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
             worker: AtomicPtr::new(std::ptr::null_mut()),
             saved_sp: AtomicUsize::new(0),
             status: AtomicUsize::new(0),

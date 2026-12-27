@@ -53,7 +53,7 @@ use std::sync::atomic::Ordering;
 
 use crate::cancel::stop_if_due;
 use crate::dispose::{ended, next, over, rejoin};
-use crate::dropped::Signal;
+use crate::dropped::{Signal, handlers_end};
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
 use crate::rc::{Disposal, Types, drop_box, holds_box, is_static};
@@ -354,6 +354,7 @@ framed_fn!(
             let at = Extent::calling(fiber, &*ctx);
             over(fiber, heap, at.entry);
             drops(fiber, heap);
+            handlers_end(fiber, heap);
             settle(fiber, at, mark as usize, Vec::new());
             let next = next(fiber, heap, types, at.entry, signals != 0);
             if next.is_none() {

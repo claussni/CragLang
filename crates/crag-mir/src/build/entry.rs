@@ -27,6 +27,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let body = self.body;
         for param in &body.params {
             self.binding(param.binding);
+            self.hold(param.binding);
         }
         self.params = body.params.len();
         self.test = self.types.result.is_none();
@@ -555,12 +556,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let (env_ty, _) = self.with_tree(frame, env_ty, Vec::new());
         let env = self.temp(env_ty);
         self.env = true;
+        // The call holds what the closure captured as it holds the arguments.
+        self.hold_local(env);
         // Parameters that are patterns are matched once all are in place.
         let mut patterns = Vec::new();
         let inner = match (local_fn, body.expr(frame)) {
             (Some((_, function)), _) => {
                 for param in &function.params {
                     self.binding(param.binding);
+                    self.hold(param.binding);
                 }
                 frame
             }
@@ -575,6 +579,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     match body.pat(param.pat) {
                         Pat::Bind { binding, sub: None } => {
                             self.binding(*binding);
+                            self.hold(*binding);
                         }
                         _ => patterns.push((param.pat, self.temp(param_ty), param_ty)),
                     }
@@ -585,8 +590,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             _ => return None,
         };
         self.params = self.locals.len();
+        let mut parts = Vec::new();
         for (i, &binding) in captures.iter().enumerate() {
             let local = self.binding(binding);
+            parts.push(local);
             let place = Place {
                 local: env,
                 path: vec![Step::Field(capture_name(db, i))],
@@ -602,6 +609,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             self.push(Statement::Assign(local, Rvalue::Read(place)));
             self.module_locals.push((value, local));
         }
+        self.env_parts = Some((env, parts));
         // A local function calls itself through its own environment.
         if let Some(own) = own {
             let local = self.binding(own);
@@ -611,6 +619,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 env: Operand::Local(env),
             };
             self.push(Statement::Assign(local, value));
+            self.own = Some(local);
         }
         Some(Box::new(move |b| {
             for (pat, local, ty) in patterns {

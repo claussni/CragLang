@@ -368,6 +368,10 @@ pub enum Intrinsic<'db> {
     /// Whether a ref operation found that the attempt must rerun: an `Int`,
     /// nonzero if so.
     TxConflicted,
+    /// Whether giving up a function value, or the environment of the code that
+    /// runs, may run a dispose handler: an `Int`, nonzero if so
+    /// (`crag_abi::ENV_DISPOSES`).
+    Disposes,
     /// The side stack's pointer and end, `Int`s, which `SideReset` gives
     /// back, freeing what was pushed since.
     SidePtr,
@@ -691,6 +695,7 @@ impl Intrinsic<'_> {
             | Intrinsic::Unwound { .. }
             | Intrinsic::TestFailure
             | Intrinsic::Site(_) => true,
+            Intrinsic::Disposes => false,
             Intrinsic::Sleep
             | Intrinsic::RefNew
             | Intrinsic::RefRead
@@ -805,6 +810,7 @@ impl Intrinsic<'_> {
             | Intrinsic::TextMap(_)
             | Intrinsic::TextSlice
             | Intrinsic::CodePointOp(_)
+            | Intrinsic::Disposes
             | Intrinsic::Word => true,
             Intrinsic::Sleep
             | Intrinsic::RefNew
@@ -936,6 +942,10 @@ pub enum Statement<'db> {
     /// whatever order they are left: locals are numbered in the order in
     /// which their values are created (§13.1).
     Leave(Local),
+    /// The scope of the binding ends, whose value may have dispose handlers to
+    /// run: it lives until here, and goes here if nothing uses it after (§13.1).
+    /// A body has these until its reference counts are placed.
+    End(Local),
     /// The value of the local, which may have dispose handlers to run, was
     /// there before the signal handler just registered and lives on: a trap
     /// gives it up after that handler (§13.1).
@@ -1246,6 +1256,7 @@ impl<'db> Statement<'db> {
             Statement::Retain(l)
             | Statement::Release(l)
             | Statement::Leave(l)
+            | Statement::End(l)
             | Statement::Outlive(l)
             | Statement::Outlived(l) => vec![l],
             Statement::Reclaim { local, token, kept } => std::iter::once(local)
@@ -1382,6 +1393,7 @@ fn statement_text<'db>(db: &'db dyn Db, statement: &Statement<'db>) -> String {
         Statement::Retain(local) => format!("retain _{}", local.0),
         Statement::Release(local) => format!("release _{}", local.0),
         Statement::Leave(local) => format!("leave _{}", local.0),
+        Statement::End(local) => format!("end _{}", local.0),
         Statement::Outlive(local) => format!("outlive _{}", local.0),
         Statement::Outlived(local) => format!("outlived _{}", local.0),
         Statement::Reclaim { local, token, kept } => {

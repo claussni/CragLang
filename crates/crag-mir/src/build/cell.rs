@@ -301,7 +301,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             handler,
             outcome,
             value,
-            handlers: self.handlers.len(),
+            scope: self.scope.len(),
         });
         self.eval(inner, Dest::Value(value));
         self.terminate(Terminator::Jump(outcome));
@@ -374,26 +374,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
         self.switch_to(join);
         Operand::Local(value)
-    }
-
-    /// Forgets the signal handlers of the blocks from the one at `depth`
-    /// on, as their code is left.
-    pub(super) fn reset_handlers(&mut self, depth: usize) {
-        let handlers = self.handlers.get(depth..).unwrap_or_default();
-        self.end_handlers(handlers.concat());
-    }
-
-    /// Ends signal handlers, the last one first. Each goes with its function
-    /// value before the next ends: what it captured may have been created under
-    /// that (§11.3).
-    pub(super) fn end_handlers(&mut self, handlers: Vec<SignalHandler<'db>>) {
-        let unit = Ty::unit(self.db);
-        for handler in handlers.into_iter().rev() {
-            self.assign(
-                unit,
-                Rvalue::Intrinsic(Intrinsic::SignalReset, handler.into()),
-            );
-        }
     }
 
     /// Emits a signal of type `ty`.

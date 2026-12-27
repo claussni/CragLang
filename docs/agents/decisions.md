@@ -2344,3 +2344,47 @@ Format:
   last use, and at a place that the optimizer changes, against §13.1.
 - Goes with ruling 35 on the normal path, which holds the bindings themselves.
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Scopes hold what may have a dispose handler until their end (step 1 of `resource-declaration`)
+- Context: rulings 35 and 36 on the normal path; §13.1, §11.3, §13.3, §5.6.3,
+  §9.5. Bindings went with their last use there, and where that was depended on
+  the optimizer.
+- Decision:
+  1. The MIR builder keeps one list of what the open scopes hold, bindings and
+     signal handlers, in source order (`build/scope.rs`). Each way out ends them
+     from the last to the first. For a binding that is `Statement::End`, a use
+     that no pass moves and that costs nothing: liveness gives the value up
+     there, unless it was handed on. On a way into a trap it keeps the value for
+     the trap to give up.
+  2. `may_dispose` says which bindings count. A function value that is known,
+     from its only definition, to capture nothing that has a dispose handler
+     does not. When the optimizer removes a function value, the end of its
+     binding becomes that of what it captured.
+  3. A tail call ends the frame before its callee's, so it needs that nothing
+     with a dispose handler is left in it, or goes along in an order the callee
+     would end in reverse. For function values whose type does not say, the code
+     asks at run time: a bit in the environment (`ENV_DISPOSES`), set where the
+     closure is made. Otherwise the call is an ordinary one, and the stack grows.
+  4. In an `atomic` block or update closure, a signal or a handler's end that
+     waits keeps the function values it needs. A value given up after that, which
+     those may hold in whole or in part, waits in the same list of steps
+     (`rt_release_waiting`), or it would go at the place of the earlier step. A
+     word of the task context (`waits`) tells the code whether to ask. Not in the
+     list: a box whose own handler is due, which waits in the heap's queue, and a
+     function value without `ENV_DISPOSES`. A container of function values waits
+     even where none disposes: its memory is held until the block ends.
+  5. Where a trap handler takes a trap of its block, that block's bindings are
+     given up before it runs, as so far. What it captured itself goes after its
+     last use; what a signal handler that is still registered must not hear goes
+     at the end.
+- Replaces: `liveness::holds` for handlers in general (it is left for what side
+  stack closures and handlers borrow or keep), and "Not part of this" in "Signal
+  handlers end one by one at a block's normal end".
+- Alternatives: lengthening lifetimes in liveness by scope tables (rejected: the
+  optimizer renames and splits locals, and a statement follows them); no tail
+  call with any function value in scope (rejected: continuations would grow the
+  stack, against §5.6.3).
+- Open, as so far: values without a name and `_`, the old value of a reassigned
+  `var`, a trap handler's own captures, the order among parameters and among the
+  parts of one value.
+- By: implementer, 2026-12-27

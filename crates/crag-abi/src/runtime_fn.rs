@@ -985,6 +985,16 @@ table! {
         /// it gives have the trap handlers of that place: a trap in a signal's
         /// handler goes on as from any call.
         Drain = 121 => "rt_drain",
+
+        /// `rt_release_waiting(ctx, ptr)`.
+        ///
+        /// Gives up a reference to a box, before the count changed, of a value
+        /// that may have dispose handlers to run, where the word at
+        /// [`WAITS_OFFSET`] is not zero. If something else holds the box, or a
+        /// value in it, that may be a signal that waits for the end of the block, or its handler:
+        /// so the reference waits too, and goes in its turn, at the place it was
+        /// given up (Specification §11.2, §13.1).
+        ReleaseWaiting = 122 => "rt_release_waiting",
     }
     /// The symbol the loader looks up.
     fn symbol -> &'static str;

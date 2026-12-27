@@ -42,21 +42,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
         match body.expr(expr) {
             Expr::Block { stmts, tail } => {
-                // A block with signal handlers forgets them when it ends.
-                let registers = stmts.iter().any(
-                    |s| matches!(s, Stmt::On { handler, .. } if self.types.trap_handler(*handler).is_none()),
-                );
-                if registers {
-                    self.handlers.push(Vec::new());
-                }
+                let start = self.scope.len();
+                let around = std::mem::replace(&mut self.block_start, start);
                 self.block_rest(stmts, *tail, dest, &[]);
-                if registers {
-                    if !matches!(dest, Dest::Return) {
-                        let depth = self.handlers.len() - 1;
-                        self.reset_handlers(depth);
-                    }
-                    self.handlers.pop();
-                }
+                self.end_scope(start, dest);
+                self.block_start = around;
             }
             Expr::If {
                 condition,
@@ -102,10 +92,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
     }
 
-    /// Whether a tail call may leave the frame: not from an `atomic`
-    /// block, a block with signal handlers or one with a trap handler.
+    /// Whether a tail call may leave the frame: not from an `atomic` block or
+    /// one with a trap handler. What the scopes hold decides too, once the
+    /// arguments are there (`held_on`).
     fn leaves_frame_freely(&self) -> bool {
-        self.atomic.is_empty() && self.handlers.is_empty() && self.catches.is_empty()
+        self.atomic.is_empty() && self.catches.is_empty()
     }
 
     /// The statements of a block from one on, then its tail, into `dest`.
@@ -156,22 +147,20 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let (db, program) = (self.db, self.program);
         let marks = self.marks();
         let (landing, join) = (self.new_block(), self.new_block());
-        // The signal handlers of this block that the rest registers end with
-        // it on both ways out: the landing knows none of them.
-        let registered = self.handlers.last().map_or(0, Vec::len);
+        // The block's scope ends on both ways out, each on its own. A trap
+        // gives up the block's values before the handler runs (§8.3.1), but
+        // for what a signal handler that is still there must not hear.
+        let start = self.block_start;
+        let mut before = self.scope[start..].to_vec();
+        let last = before.iter().rposition(|h| matches!(h, Held::Handler(_)));
+        before.truncate(last.map_or(0, |at| at + 1));
         self.catches.push(landing);
         self.block_rest(stmts, tail, dest, handlers);
-        if let Some(block) = self.handlers.last_mut()
-            && block.len() > registered
-        {
-            let ended = block.split_off(registered);
-            if !matches!(dest, Dest::Return) {
-                self.end_handlers(ended);
-            }
-        }
+        self.end_scope(start, dest);
         self.join(dest, join);
         self.catches.pop();
 
+        self.scope.extend(before);
         self.switch_to(landing);
         self.landed(marks);
         let takes: Vec<(ExprId, Ty<'db>)> = handlers
@@ -192,6 +181,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         };
         self.each_trap(handler, |b, value, trap_ty, (handler, takes_ty)| {
             let value = b.coerce(value, trap_ty, takes_ty);
+            let inside = b.scope.len();
             if let Expr::Closure { params, body } = b.body.expr(handler) {
                 if let Some(param) = params.first() {
                     b.matched(param.pat, value, takes_ty, None);
@@ -199,8 +189,13 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let body = *body;
                 b.eval(body, dest);
             }
+            b.end_scope(inside, dest);
+            if !matches!(dest, Dest::Return) {
+                b.end_held(start);
+            }
             b.join(dest, join);
         });
+        self.scope.truncate(start);
         self.switch_to(join);
     }
 
@@ -345,25 +340,19 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         match dest {
             Dest::Value(local) => self.assign_to(local, op, ty),
             Dest::Discard => {}
-            // A test gives no value.
             // `return` in an `atomic` block gives the block's value.
             Dest::Return if !self.atomic.is_empty() => {
                 let frame = *self.atomic.last().expect("in a block");
                 self.assign_to(frame.value, op, ty);
-                self.reset_handlers(frame.handlers);
+                self.end_held(frame.scope);
                 self.terminate(Terminator::Jump(frame.outcome));
             }
-            Dest::Return if !self.handlers.is_empty() => {
-                self.reset_handlers(0);
-                let ty_op = self.coerce(op, ty, self.result);
-                let op = if self.test { self.unit() } else { ty_op };
-                self.terminate(Terminator::Return(op));
-            }
-            Dest::Return if self.test => {
-                self.terminate(Terminator::Return(self.unit()));
-            }
             Dest::Return => {
-                let op = self.coerce(op, ty, self.result);
+                let op = match self.test {
+                    true => self.unit(),
+                    false => self.coerce(op, ty, self.result),
+                };
+                self.end_held(0);
                 self.terminate(Terminator::Return(op));
             }
         }

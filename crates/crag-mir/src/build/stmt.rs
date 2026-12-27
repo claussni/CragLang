@@ -172,6 +172,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                         self.trap(TrapKind::Error, Some(*value));
                     }
                 }
+                self.hold(*binding);
             }
             Stmt::Assign { binding, value } if self.celled(*binding) => {
                 let cell = self.binding(*binding);
@@ -240,13 +241,14 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let f = Operand::Local(f);
                 let int = self.int();
                 let mark = self.assign(int, Rvalue::Intrinsic(Intrinsic::SignalMark, Vec::new()));
-                let Some(block) = self.handlers.last_mut() else {
-                    self.trap(TrapKind::Error, Some(*handler));
-                    return;
-                };
-                block.push([mark, f.clone()]);
+                self.scope.push(Held::Handler([mark.clone(), f.clone()]));
                 // The block's handlers are those since its first.
-                let base = block[0][0].clone();
+                let mut block = self.scope[self.block_start..].iter();
+                let first = block.find_map(|held| match held {
+                    Held::Handler([mark, _]) => Some(mark.clone()),
+                    Held::Binding(_) => None,
+                });
+                let base = first.unwrap_or(mark);
                 let unit = Ty::unit(self.db);
                 self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalOn, vec![f, base]));
             }
@@ -265,6 +267,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let local = self.binding(*binding);
                 let op = self.closure_value(root, ty, Some(*binding));
                 self.assign_to(local, op, ty);
+                self.hold(*binding);
             }
         }
     }
@@ -282,6 +285,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             Pat::Bind { binding, sub: None } if otherwise.is_none() => {
                 let local = self.binding(*binding);
                 self.assign_to(local, op, ty);
+                self.hold(*binding);
                 return;
             }
             Pat::Wildcard if otherwise.is_none() => return,
@@ -314,11 +318,13 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
         self.trap(TrapKind::NoMatch, site);
         self.switch_to(cont);
+        self.hold_pattern(pat);
     }
 
     /// The `else` part of a `let`, its pattern given the unmatched value
     /// in `subject`. It leaves, so its end is never reached (§7.1.1).
     fn otherwise(&mut self, otherwise: Otherwise, subject: Local, ty: Ty<'db>) {
+        let start = self.scope.len();
         if let Some(rest) = otherwise.rest {
             let rest_ty = self.pats[rest.index()].unwrap_or_else(|| Ty::error(self.db));
             let value = self.temp(rest_ty);
@@ -326,6 +332,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             self.matched(rest, Operand::Local(value), rest_ty, None);
         }
         self.eval(otherwise.body, Dest::Discard);
+        self.end_scope(start, Dest::Discard);
+    }
+
+    /// A round of a `for`: its value matched, then the loop's body.
+    fn round(&mut self, pat: PatId, value: Operand<'db>, ty: Ty<'db>, body: ExprId) {
+        let start = self.scope.len();
+        self.matched(pat, value, ty, None);
+        self.eval(body, Dest::Discard);
+        self.end_scope(start, Dest::Discard);
     }
 
     /// `let pat: T = value else …`: the value is tested to be a `T`
@@ -399,8 +414,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             element,
             Rvalue::Intrinsic(Intrinsic::StreamValue, Vec::new()),
         );
-        self.matched(pat, value, element, None);
-        self.eval(body, Dest::Discard);
+        self.round(pat, value, element, body);
         self.push(Statement::Poll);
         self.terminate(Terminator::Jump(head));
         self.switch_to(exit);
@@ -470,8 +484,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         );
         let pat_ty = self.pats[pat.index()].unwrap_or(element);
         let value = self.coerce(value, element, pat_ty);
-        self.matched(pat, value, pat_ty, None);
-        self.eval(body, Dest::Discard);
+        self.round(pat, value, pat_ty, body);
         let n = self.assign(
             int_ty,
             Rvalue::Binary {
@@ -556,8 +569,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             return;
         }
         self.switch_to(inside);
-        self.matched(pat, Operand::Local(i), element, None);
-        self.eval(body, Dest::Discard);
+        self.round(pat, Operand::Local(i), element, body);
         let more = self.new_block();
         if !is(self, equal, exit, more) {
             self.trap(TrapKind::Error, Some(iterable));
@@ -640,8 +652,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let list = Place::local(container);
             let index = Operand::Local(i);
             let value = self.assign(element, Rvalue::Index { list, index });
-            self.matched(pat, value, element, None);
-            self.eval(body, Dest::Discard);
+            self.round(pat, value, element, body);
             let n = next(self, i, Builtin::Int, None);
             self.assign_to(i, n, int_ty);
             self.push(Statement::Poll);
@@ -675,8 +686,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             None
         };
         self.switch_to(inside);
-        self.matched(pat, Operand::Local(i), element, None);
-        self.eval(body, Dest::Discard);
+        self.round(pat, Operand::Local(i), element, body);
         if let Some(last) = last {
             let done = self.compare(CmpOp::Eq, step, Operand::Local(i), last);
             let more = self.new_block();
@@ -688,6 +698,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             self.switch_to(more);
         }
         // An endless range traps past its type's last value.
+        if kind == "from" {
+            self.keep_held();
+        }
         let check = (kind == "from").then_some(iterable);
         let n = next(self, i, step, check);
         if step == Builtin::CodePoint {
