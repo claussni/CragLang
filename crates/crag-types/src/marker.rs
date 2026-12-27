@@ -40,10 +40,10 @@ use crag_hir::{
     Polarity, Program, Stmt, hir_body, item_tree,
 };
 
-use crate::body_types;
 use crate::def::{TypeDefKind, prelude_item, type_def, type_header};
 use crate::derive::bans;
 use crate::generic::{MarkerBound, bounds, param_bound};
+use crate::group::{Solving, is_inferred, type_effects};
 use crate::handler::{declares_handler, has_dispose_handler};
 use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{ErrorKind, Site, TypeError};
@@ -163,16 +163,50 @@ fn part_message<'db>(
     out
 }
 
-/// Whether a type is `Solid`, or the first part that is not.
+/// What the declarations of a type's parts say of whether it is `Solid`.
+#[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
+struct Solidity<'db> {
+    /// The types in it whose bodies must have no effects, each with what is
+    /// wrong if one has: those before the part in `declared`, in the order
+    /// of the parts.
+    bodies: Vec<(ItemId<'db>, NotSolid<'db>)>,
+    /// The first part that is not `Solid` by its declaration.
+    declared: Option<NotSolid<'db>>,
+}
+
+/// The part of `solid` that asks nothing of inference.
 #[crag_db::tracked(returns(ref))]
-pub fn solid<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Result<(), NotSolid<'db>> {
+fn solidity<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Solidity<'db> {
     let mut walk = Walk {
         db,
         program,
         seen: Vec::new(),
         path: Vec::new(),
+        bodies: Vec::new(),
     };
-    walk.solid(ty)
+    let declared = walk.solid(ty).err();
+    Solidity {
+        bodies: walk.bodies,
+        declared,
+    }
+}
+
+/// Whether a type is `Solid`, or the first part that is not. The effects of
+/// its conditions are those of the solution so far while their group is
+/// solved.
+pub(crate) fn solid<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    solving: Option<&Solving<'db>>,
+) -> Result<(), NotSolid<'db>> {
+    let Solidity { bodies, declared } = solidity(db, program, ty);
+    let mut bodies = bodies.iter();
+    let effects = bodies.find(|(item, _)| type_effects(db, program, solving, *item).has_effects());
+    match effects.map(|(_, why)| why).or(declared.as_ref()) {
+        Some(why) => Err(why.clone()),
+        None => Ok(()),
+    }
 }
 
 struct Walk<'db> {
@@ -182,15 +216,20 @@ struct Walk<'db> {
     /// nothing new.
     seen: Vec<Ty<'db>>,
     path: Vec<SolidStep<'db>>,
+    bodies: Vec<(ItemId<'db>, NotSolid<'db>)>,
 }
 
 impl<'db> Walk<'db> {
-    fn not(&self, part: Ty<'db>, why: Why) -> Result<(), NotSolid<'db>> {
-        Err(NotSolid {
+    fn at(&self, part: Ty<'db>, why: Why) -> NotSolid<'db> {
+        NotSolid {
             path: self.path.clone(),
             part,
             why,
-        })
+        }
+    }
+
+    fn not(&self, part: Ty<'db>, why: Why) -> Result<(), NotSolid<'db>> {
+        Err(self.at(part, why))
     }
 
     fn all(&mut self, parts: impl IntoIterator<Item = Ty<'db>>) -> Result<(), NotSolid<'db>> {
@@ -260,11 +299,10 @@ impl<'db> Walk<'db> {
                 if has_dispose_handler(db, self.program, ty) {
                     return self.not(ty, Why::Dispose);
                 }
-                if body_types(db, self.program, Owner::Item(*item))
-                    .effects
-                    .has_effects()
+                if is_inferred(db, self.program, *item)
+                    && self.bodies.iter().all(|(i, _)| i != item)
                 {
-                    return self.not(ty, Why::Condition);
+                    self.bodies.push((*item, self.at(ty, Why::Condition)));
                 }
                 match &type_def(db, self.program, *item).kind {
                     TypeDefKind::Alias(target) | TypeDefKind::Refined(target) => {
@@ -435,13 +473,13 @@ impl<'db> NotStorable<'db> {
 /// type in it declares an `Encode`/`Decode` pair (§18.9). A plain
 /// closure is compiled code and never storable; refs never occur in
 /// values (§9.2), so they need no rule of their own.
-#[crag_db::tracked(returns(ref))]
-pub fn storable<'db>(
+pub(crate) fn storable<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
+    solving: Option<&Solving<'db>>,
 ) -> Result<(), NotStorable<'db>> {
-    if let Err(why) = solid(db, program, ty) {
+    if let Err(why) = solid(db, program, ty, solving) {
         return Err(NotStorable {
             path: why.path.clone(),
             part: why.part,
@@ -455,6 +493,12 @@ pub fn storable<'db>(
             why: WhyNotStorable::Secret,
         });
     }
+    travels(db, program, ty).clone()
+}
+
+/// What solidity and secrets do not decide of `storable`.
+#[crag_db::tracked(returns(ref))]
+fn travels<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> Result<(), NotStorable<'db>> {
     let mut walk = StorableWalk {
         db,
         program,
@@ -669,13 +713,24 @@ pub fn carries<'db>(
     ty: Ty<'db>,
     marker: Marker,
 ) -> Option<bool> {
+    carries_in(db, program, ty, marker, None)
+}
+
+/// As `carries`, from the solution so far while a group is solved.
+pub(crate) fn carries_in<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    marker: Marker,
+    solving: Option<&Solving<'db>>,
+) -> Option<bool> {
     if let TyKind::Param(..) = ty.kind(db)
         && let Some(known) = param_marker(db, program, ty, marker)
     {
         return Some(known);
     }
     match marker {
-        Marker::Solid => match solid(db, program, ty) {
+        Marker::Solid => match solid(db, program, ty, solving) {
             Ok(()) => Some(true),
             Err(why) if why.why == Why::Param => None,
             Err(_) => Some(false),
@@ -700,7 +755,7 @@ pub fn carries<'db>(
             _ => Some(false),
         },
         Marker::Deferred => carries(db, program, ty, Marker::Immediate).map(|i| !i),
-        Marker::Storable => match storable(db, program, ty) {
+        Marker::Storable => match storable(db, program, ty, solving) {
             // A `Secret` part may still hide in a type parameter.
             Ok(()) => match unknown_secret(db, program, ty) {
                 true => None,
@@ -758,10 +813,9 @@ pub(crate) fn marker_errors<'db>(
         };
         // A signal type's subtypes report their own parts (§11.1).
         if signal.is_some_and(|s| s != identity && spreads(db, program, ty, s)) {
-            if let Err(why) = solid(db, program, ty)
+            if let Err(why) = solid(db, program, ty, None)
                 && !why.path.iter().any(|s| matches!(s, SolidStep::Subtype(_)))
             {
-                let why = why.clone();
                 errors.push(error(ErrorKind::SignalNotSolid { ty, why }));
             }
             if let Some(path) = own_secret(db, program, ty) {
@@ -779,8 +833,7 @@ pub(crate) fn marker_errors<'db>(
         if !asserted {
             continue;
         }
-        if let Err(why) = solid(db, program, ty) {
-            let why = why.clone();
+        if let Err(why) = solid(db, program, ty, None) {
             errors.push(error(ErrorKind::NotSolid { ty, why }));
         }
     }
@@ -832,7 +885,8 @@ pub(crate) fn capture_errors<'db>(
             if let Stmt::Fn { function, .. } = stmt
                 && function.pure
                 && let Some(root) = function.body
-                && let Some((name, ty, why)) = unsolid_capture(db, program, body, bindings, root)
+                && let Some((name, ty, why)) =
+                    unsolid_capture(db, program, body, bindings, root, None)
             {
                 errors.push(TypeError {
                     site: Site::Expr(root),
@@ -853,6 +907,7 @@ pub(crate) fn unsolid_capture<'db>(
     body: &Body<'db>,
     bindings: &[Option<Ty<'db>>],
     frame: ExprId,
+    solving: Option<&Solving<'db>>,
 ) -> Option<(Name<'db>, Ty<'db>, NotSolid<'db>)> {
     let local_fn = |binding: BindingId| {
         body.exprs.iter().find_map(|e| match e {
@@ -885,9 +940,9 @@ pub(crate) fn unsolid_capture<'db>(
             _ => {
                 let ty = bindings.get(binding.index()).copied().flatten();
                 if let (Some(name), Some(ty)) = (declared.name, ty)
-                    && let Err(why) = solid(db, program, ty)
+                    && let Err(why) = solid(db, program, ty, solving)
                 {
-                    return Some((name, ty, why.clone()));
+                    return Some((name, ty, why));
                 }
             }
         }

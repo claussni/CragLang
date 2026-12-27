@@ -54,7 +54,17 @@ impl<'a, 'db> Infer<'a, 'db> {
         let (args, members, chosen) = match split {
             Ok(split) => split,
             Err(kind) => {
-                self.error(Site::Expr(id), kind);
+                // A conversion can't tell which member lacks a function while
+                // one of them lacks its success type (§5.6).
+                let mut functions = candidates
+                    .iter()
+                    .filter(|c| !matches!(c.kind, CandidateKind::Slot(_)))
+                    .map(|c| c.function);
+                let waits = functions.find(|&f| self.success_of(f).is_none());
+                match (waits, success) {
+                    (Some(function), Some(_)) => self.missing_success(id, function),
+                    _ => self.error(Site::Expr(id), kind),
+                }
                 self.unresolved(positional, fields);
                 return Some(self.err_ty());
             }
@@ -522,7 +532,15 @@ impl<'a, 'db> Infer<'a, 'db> {
         let plan = self.plan(&candidate.params, positional, named, builds_record);
         let args = self.provisional_args(candidate, plan.as_ref(), targs, positional);
         let Some(args) = args.iter().copied().collect::<Option<Vec<_>>>() else {
-            return check_markers(self.db, self.program, candidate.function, &args, false).is_ok();
+            return check_markers(
+                self.db,
+                self.program,
+                candidate.function,
+                &args,
+                false,
+                self.solving,
+            )
+            .is_ok();
         };
         args.iter().any(|a| a.is_error(self.db))
             || instantiate(
@@ -558,7 +576,8 @@ impl<'a, 'db> Infer<'a, 'db> {
             if !self.plan_fits(&params, &plan, positional, named) {
                 return None;
             }
-            let fit = check_markers(self.db, self.program, c.function, &args, true).err()?;
+            let fit = check_markers(self.db, self.program, c.function, &args, true, self.solving)
+                .err()?;
             if !matches!(fit, FitError::ValueParameter { .. }) {
                 return Some((i, fit));
             }

@@ -39,7 +39,7 @@ use crag_hir::{
 use crate::def::{SigParam, TypeLowerer, own_type_params, signature, type_header};
 use crate::derive::{Asked, Derived, derive, derived_function, derived_op};
 use crate::group::{Solving, result_in, stated_in, success_type, unstated_errors};
-use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
+use crate::marker::{NotSolid, NotStorable, Why, carries_in, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
 use crate::resource::{
@@ -881,6 +881,7 @@ fn check_marker<'db>(
     param: Name<'db>,
     arg: Ty<'db>,
     bound: MarkerBound,
+    solving: Option<&Solving<'db>>,
 ) -> Result<(), FitError<'db>> {
     if arg.is_error(db) {
         return Ok(());
@@ -888,22 +889,20 @@ fn check_marker<'db>(
     // What makes a type not `Solid` or not `Storable` is worth naming.
     if bound.marker == Marker::Solid
         && bound.polarity == Polarity::Carries
-        && let Err(why) = solid(db, program, arg)
+        && let Err(why) = solid(db, program, arg, solving)
         && why.why != Why::Param
     {
-        let why = why.clone();
         return Err(FitError::NotSolid { param, arg, why });
     }
     if bound.marker == Marker::Storable
         && bound.polarity == Polarity::Carries
-        && let Err(why) = storable(db, program, arg)
+        && let Err(why) = storable(db, program, arg, solving)
         && !why.why.unknown()
     {
-        let why = why.clone();
         return Err(FitError::NotStorable { param, arg, why });
     }
     let wanted = bound.polarity == Polarity::Carries;
-    if carries(db, program, arg, bound.marker) != Some(wanted) {
+    if carries_in(db, program, arg, bound.marker, solving) != Some(wanted) {
         return Err(FitError::Marker { param, arg, bound });
     }
     Ok(())
@@ -926,7 +925,14 @@ pub fn bounds<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Boun
             continue;
         }
         match requirement(&mut lower, req) {
-            Some(Req::Type(i, ty)) => bounds.types.push((i, ty)),
+            Some(Req::Type(i, ty)) => {
+                // Lowering the bound asked for the bound itself.
+                if param_bound(db, program, item, i).is_none() {
+                    let kind = ErrorKind::Unsupported("bounds that lead back to themselves");
+                    lower.error(Site::Type(req.ty), kind);
+                }
+                bounds.types.push((i, ty));
+            }
             Some(Req::Marker(bound)) => {
                 if !bounds.markers.contains(&bound) {
                     bounds.markers.push(bound);
@@ -1039,8 +1045,9 @@ pub(crate) fn check_markers<'db>(
     function: ItemId<'db>,
     args: &[Option<Ty<'db>>],
     written: bool,
+    solving: Option<&Solving<'db>>,
 ) -> Result<(), FitError<'db>> {
-    check_written_markers(db, program, function, args, written)?;
+    check_written_markers(db, program, function, args, written, solving)?;
     check_value_parameters(db, program, function, args)
 }
 
@@ -1063,6 +1070,7 @@ fn check_written_markers<'db>(
     function: ItemId<'db>,
     args: &[Option<Ty<'db>>],
     written: bool,
+    solving: Option<&Solving<'db>>,
 ) -> Result<(), FitError<'db>> {
     let b = bounds(db, program, function);
     if b.markers.is_empty() {
@@ -1080,7 +1088,7 @@ fn check_written_markers<'db>(
             continue;
         }
         if let Some(&Some(arg)) = args.get(i) {
-            check_marker(db, program, names[i], arg, bound)?;
+            check_marker(db, program, names[i], arg, bound, solving)?;
         }
     }
     Ok(())
@@ -1275,7 +1283,7 @@ fn instantiate_at<'db>(
         }
     }
     let known: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
-    check_written_markers(db, program, function, &known, true)?;
+    check_written_markers(db, program, function, &known, true, at.solving)?;
     let mut fillings = Vec::new();
     // Without all of them, the instance has none (`Instance::fillings`).
     let mut lacks = false;
@@ -1355,7 +1363,7 @@ pub(crate) fn bounds_follow<'db>(
     }) && asked.markers.iter().all(|&marker| {
         let i = marker.param as usize;
         args.get(i)
-            .is_some_and(|&arg| check_marker(db, program, names[i], arg, marker).is_ok())
+            .is_some_and(|&arg| check_marker(db, program, names[i], arg, marker, solving).is_ok())
     }) && asked.forms.iter().all(|f| {
         let form = f.subst(db, program, function, args);
         given.forms.contains(&form) || fixed(&form)
@@ -1386,7 +1394,14 @@ fn fits<'db>(
     for form in &forms {
         let names = &type_header(db, program, form.form).params;
         for (arg, marker) in form_markers(db, program, form) {
-            check_marker(db, program, names[marker.param as usize], arg, marker)?;
+            check_marker(
+                db,
+                program,
+                names[marker.param as usize],
+                arg,
+                marker,
+                at.solving,
+            )?;
         }
         let within = Within {
             declared: true,

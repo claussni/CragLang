@@ -185,8 +185,8 @@ pub struct FieldDef<'db> {
     pub default: bool,
 }
 
-/// A declaration that only a cycle through its own fields can reach, such
-/// as `type T(f: T | (x: Int, ..))`, is a tag while that cycle is resolved.
+/// A declaration whose lowering asks for itself, such as `type T(f: T | (x:
+/// Int, ..))`, whose union has to compare `T` with a record, is refused.
 #[crag_db::tracked(returns(ref), cycle_result = type_def_cycle)]
 pub fn type_def<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> TypeDef<'db> {
     let body = hir_body(db, program, Owner::Item(item));
@@ -197,7 +197,12 @@ pub fn type_def<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Ty
         HeaderKind::Form => TypeDefKind::Form,
         HeaderKind::Refined => match alias_target(db, program, item) {
             Some(target) => {
-                lower.lower(decl.alias.expect("an alias has a target"));
+                let alias = decl.alias.expect("an alias has a target");
+                lower.lower(alias);
+                // The target is its parent, which leads back to it.
+                if type_parent(db, program, item).is_none() {
+                    lower.error(Site::Type(alias), ErrorKind::AliasCycle);
+                }
                 TypeDefKind::Refined(target)
             }
             None => {
@@ -278,7 +283,12 @@ fn type_def_cycle<'db>(
         kind: TypeDefKind::Tag,
         distinct: false,
         opaque: false,
-        errors: Vec::new(),
+        errors: vec![TypeError {
+            site: Site::Name,
+            kind: ErrorKind::Unsupported(
+                "types whose own fields must be known to read their declaration",
+            ),
+        }],
     }
 }
 

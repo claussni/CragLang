@@ -141,7 +141,7 @@ pub(crate) fn literal_errors<'db>(
         let Some(ty) = value_type(db, program, value) else {
             continue;
         };
-        if let Err(why) = solid(db, program, ty) {
+        if let Err(why) = solid(db, program, ty, None) {
             let kind = ErrorKind::PureCapture {
                 name: *name,
                 ty,

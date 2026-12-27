@@ -77,7 +77,7 @@ pub use handler::{
     Handler, HandlerCode, Handlers, dispose_handler, lifecycle_handler, type_handlers,
 };
 pub use infer::{constant as literal_value, is_source, is_text};
-pub use marker::{NotSolid, SolidStep, Why, carries, holds_function, holds_secret, solid};
+pub use marker::{NotSolid, SolidStep, Why, carries, holds_function, holds_secret};
 pub use overload::{
     FinalError, Ranked, Specificity, compare_param, final_errors, most_specific, overload_errors,
 };
@@ -105,19 +105,21 @@ pub fn body_types<'db>(
     infer::infer_checked(db, program, owner)
 }
 
-/// A body whose types depend on themselves gives the fetch inside the
-/// cycle no types. It happens when an alias's condition calls a function
-/// that checks a literal against the alias (§3.10.1): checking the literal
-/// needs the condition's types, which need the function's. The empty
-/// result makes that inner check undecided, an ordinary diagnostic, and
-/// the completed query keeps the real types.
+/// What inference needs of another body is in the solution of a group
+/// (`group::group_errors`). Only the checks of an `embed` and of a `Dispose`
+/// handler ask for the types of a body, that of a type, which asks for no
+/// other. Should there be a circle all the same, Salsa gives this result to every body of the circle, the one
+/// asked first included, whatever they computed; so it carries an error.
 fn body_types_cycle<'db>(
     _db: &'db dyn Db,
     _id: crag_db::Id,
     _program: Program,
     _owner: Owner<'db>,
 ) -> InferenceResult<'db> {
-    InferenceResult::default()
+    InferenceResult {
+        errors: vec![group::unresolved()],
+        ..InferenceResult::default()
+    }
 }
 
 /// Every type error of a module, with the owner of the body it is in,
@@ -130,6 +132,7 @@ pub fn module_type_errors<'db>(
     let mut errors: Vec<(Owner<'db>, TypeError<'db>)> = overload_errors(db, program, module)
         .iter()
         .chain(recursion_errors(db, program, module))
+        .chain(&group::unresolved_errors(db, program, module))
         .chain(&derive::ban_errors(db, program, module))
         .chain(&c::c_errors(db, program, module))
         .chain(&marker::marker_errors(db, program, module))
