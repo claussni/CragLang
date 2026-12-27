@@ -291,7 +291,9 @@ fn an_inner_block_that_commits_hands_its_signals_to_the_outer() {
 }
 
 #[test]
-fn an_inner_block_that_fails_delivers_its_fail_signals_at_once() {
+fn an_inner_block_that_fails_delivers_its_fail_signals_in_their_place() {
+    // Specification §11.2: "What waits for the end of the outermost block or closure
+    // […] then runs in the order in which it happened inside."
     let got = run_script(&[
         Begin,
         plain(1),
@@ -303,11 +305,12 @@ fn an_inner_block_that_fails_delivers_its_fail_signals_at_once() {
         plain(5),
         Commit,
     ]);
-    assert_eq!(got.taken, [3, 1, 5]);
+    assert_eq!(got.taken, [1, 3, 5]);
 }
 
 #[test]
 fn a_conflict_delivers_the_attempts_retry_signals_also_after_an_inner_failure() {
+    // In the order of the emissions, as above.
     let got = run_script(&[
         Begin,
         plain(1),
@@ -322,7 +325,7 @@ fn a_conflict_delivers_the_attempts_retry_signals_also_after_an_inner_failure() 
         Commit,
     ]);
     assert_eq!(got.state, FiberState::Finished);
-    assert_eq!(got.taken, [3, 2, 4, 5, 6]);
+    assert_eq!(got.taken, [2, 3, 4, 5, 6]);
 }
 
 #[test]

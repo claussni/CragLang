@@ -19,10 +19,13 @@
 //! after its commit or abort, and for an attempt that is discarded, before the next
 //! one starts (§13.3). So no dispose handler runs inside a transaction."
 //!
-//! Every program runs in both tiers, each with torture and without. Two things are
-//! open and in no test: whether these handlers or the block's own signals (§11.2)
-//! come first, and in which order the bindings of one scope go where one of them is
-//! not used up to its end, a known gap against ruling 35.
+//! The signals of the block wait with them, and all of it "then runs in the order in
+//! which it happened inside" (§11.2, ruling 54), before a cancellation that waited
+//! (§10.4, ruling 55).
+//!
+//! Every program runs in both tiers, each with torture and without. One thing is open
+//! and in no test: in which order the bindings of one scope go where one of them is not
+//! used up to its end, a known gap against ruling 35.
 
 mod common;
 
@@ -1157,4 +1160,700 @@ fn trap() -> () { printLine("trap: gave {guarded()}") }
         ),
     ];
     assert_right("undone", "", &cases);
+}
+
+// ---- Signals and dispose handlers in the order in which they happened ----
+
+/// `Went` has a name, a `Tells` tells it by a `Went` when it is disposed of.
+const WENT: &str = r#"
+type Went(..Signal, name: Str)
+
+pub opaque type Tells(name: Str) is Immediate on Dispose tells
+
+fn tells(t: Tells) -> () { emit Went(name: t.name) }
+
+fn told(name: Str) -> Int {
+  let t = Tells(name: name)
+  t.name.byteCount()
+}
+"#;
+
+/// How the block ended in which something happened.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Commits,
+    /// By an error, a `return` or a trap.
+    Aborts,
+    Discarded,
+    /// It committed in a block that then aborted.
+    Undone,
+}
+
+/// What `happenings` has: a drop, one of a value that tells of it by a signal, and
+/// an `emit` with its qualifier.
+#[derive(Clone, Copy)]
+enum What {
+    Drop,
+    Told,
+    Emit(&'static str),
+}
+
+/// What happens in a block, in this order, and whether it does under the block's own
+/// signal handler, which has started and ended before the block is over.
+const HAPPENS: [(What, bool); 15] = [
+    (What::Emit(""), false),
+    (What::Drop, false),
+    (What::Emit("ok "), false),
+    (What::Emit("fail "), false),
+    (What::Emit("retry "), false),
+    (What::Told, false),
+    (What::Emit("fail "), true),
+    (What::Told, true),
+    (What::Emit(""), true),
+    (What::Drop, true),
+    (What::Emit("retry "), true),
+    (What::Emit("ok "), true),
+    (What::Emit("fail "), false),
+    (What::Emit(""), false),
+    (What::Drop, false),
+];
+
+/// Whether the `n`th happens where the names begin with `u`: those are of an `Undone`
+/// block, and whether its own `fail` signals are delivered is not said.
+fn happens(names: &str, what: What) -> bool {
+    !(names.starts_with('u') && matches!(what, What::Emit("fail ")))
+}
+
+/// The statements for `HAPPENS`. The names begin with `names` and end with `o`.
+fn happenings(names: &str, o: &str) -> String {
+    let mut code = String::new();
+    let mut inside = false;
+    for (n, (what, own)) in HAPPENS.into_iter().enumerate() {
+        if own && !inside {
+            code.push_str(&format!(
+                "let {names}own = {{\n  on Went {{ s -> printLine(\"$C: in the block {{s.name}}\") }}\n"
+            ));
+        } else if inside && !own {
+            code.push_str("  0\n}\n");
+        }
+        inside = own;
+        if !happens(names, what) {
+            continue;
+        }
+        let name = format!("{names}{n}{o}");
+        code.push_str(&match what {
+            What::Drop => format!("let {names}v{n} = drops(\"$C: {name}\")\n"),
+            What::Told => format!("let {names}v{n} = told(\"{name}\")\n"),
+            What::Emit(how) => format!("emit {how}Went(name: \"{name}\")\n"),
+        });
+    }
+    code
+}
+
+/// What is printed for `happenings` when all is over (§11.2): `emit` and `emit ok`
+/// "on commit", `emit fail` when "the block fails", `emit retry` when an attempt "is
+/// discarded and rerun". A drop is one whatever comes of the block (§9.5).
+fn printed(names: &str, o: &str, end: End) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (n, (what, own)) in HAPPENS.into_iter().enumerate() {
+        let delivered = match what {
+            What::Drop | What::Told => true,
+            What::Emit("fail ") => end == End::Aborts,
+            What::Emit("retry ") => end == End::Discarded,
+            What::Emit(_) => end == End::Commits,
+        };
+        if !delivered || !happens(names, what) {
+            continue;
+        }
+        lines.push(match (what, own) {
+            (What::Drop, _) => format!("{names}{n}{o} disposed"),
+            (_, true) => format!("in the block {names}{n}{o}"),
+            (_, false) => format!("around {names}{n}{o}"),
+        });
+    }
+    lines
+}
+
+/// What runs beside a transaction that reads `gate`.
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    Nothing,
+    /// Another task writes `other`, which the first attempt has read.
+    Conflict,
+    /// The task is cancelled while it is in the transaction.
+    Cancellation,
+}
+
+/// A function with the transaction `code`, which prints `lines`.
+///
+/// As in `crossed`, another task computes `gate` and then prints `inside`, and the
+/// transaction reads it before it is over. A task that is cancelled there does not
+/// come to the end of its closure, which prints `ran on`.
+fn beside(name: &str, beside: Beside, code: &str, lines: Vec<String>) -> Case {
+    let mut lines = lines;
+    let code = match beside {
+        Beside::Nothing => code.to_string(),
+        Beside::Conflict => format!("all {{ tasks ->\n$gate\n{code}\n}}"),
+        Beside::Cancellation => format!(
+            r#"all {{ tasks ->
+  $gate
+  let won = firstResult[Int] {{ f ->
+    f.start {{ ->
+      {code}
+      printLine("$C: ran on")
+      Empty
+    }}
+    f.start {{ ->
+      sleep(millis(30))
+      7
+    }}
+  }}
+  printLine("$C: won {{won is Int}}")
+}}"#
+        ),
+    };
+    match beside {
+        Beside::Nothing => {}
+        Beside::Conflict => lines.insert(0, "inside".into()),
+        Beside::Cancellation => {
+            lines.insert(0, "inside".into());
+            lines.push("won True".into());
+        }
+    }
+    lines.push("after".into());
+    let write = match beside {
+        Beside::Conflict => "other.update { n -> n + 1 }",
+        _ => "()",
+    };
+    let gate = format!(
+        r#"on Begun {{ s -> begun.update {{ b -> True }} }}
+  on Said {{ s -> {write} }}
+  let gate = lazy says("$C: inside", 80)
+  tasks.start {{ -> if gate.value != 7 {{ printLine("$C: another value") }} }}
+  await(begun)"#
+    );
+    let code = format!(
+        r#"
+fn $C() -> () {{
+  ref x = 0
+  ref other = 0
+  ref begun: Bool = False
+  let zero = "".byteCount()
+  on Went {{ s -> printLine("$C: around {{s.name}}") }}
+  {code}
+  printLine("$C: after")
+}}
+"#
+    );
+    Case {
+        code: code.replace("$gate", &gate).replace("$C", name),
+        name: name.into(),
+        lines,
+        loose: Vec::new(),
+    }
+}
+
+/// Runs the cases, some at a time: one program for all would take too long to compile.
+fn assert_all_right(name: &str, shared: &str, cases: &[Case]) {
+    let wrong: Vec<String> = cases
+        .chunks(6)
+        .flat_map(|cases| wrong_cases(name, shared, cases))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn signals_and_dispose_handlers_run_in_the_order_in_which_they_happened() {
+    // §11.2: "What waits for the end of the outermost block or closure, its signals and
+    // its dispose handlers (§9.5), then runs in the order in which it happened inside."
+    // Ruling 54: "`emit ok`, `emit fail` and `emit retry` keep the place of their
+    // `emit`, if the outcome lets them be delivered. Each goes to the handlers that were
+    // active at that place". §9.5.1: "An aborted block […] delivers its `emit fail`
+    // signals", and "a trap aborts it and continues to the nearest trap handler".
+    use Beside::{Cancellation, Conflict, Nothing};
+    use End::{Aborts, Commits, Discarded, Undone};
+    // In the codes, `@p` stands for the happenings with names that begin with `p`.
+    type Row = (
+        &'static str,
+        Beside,
+        &'static str,
+        &'static [(&'static str, End)],
+        &'static [&'static str],
+    );
+    let rows: [Row; 19] = [
+        (
+            "commits",
+            Nothing,
+            "atomic {\n@p\n}",
+            &[("p", Commits)],
+            &[],
+        ),
+        (
+            "aborts",
+            Nothing,
+            "let r = atomic {\n@p\nRefused\n}",
+            &[("p", Aborts)],
+            &[],
+        ),
+        (
+            "returns",
+            Nothing,
+            "let r = atomic {\n@p\nif zero == 0 { return Refused }\nx.update { n -> n + 1 }\n}",
+            &[("p", Aborts)],
+            &[],
+        ),
+        (
+            "traps",
+            Nothing,
+            "let r = {\non Trap { t ->\nprintLine(\"$C: taken\")\n1\n}\n\
+             atomic {\n@p\n1 / zero\n}\n}",
+            &[("p", Aborts)],
+            &["taken"],
+        ),
+        (
+            "closure",
+            Nothing,
+            "x.update { n ->\n@p\nn + 1\n}",
+            &[("p", Commits)],
+            &[],
+        ),
+        // §9.3: "An `update` closure may also produce an error value. Then the ref keeps
+        // its value".
+        (
+            "closureFails",
+            Nothing,
+            "let r = x.update { n ->\n@p\nRefused\n}",
+            &[("p", Aborts)],
+            &[],
+        ),
+        (
+            "innerCommits",
+            Nothing,
+            "atomic {\n@p\natomic {\n@q\n}\n@r\n}",
+            &[("p", Commits), ("q", Commits), ("r", Commits)],
+            &[],
+        ),
+        (
+            "innerAborts",
+            Nothing,
+            "atomic {\n@p\nlet i = atomic {\n@q\nRefused\n}\n@r\n}",
+            &[("p", Commits), ("q", Aborts), ("r", Commits)],
+            &[],
+        ),
+        (
+            "bothAbort",
+            Nothing,
+            "let o = atomic {\n@p\nlet i = atomic {\n@q\nRefused\n}\n@r\nRefused\n}",
+            &[("p", Aborts), ("q", Aborts), ("r", Aborts)],
+            &[],
+        ),
+        (
+            "outerAborts",
+            Nothing,
+            "let o = atomic {\n@p\natomic {\n@u\n}\n@r\nRefused\n}",
+            &[("p", Aborts), ("u", Undone), ("r", Aborts)],
+            &[],
+        ),
+        (
+            "innerTraps",
+            Nothing,
+            "atomic {\n@p\nlet i = {\non Trap { t -> 1 }\natomic {\n@q\n1 / zero\n}\n}\n@r\n}",
+            &[("p", Commits), ("q", Aborts), ("r", Commits)],
+            &[],
+        ),
+        (
+            "trapThroughBoth",
+            Nothing,
+            "let r = {\non Trap { t ->\nprintLine(\"$C: taken\")\n1\n}\n\
+             atomic {\n@p\natomic {\n@q\n1 / zero\n}\n}\n}",
+            &[("p", Aborts), ("q", Aborts)],
+            &["taken"],
+        ),
+        (
+            "innerClosure",
+            Nothing,
+            "atomic {\n@p\nx.update { n ->\n@q\nn + 1\n}\n@r\n}",
+            &[("p", Commits), ("q", Commits), ("r", Commits)],
+            &[],
+        ),
+        (
+            "innerClosureFails",
+            Nothing,
+            "atomic {\n@p\nlet i = x.update { n ->\n@q\nRefused\n}\n@r\n}",
+            &[("p", Commits), ("q", Aborts), ("r", Commits)],
+            &[],
+        ),
+        (
+            "conflict",
+            Conflict,
+            "atomic {\nlet o = other.use()\n@o\nlet g = gate.value\nx.update { n -> n + g }\n}",
+            &[("o0", Discarded), ("o1", Commits)],
+            &[],
+        ),
+        // §10.4: "After an atomic block or update closure, the signals and dispose
+        // handlers that waited for its end run first".
+        (
+            "cancelled",
+            Cancellation,
+            "atomic {\n@p\nlet g = gate.value\nx.update { n -> n + g }\n}",
+            &[("p", Commits)],
+            &[],
+        ),
+        (
+            "cancelledAborts",
+            Cancellation,
+            "let r = atomic {\n@p\nlet g = gate.value\nx.update { n -> n + g }\nRefused\n}",
+            &[("p", Aborts)],
+            &[],
+        ),
+        (
+            "cancelledInner",
+            Cancellation,
+            "atomic {\n@p\nlet i = atomic {\n@q\nlet g = gate.value\nRefused\n}\n@r\n}",
+            &[("p", Commits), ("q", Aborts), ("r", Commits)],
+            &[],
+        ),
+        (
+            "cancelledClosure",
+            Cancellation,
+            "x.update { n ->\n@p\nlet g = gate.value\nn + g\n}",
+            &[("p", Commits)],
+            &[],
+        ),
+    ];
+    let cases: Vec<Case> = rows
+        .into_iter()
+        .map(|(name, what, code, ends, then)| {
+            let mut code = code.replace("@o", &happenings("o", "of{o}"));
+            for names in ["p", "q", "r", "u"] {
+                code = code.replace(&format!("@{names}\n"), &happenings(names, ""));
+            }
+            let mut lines: Vec<String> = Vec::new();
+            for (names, end) in ends {
+                lines.extend(match *names {
+                    "o0" => printed("o", "of0", *end),
+                    "o1" => printed("o", "of1", *end),
+                    names => printed(names, "", *end),
+                });
+            }
+            lines.extend(then.iter().map(|line| line.to_string()));
+            beside(name, what, &code, lines)
+        })
+        .collect();
+    assert_all_right("ordered", WENT, &cases);
+}
+
+#[test]
+fn a_trap_taken_inside_a_block_leaves_the_order_as_it_happened() {
+    // §11.2, as above. The trap leaves no `atomic` block, so nothing is aborted
+    // (§9.5.1): what was emitted before it is delivered on commit.
+    let case = beside(
+        "within",
+        Beside::Nothing,
+        r#"atomic {
+    emit Went(name: "1")
+    let q = {
+      on Trap { t -> 1 }
+      on Went { s -> printLine("$C: in the block {s.name}") }
+      emit Went(name: "2")
+      let a = drops("$C: 3")
+      let b = told("4")
+      a / zero
+    }
+    emit Went(name: "5")
+    let c = drops("$C: 6")
+  }"#,
+        [
+            "around 1",
+            "in the block 2",
+            "3 disposed",
+            "in the block 4",
+            "around 5",
+            "6 disposed",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    assert_right("within", WENT, &[case]);
+}
+
+#[test]
+fn a_signal_handler_after_a_transaction_may_be_slow_trap_or_run_blocks() {
+    // §10.4: "After an atomic block or update closure, the signals and dispose handlers
+    // that waited for its end run first", so the cancellation waits for the handlers
+    // too, whatever they do, and only then "a cancelled task never runs on". §11.3:
+    // "Handlers may do I/O", and what they run is in no transaction. A trap of a handler
+    // goes to the trap handlers around the `emit` (§8.3.1), once "Dispose handlers run
+    // for the values created in it", so what was dropped is disposed of before. Whether a
+    // later signal of the block is still delivered then is not said, nor which comes
+    // first in a cancelled task, the trap handler or the end: it prints nothing there.
+    let ways = [
+        (
+            "commit",
+            "atomic {\n@\nlet g = $g\nx.update { n -> n + g }\n}",
+            "",
+        ),
+        (
+            "abort",
+            "let r = atomic {\n@\nlet g = $g\nx.update { n -> n + g }\nRefused\n}",
+            "fail ",
+        ),
+        ("closure", "x.update { n ->\n@\nlet g = $g\nn + g\n}", ""),
+        (
+            "closureFails",
+            "let r = x.update { n ->\n@\nlet g = $g\nRefused\n}",
+            "fail ",
+        ),
+    ];
+    let both = "emit $qWent(name: \"1\")\nlet d = drops(\"$C: 2\")\nemit $qWent(name: \"3\")";
+    let one = "emit $qWent(name: \"1\")\nlet d = drops(\"$C: 2\")";
+    let handlers: [(&str, &str, &str, &[&str]); 3] = [
+        (
+            "slow",
+            "sleep(millis(20))\nprintLine(\"$C: heard {s.name}\")",
+            both,
+            &["heard 1", "2 disposed", "heard 3"],
+        ),
+        (
+            "traps",
+            "printLine(\"$C: heard {s.name}\")\n\
+             printLine(\"$C: never {1 / zero}\")",
+            one,
+            &["heard 1", "2 disposed"],
+        ),
+        (
+            "blocks",
+            "let k = atomic {\nlet b = drops(\"$C: in {s.name}\")\n\
+             y.update { n -> n + 1 }\ny.use()\n}\n\
+             printLine(\"$C: heard {s.name} as {k}\")",
+            both,
+            &[
+                "in 1 disposed",
+                "heard 1 as 1",
+                "2 disposed",
+                "in 3 disposed",
+                "heard 3 as 2",
+            ],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for cancelled in [false, true] {
+        for (way, code, how) in ways {
+            for (handler, does, happens, lines) in handlers {
+                let what = if cancelled {
+                    Beside::Cancellation
+                } else {
+                    Beside::Nothing
+                };
+                let trap = match cancelled {
+                    true => "()",
+                    false => "printLine(\"$C: taken\")",
+                };
+                let code = code
+                    .replace('@', &happens.replace("$q", how))
+                    .replace("$g", if cancelled { "gate.value" } else { "7" });
+                let code = format!(
+                    "ref y = 0\non Went {{ s ->\n{does}\n}}\n\
+                     let done = {{\non Trap {{ t -> {trap} }}\n{code}\n()\n}}"
+                );
+                let mut lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+                if handler == "traps" && !cancelled {
+                    lines.push("taken".into());
+                }
+                let name = format!("{handler}_{way}_{cancelled}");
+                cases.push(beside(&name, what, &code, lines));
+            }
+        }
+    }
+    assert_all_right("handlers", WENT, &cases);
+}
+
+#[test]
+fn a_block_that_a_cancelled_task_ends_has_both_its_writes_and_its_signals() {
+    // Ruling 55: "State and signals always match." The signal counts in `heard` what the
+    // block adds to `x`.
+    let cases = [("commit", "", "()", 7), ("abort", "fail ", "Refused", 0)].map(
+        |(name, how, result, x)| {
+            let code = format!(
+                "on Went {{ s -> heard.update {{ n -> n + 1 }} }}\nlet r = atomic {{\n\
+                 emit {how}Went(name: \"a\")\nlet g = gate.value\nx.update {{ n -> n + g }}\n\
+                 {result}\n}}"
+            );
+            let mut case = beside(name, Beside::Cancellation, &code, Vec::new());
+            case.code = case
+                .code
+                .replace("  ref x = 0\n", "  ref x = 0\n  ref heard = 0\n")
+                .replace(": after\"", ": x {x.use()}, heard {heard.use()}\"");
+            case.lines.pop();
+            case.lines.push(format!("x {x}, heard 1"));
+            case
+        },
+    );
+    assert_right("match", WENT, &cases);
+}
+
+// ---- The programs of the eighth review ----
+
+#[test]
+fn a_signal_that_waited_goes_to_the_handlers_at_its_emit() {
+    // Ruling 54: "Each goes to the handlers that were active at that place", so not to
+    // one further out, and to none of a dispose handler that runs after it (§11.3: a
+    // handler covers "the rest of its block, including everything called from there").
+    // `midway`: the first signal's handler traps, and what `told` dropped after it is
+    // still disposed of, under the handler of the block, before the trap goes on.
+    let shared = format!(
+        r#"{WENT}
+pub opaque type Counts(name: Str) is Immediate on Dispose counts
+
+fn counts(c: Counts) -> () {{
+  on Went {{ s -> printLine("{{c.name}} heard {{s.name}}") }}
+  ref n = 0
+  n.update {{ k -> if k == 0 {{ k + 1 }} else {{ k }} }}
+  printLine("{{c.name}} counted {{n.use()}}")
+}}
+"#
+    );
+    let row = |name: &str, what: Beside, code: &str, lines: &[&str]| {
+        let lines = lines.iter().map(|line| line.to_string()).collect();
+        beside(name, what, code, lines)
+    };
+    let cases = [
+        row(
+            "failThenTrap",
+            Beside::Nothing,
+            r#"let r = {
+    on Trap { t ->
+      printLine("$C: taken")
+      -1
+    }
+    atomic {
+      on Went { s -> printLine("$C: in the block {s.name}") }
+      let i = atomic {
+        emit fail Went(name: "a")
+        Refused
+      }
+      1 / zero
+    }
+  }"#,
+            &["in the block a", "taken"],
+        ),
+        row(
+            "failInLazy",
+            Beside::Nothing,
+            r#"let inner = lazy {
+    ref y = 0
+    let r = y.update { m ->
+      emit fail Went(name: "a")
+      Refused
+    }
+    7
+  }
+  x.update { n ->
+    let g = {
+      on Went { s -> printLine("$C: in the closure {s.name}") }
+      inner.value
+    }
+    n + g
+  }"#,
+            &["in the closure a"],
+        ),
+        row(
+            "strays",
+            Beside::Cancellation,
+            r#"let c = Counts(name: "$C: c")
+      atomic {
+        emit Went(name: "a")
+        let g = gate.value
+        x.update { n -> n + g }
+      }
+      if c.name == "" { printLine("$C: no name") }"#,
+            &["around a", "c counted 1"],
+        ),
+        row(
+            "midway",
+            Beside::Nothing,
+            r#"let r = {
+    on Trap { t ->
+      printLine("$C: taken")
+      -1
+    }
+    atomic {
+      on Went { s ->
+        let q = if s.name == "first" { 1 / zero } else { 0 }
+        printLine("$C: in the block {s.name} {q}")
+      }
+      let i = atomic {
+        emit fail Went(name: "first")
+        Refused
+      }
+      told("second")
+    }
+  }"#,
+            &["in the block second 0", "taken"],
+        ),
+    ];
+    assert_right("strayed", &shared, &cases);
+}
+
+#[test]
+fn a_waiting_signal_of_a_cancelled_task_reaches_the_root() {
+    // §11.3: "A signal that no handler takes reaches the root, whose default handler
+    // writes it to stderr". As `strays` above, where nothing else hears it.
+    let app = format!(
+        r#"{SHARED}
+type Lost(..Signal, n: Int)
+
+pub opaque type Hears(name: Str) is Immediate on Dispose hears
+
+fn hears(h: Hears) -> () {{
+  on Lost {{ s -> printLine("heard in the dispose handler") }}
+  ref n = 0
+  n.update {{ k -> if k == 0 {{ k + 1 }} else {{ k }} }}
+  printLine("{{h.name}} counted {{n.use()}}")
+}}
+
+fn main() -> () {{
+  ref x = 0
+  ref begun: Bool = False
+  on Begun {{ s -> begun.update {{ b -> True }} }}
+  on Said {{ s -> () }}
+  let gate = lazy says("inside", 80)
+  all {{ tasks ->
+    tasks.start {{ -> if gate.value != 7 {{ printLine("another value") }} }}
+    await(begun)
+    let won = firstResult[Int] {{ f ->
+      f.start {{ ->
+        let h = Hears(name: "h")
+        atomic {{
+          emit Lost(n: 41)
+          let g = gate.value
+          x.update {{ n -> n + g }}
+        }}
+        printLine("ran on {{h.name}}")
+        Empty
+      }}
+      f.start {{ ->
+        sleep(millis(30))
+        7
+      }}
+    }}
+    printLine("won {{won is Int}}, x {{x.use()}}")
+  }}
+}}
+"#
+    );
+    common::watchdog(900, "the tests of transactions hung");
+    for mode in ALL_MODES {
+        let (out, err) = child("root", &app, mode).unwrap();
+        assert_eq!(
+            out, "inside\nh counted 1\nwon True, x 7\n",
+            "{mode:?}: {err}"
+        );
+        assert!(err.contains("Lost(n: 41)"), "{mode:?}: {err}");
+    }
 }
