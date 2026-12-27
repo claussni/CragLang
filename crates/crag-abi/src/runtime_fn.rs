@@ -571,22 +571,23 @@ table! {
 
         /// `rt_signal_mark(ctx) -> mark`.
         ///
-        /// How many signal handlers the task has registered: the base of a
-        /// block's handlers, which `SignalReset` returns to when the block
-        /// ends (Implementation Plan §11.7.14).
+        /// How many signal handlers the task has registered: the mark of the
+        /// one registered next, which `SignalReset` returns to when that ends.
+        /// The mark of a block's first handler is the base of the block's
+        /// handlers (Implementation Plan §11.7.14).
         SignalMark = 68 => "rt_signal_mark",
 
         /// `rt_signal_reset(ctx, mark)`.
         ///
-        /// Forgets the handlers registered since the mark. A block with
-        /// values named by `Outlive` ends its handlers with `Unwound` instead.
+        /// Ends the handler registered at the mark. Code with values named by
+        /// `Outlive` ends its handlers with `Unwound` instead.
         SignalReset = 69 => "rt_signal_reset",
 
         /// `rt_signal_on(ctx, code, env, types, packed, base)`.
         ///
         /// Registers a handler (Specification §11.3) of the block whose mark is
-        /// `base`: its function value, which the caller keeps until the block
-        /// ends, and a sorted array of the `u32` type indices of the signal
+        /// `base`: its function value, which the caller keeps until the
+        /// handler ends, and a sorted array of the `u32` type indices of the signal
         /// types it takes, in static data. `packed` holds the array's length
         /// in its upper half, then how many parent types the handler's type
         /// has, shifted by 8, then the words of its parameter, zero or one.

@@ -2331,3 +2331,16 @@ Format:
 - Not part of this: a binding that no handler captures still goes with its last
   use on the normal path (ruling 35, a task of its own).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: A handler's place is its `on` (step 1 of `resource-declaration`)
+- Context: ruling 36; §13.1. Corrects "Signal handlers end one by one at a
+  block's normal end": its point 2 went by where the handler's function value was
+  made, so a value made after that and before the `on` was heard inside.
+- Decision: an `on` that names a function value registers a copy, numbered there.
+  The value that it names, and what its closure captured, count as held by the
+  handler.
+- Also corrects that entry's "Not part of this": besides bindings that no signal
+  handler captures, those that only a trap handler captures still go with their
+  last use, and at a place that the optimizer changes, against §13.1.
+- Goes with ruling 35 on the normal path, which holds the bindings themselves.
+- By: implementer, 2026-12-27

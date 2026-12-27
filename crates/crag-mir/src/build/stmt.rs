@@ -229,7 +229,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             Stmt::On { handler, .. } => {
                 let f = self.expr(*handler);
                 let f_ty = self.ty(*handler);
-                let f = Operand::Local(self.materialize(f, f_ty));
+                let mut f = self.materialize(f, f_ty);
+                // Its place among the bindings is here, not where a function
+                // value was made that the `on` names (§13.1).
+                if !matches!(self.body.expr(*handler), Expr::Closure { .. }) {
+                    let named = Operand::Local(f);
+                    f = self.temp(f_ty);
+                    self.assign_to(f, named, f_ty);
+                }
+                let f = Operand::Local(f);
                 let int = self.int();
                 let mark = self.assign(int, Rvalue::Intrinsic(Intrinsic::SignalMark, Vec::new()));
                 let Some(block) = self.handlers.last_mut() else {

@@ -416,8 +416,8 @@ framed_fn!(
     ///
     /// # Safety
     ///
-    /// The caller keeps the function value, which is on the heap, until it
-    /// resets the fiber's handlers to `base`, and the type indices are a sorted
+    /// The caller keeps the function value, which is on the heap, until it ends
+    /// the handler, and the type indices are a sorted
     /// array in static data.
     fn rt_signal_on(
         ctx: *const TaskContext,

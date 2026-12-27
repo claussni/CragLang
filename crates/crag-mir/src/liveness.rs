@@ -79,7 +79,21 @@ pub struct Liveness<'db> {
 /// signal handlers it may hold.
 pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
     let statements = body.blocks.iter().flat_map(|block| &block.statements);
-    let handlers: LocalSet = statements.filter_map(registers).collect();
+    let mut handlers: LocalSet = statements.filter_map(registers).collect();
+    // With the bindings that the `on`s name.
+    let mut known = 0;
+    while handlers.len() > known {
+        known = handlers.len();
+        let statements = body.blocks.iter().flat_map(|block| &block.statements);
+        let named = statements.filter_map(|statement| match statement {
+            Statement::Assign(dst, Rvalue::Use(Operand::Local(src))) => {
+                handlers.contains(dst).then_some(*src)
+            }
+            _ => None,
+        });
+        let named: Vec<Local> = named.collect();
+        handlers.extend(named);
+    }
     let mut holds = vec![LocalSet::new(); body.locals.len()];
     loop {
         let mut changed = false;
@@ -112,6 +126,8 @@ pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
                     }
                     Rvalue::Use(Operand::Local(src)) | Rvalue::Convert(Operand::Local(src)) => {
                         add.extend(holds[src.index()].iter().copied());
+                        // What an `on` names is a binding that lives on.
+                        add.extend(handlers.contains(dst).then_some(*src));
                     }
                     _ => {}
                 }
