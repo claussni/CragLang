@@ -1940,3 +1940,15 @@ Format:
   (rejected: its tasks have logs of their own, and its blocks need their
   own reruns).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Known gap: a type's own bound in its handlers and conditions
+- Context: §4.2, §4.6, §13.3; sixth review of steps 2 and 2a of the plan
+  `resource-declaration`. `opaque type Box[T: Show](item: T) on Dispose
+  drop` with `drop[T: Show]` is E0654, a closure as handler or a condition
+  that shows `item` E0303. For `Show` it passed before ruling 50, through
+  the gap that opened `opaque` types; other forms were always refused.
+- Decision: the text allows it. It is built after the move to the new
+  declarations, as a task of its own: the value has to carry the functions
+  seen where it was built. Until then it stays an error.
+- Alternatives: building it before the move.
+- By: maintainer, 2026-12-27 (recorded by the session)
