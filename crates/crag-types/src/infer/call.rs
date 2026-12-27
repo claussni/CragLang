@@ -421,6 +421,33 @@ impl<'a, 'db> Infer<'a, 'db> {
             self.unresolved(&positional, fields);
             return self.err_ty();
         }
+        // A conversion compares the success types of the candidates (§5.6).
+        // Where one that takes the arguments lacks its own, that is the
+        // error, and the conversion gives what it asks for.
+        if let (Selection::NoneViable, Some(target), None) = (&selection, success, self.solving) {
+            let waits = candidates.iter().find(|c| {
+                let alone = std::slice::from_ref(*c);
+                !matches!(c.kind, CandidateKind::Slot(_))
+                    && self.success_of(c.function).is_none()
+                    && !matches!(
+                        self.select(
+                            alone,
+                            &positional,
+                            &named,
+                            builds_record,
+                            targs.as_deref(),
+                            None,
+                            None,
+                        ),
+                        Selection::NoneViable
+                    )
+            });
+            if let Some(function) = waits.map(|c| c.function) {
+                self.missing_success(id, function);
+                self.unresolved(&positional, fields);
+                return target;
+            }
+        }
         let lifts = match selection {
             Selection::One(i) => self.shows_members(candidates[i].function, &positional),
             Selection::NoneViable => true,

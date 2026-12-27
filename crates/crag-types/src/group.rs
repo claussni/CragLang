@@ -20,10 +20,12 @@
 //!
 //! A call gives the callee's success type and errors, and has its effects;
 //! so has a call that the language makes through a form, by a slot, a
-//! derived function or an interpolation. Functions whose inference may need
-//! each other form a group: a strongly connected component of the graph
-//! `reaches`, found by Tarjan's algorithm. The graph counts every function
-//! that inference may ask for, so nothing outside a group waits for it.
+//! derived function or an interpolation. Whether a type is `Solid` depends on
+//! the effects of its conditions (§3.11), so the body of a type gives and does
+//! something too. Bodies whose inference may need each other form a group: a
+//! strongly connected component of the graph `reaches`, found by Tarjan's
+//! algorithm. The graph counts everything that inference may ask for, so
+//! nothing outside a group waits for it.
 //!
 //! A group is solved in rounds. Errors and effects start empty, a success
 //! type that is not written starts unknown, and each round infers the bodies
@@ -37,15 +39,16 @@
 //! `GroupMember::circular` for values.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crag_db::Db;
 use crag_hir::{
     BindingKind, Body, Expr, ExprId, ItemId, ItemKind, ModuleId, Name, Owner, Program, Resolution,
-    Stmt, StrPart, hir_body, item_tree, module_index, module_scope, type_identity,
+    Stmt, StrPart, TypeRef, TypeTarget, hir_body, item_tree, module_index, module_scope,
+    type_identity,
 };
 
-use crate::def::{prelude_item, signature, type_header};
+use crate::def::{HeaderKind, prelude_item, signature, type_header, type_parent};
 use crate::derive::derived_op;
 use crate::effect::{EffectSet, intrinsic_effects};
 use crate::escape::{EscapeLevel, intrinsic_escapes};
@@ -53,16 +56,19 @@ use crate::generic::{bounds, form_def};
 use crate::infer::{Uses, infer_in_group};
 use crate::relate::{is_subtype, join, normalize};
 use crate::resource::resource_forms;
-use crate::result::{ErrorKind, InferenceResult, Site, TypeError};
+use crate::result::{Callee, ErrorKind, InferenceResult, Site, TypeError};
 use crate::ty::{Ty, TyKind};
 
 /// The functions a function's body names: in calls, as values and as the
-/// candidates of method calls and fields.
+/// candidates of method calls and fields. `T(x)` names those that `T.convert(x)`
+/// would (§5.6).
 #[crag_db::tracked(returns(ref))]
 pub fn callees<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> Vec<ItemId<'db>> {
     let mut callees = Vec::new();
-    for expr in &hir_body(db, program, Owner::Item(function)).exprs {
-        for &f in named(expr) {
+    let body = hir_body(db, program, Owner::Item(function));
+    for expr in &body.exprs {
+        let converts = converts(db, program, *function.module(db), body, expr);
+        for &f in named(expr).iter().chain(converts) {
             if *f.kind(db) == ItemKind::Function && !callees.contains(&f) {
                 callees.push(f);
             }
@@ -86,6 +92,40 @@ fn named<'a, 'db>(expr: &'a Expr<'db>) -> &'a [ItemId<'db>] {
     }
 }
 
+/// The functions `convert` that an expression `T(x)` may call; none of
+/// another expression, or where `T` is a conditioned alias, which checks `x`
+/// itself (§3.10.1).
+fn converts<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    module: ModuleId,
+    body: &Body<'db>,
+    expr: &Expr<'db>,
+) -> &'db [ItemId<'db>] {
+    let Expr::Call {
+        callee,
+        args,
+        fields: None,
+    } = expr
+    else {
+        return &[];
+    };
+    let callee = match body.expr(*callee) {
+        Expr::TypeArgs { base, .. } => body.expr(*base),
+        callee => callee,
+    };
+    match callee {
+        Expr::Name {
+            local: None,
+            item: Some(Resolution::Type(ty)),
+            ..
+        } if args.len() == 1 && type_header(db, program, *ty).kind != HeaderKind::Refined => {
+            functions_named(db, program, module, Name::new(db, "convert".to_string()))
+        }
+        _ => &[],
+    }
+}
+
 /// The body a function or a module-level value is inferred from: that of a
 /// `let` belongs to the first value it binds.
 fn body_owner<'db>(db: &'db dyn Db, item: ItemId<'db>) -> Owner<'db> {
@@ -98,6 +138,99 @@ fn body_owner<'db>(db: &'db dyn Db, item: ItemId<'db>) -> Owner<'db> {
         .iter()
         .find(|i| Some(i.decl) == decl && i.id.kind(db).is_value());
     Owner::Item(first.map_or(item, |i| i.id))
+}
+
+/// The expressions of a body that inference types: all but the functions that
+/// the `on` clauses of a type name.
+fn inferred<'a, 'db>(body: &'a Body<'db>) -> impl Iterator<Item = &'a Expr<'db>> {
+    let clauses = body.type_decl.iter().flat_map(|d| &d.handlers);
+    let named: Vec<ExprId> = clauses
+        .map(|c| c.handler)
+        .filter(|&h| !matches!(body.expr(h), Expr::Closure { .. }))
+        .collect();
+    let exprs = body.exprs.iter().zip(0..);
+    exprs.filter_map(move |(e, i)| (!named.contains(&ExprId(i))).then_some(e))
+}
+
+/// Whether a type has something to infer: conditions, defaults, or closures
+/// as handlers.
+pub(crate) fn is_inferred<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> bool {
+    inferred(hir_body(db, program, Owner::Item(item)))
+        .next()
+        .is_some()
+}
+
+/// The types and forms that a body mentions.
+fn mentions<'a, 'db>(body: &'a Body<'db>) -> impl Iterator<Item = ItemId<'db>> + 'a {
+    let written = body.types.iter().filter_map(|t| match t {
+        TypeRef::Named {
+            target: TypeTarget::Item(item),
+            ..
+        } => Some(*item),
+        _ => None,
+    });
+    written.chain(body.exprs.iter().filter_map(|e| match e {
+        Expr::Name {
+            item: Some(Resolution::Type(item) | Resolution::Form(item)),
+            ..
+        } => Some(*item),
+        _ => None,
+    }))
+}
+
+/// For each type and form, the types with something to infer among itself,
+/// what its declaration mentions, their parts and their subtypes: those whose
+/// effects may decide whether a value got through it is `Solid`. Few types
+/// have any, so the walk goes back from each of them.
+#[crag_db::tracked(returns(ref))]
+fn bodies_in<'db>(db: &'db dyn Db, program: Program) -> HashMap<ItemId<'db>, Vec<ItemId<'db>>> {
+    let mut inferred = Vec::new();
+    let mut from: HashMap<ItemId<'db>, Vec<ItemId<'db>>> = HashMap::new();
+    let modules = module_index(db, program).modules.values();
+    for item in modules.flat_map(|&module| &item_tree(db, module).items) {
+        let item = item.id;
+        if !matches!(item.kind(db), ItemKind::Type | ItemKind::Form) {
+            continue;
+        }
+        let body = hir_body(db, program, Owner::Item(item));
+        for part in mentions(body) {
+            from.entry(part).or_default().push(item);
+        }
+        let Some(decl) = &body.type_decl else {
+            continue;
+        };
+        // A value of a type may be one of a type that spreads it, or of a
+        // conditioned alias.
+        if (decl.parent.is_some() || !decl.conditions.is_empty())
+            && let Some(parent) = type_parent(db, program, item)
+            && let TyKind::Named(parent, _) = parent.kind(db)
+        {
+            from.entry(item).or_default().push(*parent);
+        }
+        if !is_inferred(db, program, item) {
+            continue;
+        }
+        // The first of several declarations of one type stands for all, which
+        // are alike.
+        let identity = type_identity(db, program, item);
+        if identity == item {
+            inferred.push(item);
+        } else {
+            from.entry(identity).or_default().push(item);
+        }
+    }
+    let mut out: HashMap<ItemId<'db>, Vec<ItemId<'db>>> = HashMap::new();
+    for ty in inferred {
+        let mut seen = HashSet::new();
+        let mut pending = vec![ty];
+        while let Some(item) = pending.pop() {
+            if seen.insert(item) {
+                out.entry(item).or_default().push(ty);
+                pending.extend(from.get(&item).into_iter().flatten());
+            }
+        }
+    }
+    out
 }
 
 /// The names of the functions that the bounds of a function or a type ask
@@ -170,10 +303,11 @@ fn functions_named<'db>(
     }
 }
 
-/// The functions and module-level values whose types, errors or effects the
-/// inference of a body may ask for: those it names, and every function by a
-/// name that the language or a bound may look up there. Which of them fills a
-/// form depends on types, which this can't.
+/// The functions, module-level values and types whose types, errors or
+/// effects the inference of a body may ask for: those it names, every
+/// function by a name that the language or a bound may look up there, and the
+/// types that a value there may hold. Which of them it does ask for depends on
+/// types, which this can't.
 #[crag_db::tracked(returns(ref))]
 pub fn reaches<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<ItemId<'db>> {
     let mut out: Vec<ItemId<'db>> = Vec::new();
@@ -182,7 +316,17 @@ pub fn reaches<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec
     let looks_up = |names: &mut Vec<Name<'db>>, more: &[&str]| {
         names.extend(more.iter().map(|n| Name::new(db, n.to_string())));
     };
-    for expr in &body.exprs {
+    let types = match item.kind(db) {
+        ItemKind::Type => vec![item],
+        _ => mentions(body).collect(),
+    };
+    let bodies = bodies_in(db, program);
+    for ty in types {
+        out.extend(bodies.get(&ty).into_iter().flatten());
+    }
+    let mut infers = false;
+    for expr in inferred(body) {
+        infers = true;
         out.extend(
             named(expr)
                 .iter()
@@ -197,6 +341,11 @@ pub fn reaches<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec
             Expr::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Expr(_))) => {
                 looks_up(&mut names, &["show"]);
             }
+            Expr::Call { .. } => out.extend(
+                converts(db, program, *item.module(db), body, expr)
+                    .iter()
+                    .filter(|f| *f.kind(db) == ItemKind::Function),
+            ),
             Expr::Range { .. } => looks_up(&mut names, &["next", "compare"]),
             Expr::Block { stmts, .. } if stmts.iter().any(|s| matches!(s, Stmt::For { .. })) => {
                 looks_up(&mut names, &["next", "compare", "toList", "entries"]);
@@ -209,7 +358,7 @@ pub fn reaches<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec
     if *item.kind(db) == ItemKind::Embed {
         out.extend(&needs.handlers);
     }
-    if body.exprs.is_empty() {
+    if !infers {
         return out;
     }
     names.extend(&needs.names);
@@ -251,12 +400,12 @@ pub fn reaches<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec
             break;
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     out.retain(|f| seen.insert(*f));
     out
 }
 
-/// The group of a function or a value: the strongly connected component of
+/// The group of a function, a value or a type: the strongly connected component of
 /// `reaches` it is in, its members in the order of the program.
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct Group<'db> {
@@ -340,19 +489,21 @@ fn in_order<'db>(db: &'db dyn Db, mut items: Vec<ItemId<'db>>) -> Vec<ItemId<'db
 /// What the solution of a group says of one member.
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct GroupMember<'db> {
-    /// The function, or the module-level value.
+    /// The function, the module-level value, or the type.
     pub function: ItemId<'db>,
     /// What a call gives on success, or the value's type: written, or what
     /// the body gives without its errors. None while it is not known, and in
-    /// the end if it depends on itself.
+    /// the end if it depends on itself. Never of a type, which gives nothing.
     pub success: Option<Ty<'db>>,
     pub errors: Ty<'db>,
     pub effects: EffectSet,
     /// The level of each parameter (§11.5.8).
     pub escapes: Vec<EscapeLevel>,
     /// The functions and values that the body uses, itself or through a
-    /// form, each with where it does.
+    /// form, and the types it builds, each with where it does.
     pub uses: Uses<'db>,
+    /// The functions that the body of a type calls, by the call.
+    pub calls: Vec<(ExprId, ItemId<'db>)>,
 }
 
 /// A group while it is solved: what the last round found, and what the
@@ -421,6 +572,7 @@ pub fn group_errors<'db>(
     let never = Ty::never(db);
     let written = |item: ItemId<'db>| match item.kind(db).is_value() {
         true => None,
+        false if *item.kind(db) == ItemKind::Type => Some(never),
         false => signature(db, program, item).result,
     };
     let members: Vec<GroupMember<'db>> = group
@@ -430,13 +582,14 @@ pub fn group_errors<'db>(
             success: written(function),
             errors: never,
             effects: EffectSet::NONE,
-            escapes: match function.kind(db).is_value() {
-                true => Vec::new(),
-                false => {
+            escapes: match function.kind(db) {
+                ItemKind::Function => {
                     vec![EscapeLevel::Local; signature(db, program, function).params.len()]
                 }
+                _ => Vec::new(),
             },
             uses: Vec::new(),
+            calls: Vec::new(),
         })
         .collect();
     let mut solving = Solving {
@@ -465,6 +618,13 @@ pub fn group_errors<'db>(
             asked[i] = solving.asked.take();
             let old = member.clone();
             member.uses = uses;
+            if *member.function.kind(db) == ItemKind::Type {
+                let calls = inferred.callees.iter().filter_map(|(call, by)| match by {
+                    Callee::Function(f) => Some((*call, *f)),
+                    _ => None,
+                });
+                member.calls = calls.collect();
+            }
             if member.function.kind(db).is_value() {
                 member.success = known.then(|| bound_type(db, program, member.function, &inferred));
             } else {
@@ -501,10 +661,7 @@ pub fn group_errors<'db>(
     let mut members = solving.members;
     let circular: Vec<bool> = group
         .iter()
-        .map(|&item| match item.kind(db).is_value() {
-            true => circle(db, program, &members, item, false),
-            false => circle(db, program, &members, item, true),
-        })
+        .map(|&item| circle(db, program, &members, item))
         .collect();
     // What only waits for a type that depends on itself has one, an error.
     for (member, circular) in members.iter_mut().zip(circular) {
@@ -531,26 +688,31 @@ fn bound_type<'db>(
     found.and_then(|(_, ty)| *ty).unwrap_or(Ty::error(db))
 }
 
-/// Whether what `item` uses leads back to it: with `named`, also by the
-/// functions a body only names.
+/// Whether what `item` uses leads back to it: for a value also through the
+/// types that are built, whose conditions run then (§3.10.1), and for a
+/// function also through those that a body only names. A type gives no
+/// function its success type.
 fn circle<'db>(
     db: &'db dyn Db,
     program: Program,
     members: &[GroupMember<'db>],
     item: ItemId<'db>,
-    named: bool,
 ) -> bool {
-    used_from(db, program, members, item, named, true).contains(&item)
+    let value = item.kind(db).is_value();
+    let through = |kind: ItemKind| value || kind != ItemKind::Type;
+    used_from(db, program, members, item, !value, &through).contains(&item)
 }
 
-/// The members of a group that `item` leads to, by what they use.
+/// The members of a group that `item` leads to, by what they use, of the
+/// kinds it may go `through`: with `named`, also by the functions a body only
+/// names.
 fn used_from<'db>(
     db: &'db dyn Db,
     program: Program,
     members: &[GroupMember<'db>],
     item: ItemId<'db>,
     named: bool,
-    values: bool,
+    through: &dyn Fn(ItemKind) -> bool,
 ) -> Vec<ItemId<'db>> {
     let mut found: Vec<ItemId<'db>> = Vec::new();
     let mut pending = vec![item];
@@ -564,7 +726,7 @@ fn used_from<'db>(
         };
         for &to in member.uses.iter().map(|(to, _)| to).chain(names) {
             if !found.contains(&to)
-                && (values || !to.kind(db).is_value())
+                && through(*to.kind(db))
                 && members.iter().any(|m| m.function == to)
             {
                 found.push(to);
@@ -575,8 +737,8 @@ fn used_from<'db>(
     found
 }
 
-/// The solution of the group a function or a value is in, empty if it waits
-/// for itself through the body of a type.
+/// The solution of the group a function, a value or a type is in, empty if
+/// it is `is_unresolved`.
 fn solution<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> &'db [GroupMember<'db>] {
     let root = group_of(db, program, item).members[0];
     group_errors(db, program, root)
@@ -602,7 +764,11 @@ pub fn recursive_group<'db>(
     function: ItemId<'db>,
 ) -> Option<Vec<ItemId<'db>>> {
     let members = solution(db, program, function);
-    let from = |item| used_from(db, program, members, item, true, false);
+    let from = |item| {
+        used_from(db, program, members, item, true, &|kind| {
+            kind == ItemKind::Function
+        })
+    };
     let reached = from(function);
     if !reached.contains(&function) {
         return None;
@@ -670,7 +836,8 @@ pub fn recursion_errors<'db>(
             uses.iter()
                 .find_map(|(f, at)| at.filter(|_| group.contains(f)))
         };
-        let link = linking_call(body, group).or_else(through_form);
+        let converts = |expr: &Expr<'db>| converts(db, program, module, body, expr);
+        let link = linking_call(body, group, &converts).or_else(through_form);
         let Some(call) = link.or(body.root) else {
             continue;
         };
@@ -691,8 +858,13 @@ pub fn recursion_errors<'db>(
 
 /// The first call in a body of one of `members`, or the first use of one
 /// as a value.
-fn linking_call<'db>(body: &Body<'db>, members: &[ItemId<'db>]) -> Option<ExprId> {
-    let names = |expr: &Expr<'db>| named(expr).iter().any(|f| members.contains(f));
+fn linking_call<'db>(
+    body: &Body<'db>,
+    members: &[ItemId<'db>],
+    converts: &dyn Fn(&Expr<'db>) -> &'db [ItemId<'db>],
+) -> Option<ExprId> {
+    let member = |f: &ItemId<'db>| members.contains(f);
+    let names = |expr: &Expr<'db>| named(expr).iter().any(member);
     let callees: Vec<ExprId> = body
         .exprs
         .iter()
@@ -704,7 +876,9 @@ fn linking_call<'db>(body: &Body<'db>, members: &[ItemId<'db>]) -> Option<ExprId
     body.exprs.iter().enumerate().find_map(|(i, expr)| {
         let id = ExprId(i as u32);
         let linked = match expr {
-            Expr::Call { callee, .. } => names(body.expr(*callee)),
+            Expr::Call { callee, .. } => {
+                names(body.expr(*callee)) || converts(expr).iter().any(member)
+            }
             Expr::Name { .. } => names(expr) && !callees.contains(&id),
             _ => names(expr),
         };
@@ -712,9 +886,66 @@ fn linking_call<'db>(body: &Body<'db>, members: &[ItemId<'db>]) -> Option<ExprId
     })
 }
 
-/// A group that waits for itself through the condition of a type, whose body
-/// has its own query, has no solution. Nothing takes that for one: its
-/// functions have no type (E0471), and any effect.
+/// Whether the group of `item` waited for itself and so has no solution.
+/// Nothing takes that for one: its functions have no type and any effect,
+/// and `unresolved_errors` reports each member.
+pub(crate) fn is_unresolved<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> bool {
+    solution(db, program, item).is_empty()
+}
+
+/// The error of a declaration, or of a use of one, that waits for itself in a way no group covers.
+pub(crate) fn unresolved<'db>() -> TypeError<'db> {
+    TypeError {
+        site: Site::Name,
+        kind: ErrorKind::Unsupported(
+            "declarations that need each other's inferred types in this way",
+        ),
+    }
+}
+
+/// The functions and module-level values that some declaration may ask for.
+#[crag_db::tracked(returns(ref))]
+fn asked_for<'db>(db: &'db dyn Db, program: Program) -> HashSet<ItemId<'db>> {
+    let modules = module_index(db, program).modules.values();
+    let items = modules.flat_map(|&module| &item_tree(db, module).items);
+    items
+        .flat_map(|item| reaches(db, program, item.id))
+        .copied()
+        .collect()
+}
+
+/// An error at each declaration of a module whose group has no solution, if
+/// another declaration may have asked for one. A circle leads through several
+/// groups, since each body is a member of its own. It closes by an edge that
+/// `reaches` lacks, and its other edges say what was asked for.
+pub(crate) fn unresolved_errors<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    module: ModuleId,
+) -> Vec<(ItemId<'db>, TypeError<'db>)> {
+    let items = item_tree(db, module).items.iter().map(|i| i.id);
+    let asked = asked_for(db, program);
+    let waits = |item: &ItemId<'db>| match item.kind(db) {
+        ItemKind::Function | ItemKind::Value | ItemKind::Embed => {
+            asked.contains(item) && is_unresolved(db, program, *item)
+        }
+        ItemKind::Type => {
+            type_identity(db, program, *item) == *item
+                && is_inferred(db, program, *item)
+                && is_unresolved(db, program, *item)
+        }
+        ItemKind::Form | ItemKind::Slot => false,
+    };
+    items
+        .filter(waits)
+        .map(|item| (item, unresolved()))
+        .collect()
+}
+
+/// A group whose solution asks for itself: `reaches` lacks an edge then.
+/// Salsa gives this to every query of the circle, the one asked first
+/// included, whatever it computed. So do the other fallbacks here, whose
+/// queries only read a solution, and whose circles all go through one.
 fn group_errors_cycle<'db>(
     _db: &'db dyn Db,
     _id: crag_db::Id,
@@ -769,6 +1000,30 @@ fn param_escapes_cycle<'db>(
     function: ItemId<'db>,
 ) -> Vec<EscapeLevel> {
     vec![EscapeLevel::Escaping; signature(db, program, function).params.len()]
+}
+
+/// The effects of the body of a type, from the solution so far while its
+/// group is solved: those of its conditions, as its defaults must have none
+/// (§3.10, §3.14).
+pub(crate) fn type_effects<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    solving: Option<&Solving<'db>>,
+    ty: ItemId<'db>,
+) -> EffectSet {
+    let member = solving.and_then(|s| s.member(ty));
+    let member = member.or_else(|| solved(db, program, ty));
+    member.map_or_else(EffectSet::all, |m| m.effects)
+}
+
+/// The functions that the conditions and defaults of a type call, by the
+/// call.
+pub(crate) fn type_calls<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: ItemId<'db>,
+) -> &'db [(ExprId, ItemId<'db>)] {
+    solved(db, program, ty).map_or(&[], |m| &m.calls)
 }
 
 /// What a call of `function` gives: its success type and its errors. None

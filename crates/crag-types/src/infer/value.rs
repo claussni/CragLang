@@ -113,6 +113,10 @@ impl<'a, 'db> Infer<'a, 'db> {
             return None;
         };
         let value = crate::refine::known(literal, self.negative)?;
+        // Only the error depends on the conditions.
+        if self.solving.is_some() {
+            return Some(refined);
+        }
         match crate::refine::verdict(db, program, *item, &value) {
             crate::refine::Verdict::Holds => {}
             crate::refine::Verdict::Fails(condition) => {
@@ -215,7 +219,13 @@ impl<'a, 'db> Infer<'a, 'db> {
             }) => match value_in(self.db, self.program, self.solving, *value) {
                 Some(ty) => ty,
                 None => {
-                    self.error(Site::Expr(id), ErrorKind::ValueCycle { value: *value });
+                    if self.solving.is_none() {
+                        let kind = match is_unresolved(self.db, self.program, *value) {
+                            true => unresolved().kind,
+                            false => ErrorKind::ValueCycle { value: *value },
+                        };
+                        self.error(Site::Expr(id), kind);
+                    }
                     self.err_ty()
                 }
             },
@@ -357,8 +367,14 @@ impl<'a, 'db> Infer<'a, 'db> {
         // every Pure function value is Solid (§3.11). Where it must be, the
         // capture is the error.
         if pure
-            && let Some((name, ty, why)) =
-                crate::marker::unsolid_capture(db, self.program, self.body, &self.bindings, closure)
+            && let Some((name, ty, why)) = crate::marker::unsolid_capture(
+                db,
+                self.program,
+                self.body,
+                &self.bindings,
+                closure,
+                self.solving,
+            )
         {
             let wanted = expected.map(|e| crate::relate::unrefined(db, self.program, e));
             if wanted.is_some_and(|w| matches!(w.kind(db), TyKind::Fn { pure: true, .. })) {
@@ -383,9 +399,14 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// A call of a function whose success type is unknown. One of a
     /// recursive group is reported once for the group (§11.5.6).
     pub(super) fn missing_success(&mut self, id: ExprId, function: ItemId<'db>) {
-        if self.solving.is_none() && !reported_for_group(self.db, self.program, function) {
-            self.error(Site::Expr(id), ErrorKind::RecursiveSuccess { function });
+        if self.solving.is_some() || reported_for_group(self.db, self.program, function) {
+            return;
         }
+        let kind = match is_unresolved(self.db, self.program, function) {
+            true => unresolved().kind,
+            false => ErrorKind::RecursiveSuccess { function },
+        };
+        self.error(Site::Expr(id), kind);
     }
 
     pub(super) fn success(&mut self, id: ExprId, function: ItemId<'db>) -> Ty<'db> {
@@ -470,7 +491,15 @@ impl<'a, 'db> Infer<'a, 'db> {
                 .filter(|(i, _, args)| {
                     let args: Vec<Option<Ty<'db>>> = args.iter().copied().map(Some).collect();
                     candidates[*i].kind != CandidateKind::Generic
-                        || check_markers(db, program, candidates[*i].function, &args, false).is_ok()
+                        || check_markers(
+                            db,
+                            program,
+                            candidates[*i].function,
+                            &args,
+                            false,
+                            self.solving,
+                        )
+                        .is_ok()
                 })
                 .collect();
             match holding.is_empty() {

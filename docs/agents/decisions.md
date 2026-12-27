@@ -2273,3 +2273,43 @@ Format:
   copying the handlers into each step (rejected: cost by the number of
   handlers).
 - By: implementer, 2026-12-27
+
+## 2026-12-27: Types with conditions are solved with the functions they need (resource-declaration, steps 2 and 2a, round 9)
+- Context: §3.10, §3.10.1, §3.11, §3.13.1, §3.13.2, §5.5, §5.6; Plan §11.5.2;
+  eighth review of steps 2 and 2a of the plan `resource-declaration`.
+- Decision:
+  1. A type whose declaration has something to infer (conditions, field
+     defaults, closures as handlers) is a member of a group, like a function or
+     a module-level value. The solution records the effects of its conditions
+     and which functions they call. `Solid` and `Storable` read those effects,
+     and the check of a literal against a condition reads those calls, so
+     neither asks for the types of the type's body.
+  2. A body has an edge to every such type that a value there may hold: among
+     the types it mentions, their parts, their aliases, their subtypes and the
+     functions of the forms it mentions. What a value gets by a call or from
+     another value is mentioned where that is declared, so the graph leads
+     there.
+  3. `T(x)` names the functions `T.convert(x)` would name, for the graph and for
+     E0472. A conversion whose `convert` lacks a written success type in a
+     recursive group reports only E0472, and gives `T`.
+  4. A circle that inference needs only for a marker, an effect or a default is
+     no recursive group in the sense of §3.13.1: no success type flows through
+     a type, so its functions need not state theirs. E0472 is for calls.
+     A module-level value that is built of a type whose condition needs the
+     value depends on itself (E0473).
+  5. No fallback for a circle of queries is silent. A declaration whose group
+     has no solution, a body or the handlers of a type that wait for
+     themselves, a type or a bound whose lowering asks for itself get E0901 at
+     the declaration, and a conditioned alias of itself E0410. A use of a
+     function or value without a solution gets E0901 too, never E0471 or E0473.
+- Corrects: in the entry "How recursive groups, effects and the uses of forms
+  are solved" point 1, whose graph had no edges for conversions and types,
+  though it says that no query waits for one that is being answered; and the
+  open point there, which is closed. A comment in `lib.rs` said that a query in
+  a circle keeps its result once it is complete: Salsa gives the fallback to
+  every query of the circle that has one, the first included.
+- Alternatives: 1: leaving the bodies of types out of `Solid` (rejected: §3.11
+  makes a type `Solid` only when its conditions are Pure, which their inferred
+  effects decide); 5: a diagnostic code of its own (rejected: the registry
+  needs a program that reports it, and none is known).
+- By: implementer, 2026-12-27

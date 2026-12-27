@@ -106,7 +106,7 @@ pub struct Handlers<'db> {
 }
 
 /// The lifecycle handlers a type declares.
-#[crag_db::tracked(returns(ref))]
+#[crag_db::tracked(returns(ref), cycle_result = type_handlers_cycle)]
 pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Handlers<'db> {
     let mut out = Handlers::default();
     if *item.kind(db) != ItemKind::Type {
@@ -281,6 +281,20 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
         }
     }
     out
+}
+
+/// As for `body_types`: no circle leads here, and one that did would be an
+/// error.
+fn type_handlers_cycle<'db>(
+    _db: &'db dyn Db,
+    _id: crag_db::Id,
+    _program: Program,
+    _item: ItemId<'db>,
+) -> Handlers<'db> {
+    Handlers {
+        handlers: Vec::new(),
+        errors: vec![crate::group::unresolved()],
+    }
 }
 
 /// The handler of a kind of the prelude, by its name, that a type

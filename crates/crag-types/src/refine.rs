@@ -27,7 +27,7 @@
 
 use crag_hir::{Expr, ExprId, ItemId, Literal, Owner, PRELUDE, Program, hir_body};
 
-use crate::result::Callee;
+use crate::group::type_calls;
 
 /// A value the evaluation knows.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,11 +73,10 @@ pub(crate) fn verdict(
     let Some(decl) = body.type_decl.as_ref() else {
         return Verdict::Holds;
     };
-    let types = crate::body_types(db, program, Owner::Item(item));
     let eval = Eval {
         db,
         body,
-        types,
+        calls: type_calls(db, program, item),
         this: decl.this,
         fields: &decl.field_bindings,
         value,
@@ -95,7 +94,7 @@ pub(crate) fn verdict(
 struct Eval<'a, 'db> {
     db: &'db dyn crag_db::Db,
     body: &'a crag_hir::Body<'db>,
-    types: &'a crate::InferenceResult<'db>,
+    calls: &'a [(ExprId, ItemId<'db>)],
     this: Option<crag_hir::BindingId>,
     fields: &'a [(crag_hir::Name<'db>, crag_hir::BindingId)],
     value: &'a Known,
@@ -135,9 +134,7 @@ impl Eval<'_, '_> {
             Expr::Call {
                 args, fields: None, ..
             } => {
-                let Some(Callee::Function(f)) = self.types.callee(id) else {
-                    return None;
-                };
+                let (_, f) = self.calls.iter().find(|(call, _)| *call == id)?;
                 if f.module(self.db).path(self.db) != PRELUDE {
                     return None;
                 }
@@ -207,7 +204,7 @@ pub fn int_bounds<'db>(
     let Some(decl) = body.type_decl.as_ref() else {
         return Vec::new();
     };
-    let types = crate::body_types(db, program, Owner::Item(item));
+    let calls = type_calls(db, program, item);
     let mut out: Vec<(Option<crag_hir::Name<'db>>, i128, i128)> = Vec::new();
     let mut atoms = Vec::new();
     for condition in &decl.conditions {
@@ -220,7 +217,7 @@ pub fn int_bounds<'db>(
         else {
             continue;
         };
-        let Some(Callee::Function(f)) = types.callee(id) else {
+        let Some((_, f)) = calls.iter().find(|(call, _)| *call == id) else {
             continue;
         };
         if f.module(db).path(db) != PRELUDE || args.len() != 2 {

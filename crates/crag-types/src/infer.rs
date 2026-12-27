@@ -58,8 +58,8 @@ use crate::generic::{
     instantiate, mentions, slots, type_param_names, written_show,
 };
 use crate::group::{
-    Solving, error_type, function_effects, param_escapes, reported_for_group, result_in, stated_in,
-    value_in,
+    Solving, error_type, function_effects, is_unresolved, param_escapes, reported_for_group,
+    result_in, stated_in, unresolved, value_in,
 };
 use crate::handler::clause_functions;
 use crate::overload::{Ranked, most_specific};
@@ -125,8 +125,8 @@ pub(crate) fn infer_in_group<'db>(
     infer_body(db, program, owner, Some(solving), &[])
 }
 
-/// Functions and module-level values, each with the expression that uses it,
-/// where one does.
+/// Functions, module-level values and types, each with the expression that
+/// uses it, where one does.
 pub type Uses<'db> = Vec<(ItemId<'db>, Option<ExprId>)>;
 
 fn infer_body<'db>(
@@ -184,9 +184,8 @@ fn infer_body<'db>(
                 // REPL session's may hold any.
                 if let (Some(ty), Some(root), None) = (ty, body.root, solving)
                     && item.module(db).path(db) != crag_hir::SESSION
-                    && let Err(why) = crate::marker::solid(db, program, ty)
+                    && let Err(why) = crate::marker::solid(db, program, ty, None)
                 {
-                    let why = why.clone();
                     cx.lower
                         .error(Site::Expr(root), ErrorKind::ValueNotSolid { ty, why });
                 }
@@ -517,7 +516,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// The functions and module-level values that the body uses, itself or
-    /// through a form, and those whose types it waited for in vain.
+    /// through a form, the types it builds, and those whose types it waited for in vain.
     fn uses(&self, solving: &Solving<'db>) -> Uses<'db> {
         let mut uses = Vec::new();
         let add = |uses: &mut Uses<'db>, id: ExprId, by: &Filling<'db>| {
@@ -544,6 +543,16 @@ impl<'a, 'db> Infer<'a, 'db> {
                     _ => None,
                 });
                 uses.extend(plain);
+            }
+            if let Callee::Construct(ty) | Callee::Refine(ty) | Callee::Update(ty) = callee {
+                // The conditions of the parents are checked too (§3.10.1).
+                let chain = std::iter::successors(Some(*ty), |&t| {
+                    crate::relate::parent(self.db, self.program, t)
+                });
+                uses.extend(chain.filter_map(|t| match t.kind(self.db) {
+                    TyKind::Named(item, _) => Some((*item, Some(*id))),
+                    _ => None,
+                }));
             }
             for instance in instances(callee) {
                 add(&mut uses, *id, &Filling::Function(instance.clone()));

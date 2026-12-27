@@ -244,7 +244,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// when the value is built.
     fn known_conditions(&mut self, id: ExprId, ty: Ty<'db>, fields: &[FieldArg<'db>]) {
         let (db, program, body) = (self.db, self.program, self.body);
-        if self.in_type {
+        if self.in_type || self.solving.is_some() {
             return;
         }
         let known: Vec<(String, crate::refine::Known)> = fields
