@@ -558,7 +558,7 @@ Types and forms answer different questions. A type says what a value *is*; a for
 
 1. A type has a fixed identity (name + fields, §3.3), and every value has exactly one concrete type.
 2. A form never describes a value. It appears only as a bound on a type parameter, or as shorthand for one in parameter or return position (§4.3), so dispatch stays static.
-3. A type fits a form when matching functions are visible in scope. A function may return less than the form says, as a function value may (§3.13.3). Fitting is never declared on the type, except for resource forms (§23.2), so which forms a type fits depends on what is imported.
+3. A type fits a form when matching functions are visible in scope. A function may return less than the form says, as a function value may (§3.13.3). It is chosen by its written signature. If its body can also give an error that the signature does not state, it stays chosen, and the use that needs the form is an error that names it; no other function takes its place. Fitting is never declared on the type, except for resource forms (§23.2), so which forms a type fits depends on what is imported.
 4. A declared type can restrict fitting from its own side: `is not F` bans a form everywhere, and automatic forms such as `Eq` can be switched off (§3.11).
 5. Markers (§3.11) are constraints attached to a type by name; forms are earned through functions (except resource forms, §23.2).
 

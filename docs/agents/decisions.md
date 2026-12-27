@@ -1883,3 +1883,19 @@ Format:
   forms (§4.2), after steps 1, 2 and 2a of `resource-declaration`.
 - By: maintainer, 2026-12-27 (recorded by the session; §18.2, §19.11 of the
   live specification, revision 1221)
+
+## 2026-12-27: A function fills a form by its written signature (ruling 52)
+- Context: §4, §5.6.1, §3.14; sixth review of steps 2 and 2a of the plan
+  `resource-declaration`. A type's own `show` with an inferred error was
+  passed over silently, which chose functions before the errors were known
+  and again after, and so refused a correct program and let an `is Pure`
+  function print.
+- Decision: functions are chosen by their written signatures alone, for
+  every form. If the chosen one can also give an error that its signature
+  doesn't state, the use that needs the form is an error that names it.
+  Nothing takes its place, neither another overload nor the derived
+  function. A result that is written and wider than the form's still
+  doesn't fit.
+- Alternatives: passing over it, as before.
+- By: maintainer, 2026-12-27 (recorded by the session; §4.1 of the live
+  specification, revision 1222)
