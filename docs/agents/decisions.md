@@ -1997,3 +1997,13 @@ Format:
 - Alternatives: running them in the block, as before; refusing such drops.
 - By: maintainer, 2026-12-27 (recorded by the session; §9.5, §13.3 of the
   live specification, revision 1224)
+
+## 2026-12-27: An unstated error that the form allows fits (refines ruling 52)
+- Context: §4 item 3, §23.2. `fn close(c: Conn) -> ()` whose body can also
+  give `CloseError`, which `Closable` allows.
+- Decision: the use is an error only if the function can give something
+  the form doesn't allow. The function is still chosen by its written
+  signature alone.
+- Alternatives: every unstated error is an error at the use.
+- By: maintainer, 2026-12-27 (recorded by the session; §4.1 of the live
+  specification)
