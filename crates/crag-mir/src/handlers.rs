@@ -72,6 +72,20 @@ impl Handlers {
         }
     }
 
+    /// Calls `f` with each handler where it is registered, and those there
+    /// before it.
+    pub(crate) fn each_registered(&self, body: &MirBody<'_>, mut f: impl FnMut(Local, &LocalSet)) {
+        for (block, start) in body.blocks.iter().zip(&self.starts) {
+            let mut set = start.clone();
+            for statement in &block.statements {
+                if let Some(handler) = registers(statement) {
+                    f(handler, &set);
+                }
+                self.after(statement, &mut set);
+            }
+        }
+    }
+
     /// Makes those registered before a statement those after it.
     fn after(&self, statement: &Statement<'_>, set: &mut LocalSet) {
         set.extend(registers(statement));

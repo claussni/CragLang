@@ -47,13 +47,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     |s| matches!(s, Stmt::On { handler, .. } if self.types.trap_handler(*handler).is_none()),
                 );
                 if registers {
-                    let int = self.int();
-                    let mark =
-                        self.assign(int, Rvalue::Intrinsic(Intrinsic::SignalMark, Vec::new()));
-                    self.handlers.push(HandlerBlock {
-                        mark,
-                        closures: Vec::new(),
-                    });
+                    self.handlers.push(Vec::new());
                 }
                 self.block_rest(stmts, *tail, dest, &[]);
                 if registers {
@@ -164,17 +158,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let (landing, join) = (self.new_block(), self.new_block());
         // The signal handlers of this block that the rest registers end with
         // it on both ways out: the landing knows none of them.
-        let registered = self.handlers.last().map_or(0, |b| b.closures.len());
+        let registered = self.handlers.last().map_or(0, Vec::len);
         self.catches.push(landing);
         self.block_rest(stmts, tail, dest, handlers);
         if let Some(block) = self.handlers.last_mut()
-            && block.closures.len() > registered
+            && block.len() > registered
         {
-            let mut ops = vec![marks.signals.clone()];
-            ops.extend(block.closures.drain(registered..));
+            let ended = block.split_off(registered);
             if !matches!(dest, Dest::Return) {
-                let unit = Ty::unit(db);
-                self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalReset, ops));
+                self.end_handlers(ended);
             }
         }
         self.join(dest, join);

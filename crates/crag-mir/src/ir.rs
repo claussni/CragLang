@@ -599,13 +599,14 @@ pub enum Intrinsic<'db> {
     /// Delivers the signals that the end of a block let go, and runs the
     /// dispose handlers of what it dropped.
     SignalDrain,
-    /// The mark of a block's handlers, an `Int`.
+    /// How many handlers there are, an `Int`: the mark of the one registered
+    /// next, and that of a block is its first handler's.
     SignalMark,
     /// Registers the function value as a handler of the block with the
     /// mark (§11.3).
     SignalOn,
-    /// Forgets the handlers since the mark; the function values after it,
-    /// those handlers, stay live until then. Liveness keeps every handler
+    /// Ends the handler registered at the mark; the function value after it,
+    /// that handler, stays live until then. Liveness keeps every handler
     /// live while it is registered, also where the code leaves otherwise.
     SignalReset,
     /// Gives up what a trap or a rerun left on its way here, `Leave`d
