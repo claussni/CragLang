@@ -455,29 +455,47 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// left (§11.6.11): after a release that may have freed boxes, so that
     /// each handler runs at the drop, on the fiber that dropped the box.
     pub(super) fn dispose(&mut self) {
-        self.dispose_by(RuntimeFn::Disposal, Vec::new());
+        self.drain(Vec::new());
+    }
+
+    /// As `dispose` after the end of a block, which also leaves signals to
+    /// deliver. A trap in a signal handler goes on to the `handlers`.
+    pub(super) fn drain(&mut self, handlers: Vec<(HandlerKind, LirBlockId)>) {
+        let next = self.new_block();
+        self.dispose_by(next, RuntimeFn::Disposal, Vec::new(), handlers);
     }
 
     /// Gives up what a trap or a rerun left, and ends the signal handlers
-    /// since the mark in their turn (`RuntimeFn::Unwound`).
+    /// since the mark in their turn (`RuntimeFn::Unwound`). A trap in a
+    /// signal handler that runs meanwhile takes the place of the one that
+    /// landed.
     pub(super) fn unwound(&mut self, mark: VReg) {
-        self.dispose_by(RuntimeFn::Unwound, vec![mark]);
+        let next = self.new_block();
+        let handlers = vec![(HandlerKind::Trap, next)];
+        self.dispose_by(next, RuntimeFn::Unwound, vec![mark], handlers);
     }
 
-    /// Asks the runtime for dispose code and runs it, until there is none.
+    /// From the block `next` on, asks the runtime for dispose code, or code
+    /// that delivers a signal, and runs it, until there is none.
     /// A trap in a dispose handler ends only that one (Specification §13.3).
     /// Its dispose code makes a signal of it; what that cannot take, because
     /// the stack had no room for it or the handler of the signal trapped,
     /// ends here. So no trap leaves a drop, only a cancellation that waited
     /// for a dispose handler (§10.4), which the runtime raises, and a rerun.
-    fn dispose_by(&mut self, func: RuntimeFn, args: Vec<VReg>) {
-        let (next, run, done) = (self.new_block(), self.new_block(), self.new_block());
+    fn dispose_by(
+        &mut self,
+        next: LirBlockId,
+        func: RuntimeFn,
+        args: Vec<VReg>,
+        mut handlers: Vec<(HandlerKind, LirBlockId)>,
+    ) {
+        let (run, done) = (self.new_block(), self.new_block());
         self.end(Term::Jump(next), Some(next));
         let [ptr, code] = self.runtime2(func, args)[..] else {
             unreachable!("two words");
         };
         let zero = self.constant(0);
-        let none = self.cmp(Cond::Eq, ptr, zero);
+        let none = self.cmp(Cond::Eq, code, zero);
         self.end(
             Term::Branch {
                 cond: none,
@@ -486,7 +504,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             },
             Some(run),
         );
-        let handlers = vec![(HandlerKind::Dispose, next)];
+        handlers.push((HandlerKind::Dispose, next));
         self.call_value(code, vec![ptr], Vec::new(), handlers);
         self.end(Term::Jump(next), Some(done));
     }

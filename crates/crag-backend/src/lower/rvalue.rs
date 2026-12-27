@@ -186,16 +186,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 // runtime gives generated code when the count reaches zero.
                 if let Some(code) = dispose {
                     let at = b.dispose.ok_or("records of this type")?;
-                    if !self.calls.contains(code) {
-                        self.calls.push(*code);
-                    }
-                    let addr = self.reg();
-                    self.push(Inst::FuncAddr {
-                        dst: addr,
-                        func: self.slot(*code),
-                        params: 1,
-                        returns: 0,
-                    });
+                    let addr = self.handler_code(*code);
                     self.push(Inst::Store {
                         src: addr,
                         addr: ptr,
@@ -402,25 +393,25 @@ impl<'a, 'db> Lower<'a, 'db> {
         ptr
     }
 
-    /// What the delivery of a signal of type `ty` needs to know of it, in
-    /// static data (see `crag_abi::RuntimeFn::SignalEmit`): its type index,
-    /// whether its box's header has the index instead, and the shapes that
-    /// its automatic `Show` needs.
-    pub(super) fn signal_info(&mut self, ty: Ty<'db>, boxed: bool) -> VReg {
-        let (shapes, root) = crate::shape::shapes(self.db, self.program, ty);
-        let shapes = shapes.encode();
-        let mut bytes = Vec::new();
-        bytes.extend((self.index(ty) as u64).to_le_bytes());
-        bytes.extend(u64::from(boxed).to_le_bytes());
-        bytes.extend((shapes.len() as u32).to_le_bytes());
-        bytes.extend(root.to_le_bytes());
-        bytes.extend(shapes);
-        self.static_data(bytes)
+    /// The address of code that the runtime gives out: dispose code, or that
+    /// which delivers a signal. It takes one word and gives nothing.
+    fn handler_code(&mut self, code: InstanceKey<'db>) -> VReg {
+        if !self.calls.contains(&code) {
+            self.calls.push(code);
+        }
+        let dst = self.reg();
+        self.push(Inst::FuncAddr {
+            dst,
+            func: self.slot(code),
+            params: 1,
+            returns: 0,
+        });
+        dst
     }
 
-    /// Emits a signal, `Intrinsic::SignalEmit` with its operand, or delivers
-    /// those that an outcome made deliverable, `Intrinsic::SignalDrain`
-    /// (§11.3). A trap in a signal handler, or a rerun, goes on to the
+    /// Emits a signal, `Intrinsic::SignalEmit` with its operand, runs the
+    /// handler of one, `Intrinsic::SignalRun`, or does what waited for the
+    /// end of a block, `Intrinsic::SignalDrain` (§11.3). A trap in a signal handler, or a rerun, goes on to the
     /// `handlers`, as does the trap of a lazy value, `Intrinsic::LazyTrap`.
     pub(super) fn deliver(
         &mut self,
@@ -429,7 +420,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         handlers: Vec<(HandlerKind, LirBlockId)>,
     ) -> Result<(), Unsupported> {
         match (op, args) {
-            (Intrinsic::SignalEmit { qualifier }, [signal]) => {
+            (Intrinsic::SignalEmit { .. } | Intrinsic::SignalRun, [signal]) => {
                 let signal_ty = self.operand_ty(signal, self.mir.result);
                 let signal_layout = layout(self.db, self.program, signal_ty);
                 let boxed = match signal_layout {
@@ -438,61 +429,30 @@ impl<'a, 'db> Lower<'a, 'db> {
                     _ => return Err("signals of this type"),
                 };
                 let words = self.operand(signal, signal_ty)?;
-                // The frame holds the box while the handler runs.
-                if boxed && !self.tracked.contains(&words[0]) {
-                    self.tracked.push(words[0]);
-                }
-                let info = self.signal_info(signal_ty, boxed);
+                let [w0, w1] = self.pad(words);
+                let Intrinsic::SignalEmit { qualifier, deliver } = op else {
+                    self.run_handler(w0, signal_ty, boxed, handlers);
+                    return Ok(());
+                };
                 let list = self.cell_list(signal_ty)?;
-                let [w0, w1] = self.pad(words.clone());
+                let code = self.handler_code(deliver);
                 let qualifier = self.constant(i64::from(qualifier));
-                let held = self.runtime(RuntimeFn::SignalEmit, vec![qualifier, list, w0, w1, info]);
-                let (deliver, done) = (self.new_block(), self.new_block());
+                let now = self.runtime(RuntimeFn::SignalEmit, vec![qualifier, list, w0, w1, code]);
+                let (run, done) = (self.new_block(), self.new_block());
                 self.end(
                     Term::Branch {
-                        cond: held,
-                        then: deliver,
+                        cond: now,
+                        then: run,
                         otherwise: done,
                     },
-                    Some(deliver),
+                    Some(run),
                 );
-                // Where the call is left, it gives up the signal first.
-                let left: Vec<_> = handlers.iter().map(|_| self.new_block()).collect();
-                let kinds = handlers.iter().zip(&left);
-                let own = kinds.map(|(&(kind, _), &at)| (kind, at)).collect();
-                self.run_handler(w0, info, own);
-                self.count_words(signal_layout, signal_ty, &words, Self::release)?;
-                self.end(Term::Jump(done), None);
-                for (at, (_, handler)) in left.into_iter().zip(handlers) {
-                    self.current = (at.0 as usize, Vec::new());
-                    self.count_words(signal_layout, signal_ty, &words, Self::leave)?;
-                    self.end(Term::Jump(handler), None);
-                }
-                self.current = (done.0 as usize, Vec::new());
+                self.call_value(code, vec![w0], Vec::new(), handlers);
+                self.end(Term::Jump(done), Some(done));
                 Ok(())
             }
             (Intrinsic::SignalDrain, []) => {
-                let (head, take, done) = (self.new_block(), self.new_block(), self.new_block());
-                self.end(Term::Jump(head), Some(head));
-                // First what the block dropped (§9.5), up to the next signal of
-                // an inner block that failed meanwhile.
-                self.dispose();
-                let out = self.scratch();
-                let list = self.runtime(RuntimeFn::SignalNext, vec![out]);
-                let none = self.constant(SIGNAL_NONE as i64);
-                let more = self.cmp(Cond::Ne, list, none);
-                self.end(
-                    Term::Branch {
-                        cond: more,
-                        then: take,
-                        otherwise: done,
-                    },
-                    Some(take),
-                );
-                let w0 = self.load(out, 0);
-                let info = self.load(out, 16);
-                self.run_handler(w0, info, handlers);
-                self.end(Term::Jump(head), Some(done));
+                self.drain(handlers);
                 Ok(())
             }
             (Intrinsic::LazyTrap, []) => {
@@ -531,42 +491,29 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
     }
 
-    /// Runs the handler of a signal, whose first word is `w0`, or the root's
-    /// (§11.3). The handler gets a reference of its own, and one to its
-    /// environment, which its code releases as any function value's does;
+    /// Runs the handler of a signal of type `ty`, whose first word is `w0`, or
+    /// the root's (§11.3). The handler gets a reference of its own, and one to
+    /// its environment, which its code releases as any function value's does;
     /// the caller keeps the signal's, and the block or the task that has the
-    /// handler keeps the environment's. The handler runs where the signal is
-    /// emitted, so a trap in it goes on from there; the runtime then ends
-    /// what `SignalLeave` ends here.
-    fn run_handler(&mut self, w0: VReg, info: VReg, handlers: Vec<(HandlerKind, LirBlockId)>) {
-        let index = self.reg();
-        let (from_box, from_type, found_index) =
-            (self.new_block(), self.new_block(), self.new_block());
-        let boxed = self.load(info, 8);
-        self.end(
-            Term::Branch {
-                cond: boxed,
-                then: from_box,
-                otherwise: from_type,
-            },
-            Some(from_box),
-        );
-        // The box of a record has the type index of the record's type, a
-        // subtype's too, in the lower half of its header's second word.
-        let header = self.load(w0, TYPE_INDEX_OFFSET);
-        let lower = self.constant(0xffff_ffff);
-        let masked = self.bin(LirBin::And, header, lower);
-        self.push(Inst::Move {
-            dst: index,
-            src: masked,
-        });
-        self.end(Term::Jump(found_index), Some(from_type));
-        let static_index = self.load(info, 0);
-        self.push(Inst::Move {
-            dst: index,
-            src: static_index,
-        });
-        self.end(Term::Jump(found_index), Some(found_index));
+    /// handler keeps the environment's. A trap in it goes on from here; the
+    /// runtime then ends what `SignalLeave` ends here.
+    fn run_handler(
+        &mut self,
+        w0: VReg,
+        ty: Ty<'db>,
+        boxed: bool,
+        handlers: Vec<(HandlerKind, LirBlockId)>,
+    ) {
+        let index = match boxed {
+            // The box of a record has the type index of the record's type, a
+            // subtype's too, in the lower half of its header's second word.
+            true => {
+                let header = self.load(w0, TYPE_INDEX_OFFSET);
+                let lower = self.constant(0xffff_ffff);
+                self.bin(LirBin::And, header, lower)
+            }
+            false => self.constant(self.index(ty)),
+        };
         let out = self.scratch();
         let found = self.runtime(RuntimeFn::SignalFind, vec![index, out]);
         let (call, root, done) = (self.new_block(), self.new_block(), self.new_block());
@@ -613,6 +560,13 @@ impl<'a, 'db> Lower<'a, 'db> {
             dsts: Vec::new(),
         });
         self.end(Term::Jump(done), Some(root));
+        // What its automatic `Show` needs (see `RuntimeFn::SignalDefault`).
+        let (shapes, shape) = crate::shape::shapes(self.db, self.program, ty);
+        let shapes = shapes.encode();
+        let mut bytes = Vec::from((shapes.len() as u32).to_le_bytes());
+        bytes.extend(shape.to_le_bytes());
+        bytes.extend(shapes);
+        let info = self.static_data(bytes);
         self.push(Inst::CallRuntime {
             func: RuntimeFn::SignalDefault,
             args: vec![info, w0],

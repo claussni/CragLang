@@ -155,6 +155,10 @@ pub enum Entry {
     /// code took last as a signal, as the dispose code of a type does with
     /// the one that ended its handler (Specification §8.3, §13.3).
     TrapSignal,
+    /// The code that delivers a signal of the type that is its key's type
+    /// argument: called with the signal, it runs the handler (Specification
+    /// §11.3).
+    Deliver,
     /// The part of a module-level `let` with a pattern that its value
     /// binds to the item's name: the whole value, which its code keeps,
     /// matched against the pattern.
@@ -180,6 +184,7 @@ impl Entry {
                 | Entry::Default(_)
                 | Entry::Dispose
                 | Entry::TrapSignal
+                | Entry::Deliver
                 | Entry::Part
                 | Entry::Check
         )

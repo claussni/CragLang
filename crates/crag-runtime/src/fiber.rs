@@ -234,7 +234,8 @@ pub struct Fiber {
     pub(crate) tx: Option<Box<TxLog>>,
     /// What its reads of refs took references of, innermost last (`refs`).
     pub(crate) taken: Vec<crate::refs::Taken>,
-    /// What the `atomic` block or update closure it runs dropped.
+    /// The `atomic` blocks and update closures it runs, with their signals
+    /// and what they dropped.
     pub(crate) dropped: crate::dropped::Dropped,
     /// The `ext` locks it holds, the innermost last, and the one it waits
     /// for (Plan §11.7.9).
@@ -625,13 +626,14 @@ impl Worker {
             let status = (*ctx).status.load(Ordering::Relaxed);
             if status != 0 {
                 // A task that stops borrows no value any more, its block,
-                // if it stopped in one, ends with its signals, it holds no
-                // lock, and others compute the lazy values it computed.
+                // if it stopped in one, failed (Specification §9.5.1), it
+                // holds no lock, and others compute the lazy values it computed.
                 crate::stm::stopped(&mut *fiber, &*ctx, &mut (*worker).heap, &(*worker).types);
                 crate::ext::stopped(&mut *fiber);
                 crate::lazy::stopped(&*ctx, (*fiber).trap.as_ref().map(|t| t.kind));
-                crate::signals::stopped(&mut *fiber, &mut (*worker).heap, &(*worker).types);
-                crate::dropped::closed(&mut *fiber, &mut (*worker).heap, &(*worker).types);
+                let (heap, types) = Worker::heap_and_types(worker);
+                let failed = crate::dropped::Outcome::Fail;
+                crate::dropped::close(&mut *fiber, heap, types, 0, failed);
             } else {
                 // It may go on on another worker.
                 (*fiber).disposals = (*worker).heap.take_disposals();

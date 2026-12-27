@@ -17,24 +17,23 @@
 //! Transactions: `atomic` blocks (Plan §11.7.7, Specification §9.5), by
 //! [TL2](https://doi.org/10.1007/11861201_14).
 //!
-//! Generated code drives a block: `rt_tx_begin`, the block's reads and
-//! writes through `rt_tx_read` and `rt_tx_write`, then `rt_tx_commit`. An
-//! attempt starts by reading the version clock that ref writes tick
-//! (`refs`). Each read checks that its cell is unlocked and not newer than
-//! that, so an attempt only ever sees a consistent state; writes go to the
-//! log. The commit locks the written cells in address order, ticks the
-//! clock, checks the reads again and stores the writes. A read or a commit
-//! that finds a conflict makes generated code leave the block's attempt
-//! and call `rt_tx_retry`, which backs off and starts another.
+//! Generated code drives a block: `rt_tx_begin`, the functions of `refs`,
+//! which read and write through the attempt's log while there is one
+//! ([`running`]), then `rt_tx_commit`. An attempt starts by reading the
+//! version clock that ref writes tick. Each read checks that its cell is
+//! unlocked and not newer than that, so an attempt only ever sees a
+//! consistent state; writes go to the log. The commit locks the written cells
+//! in address order, ticks the clock, checks the reads again and stores the
+//! writes. A read or a commit that finds a conflict makes generated code
+//! leave the block's attempt and start another.
 //!
 //! An inner `atomic` block takes a savepoint; when it ends in an error,
 //! `rt_tx_abort` drops the writes since. A conflict anywhere reruns the
 //! outermost block.
 //!
 //! A discarded attempt is over (`rt_tx_discard`) before the next one starts
-//! (`rt_tx_retry`): in between, generated code runs the dispose handlers of
-//! what it dropped and delivers its `retry` signals. While an attempt runs
-//! none of either does (`dropped`).
+//! (`rt_tx_retry`): in between, generated code delivers its `retry` signals
+//! and runs the dispose handlers of what it dropped (`dropped`).
 //!
 //! After [`ALONE_AFTER`] reruns, a block runs alone: it sets a bit of the
 //! clock, and every other write backs out at its tick until the block is
@@ -72,8 +71,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crag_abi::{HEADER_SIZE, TX_CONFLICT, TX_OK};
 use crag_dur::{CommitBatch, CommitOutcome, HeadMove, StoreError};
 
-use crate::cancel::{leave_counted, stop_if_due};
-use crate::dropped::{self, closed};
+use crate::cancel::leave_counted;
+use crate::dropped::{self, Outcome, close};
 use crate::dur::{DurCell, DurStore};
 use crate::epoch::{pin, retire};
 use crate::fiber::{Fiber, TaskContext, Worker};
@@ -83,8 +82,6 @@ use crate::refs::{
     Cell, Taken, back_off, clock, enter_alone, leave_alone, tick, tick_alone, wait_alone,
 };
 use crate::sentinel::{StopReason, request};
-use crate::signals::signals_of;
-use crate::system::worker_of;
 
 /// The reruns after which a block runs alone.
 pub(crate) const ALONE_AFTER: u32 = 8;
@@ -116,9 +113,9 @@ pub(crate) struct TxLog {
     paused: bool,
     /// The regions that `no_cancel` counted when the outermost block began.
     region: usize,
-    /// How many blocks held signals around the outermost: updates whose
-    /// closures read the lazy value that the block computes.
-    around: u32,
+    /// How many blocks were open around the outermost: updates whose closures
+    /// read the lazy value that the block computes (`dropped`).
+    around: usize,
     /// The state of the random backoff.
     seed: u64,
     /// The durable cells the attempt touched: the head versions read and
@@ -152,8 +149,8 @@ struct Write {
     list: u64,
 }
 
-/// Marks the version of a cell made in an attempt, with a number that no other
-/// attempt has while the cell lives in the bits from [`STAMP_SHIFT`] on, and
+/// Marks the version of a cell made in an attempt, with the attempt's number,
+/// which the next one to have it gets 2^39 attempts later, in the bits from [`STAMP_SHIFT`] on, and
 /// below, above the lock's bit, how many blocks were open (`cancel::regions`
 /// has as many bits for that). The clock never gets there.
 const OWN: u64 = 1 << 62;
@@ -488,18 +485,19 @@ system_stack_fn!(
     /// `rt_tx_begin(ctx) -> depth`: see `crag_abi::RuntimeFn::TxBegin`.
     fn rt_tx_begin(ctx: *const TaskContext) -> u64 {
         // SAFETY: as the caller promises.
-        let (ctx, log, signals) = unsafe { (&*ctx, log_of(&*ctx), signals_of(&*ctx)) };
+        let (ctx, log) = unsafe { (&*ctx, log_of(&*ctx)) };
         // SAFETY: as the caller promises, a worker runs the fiber.
-        dropped::open(unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) });
+        let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
         if log.depth == 0 {
             log.attempts = 0;
-            log.around = signals.blocks() - 1;
+            log.around = fiber.dropped.blocks();
             log.region = ctx.no_cancel.load(Ordering::Relaxed);
             log.start(ctx);
         } else {
             log.savepoints.push((log.writes.len(), log.undo.len()));
             log.set_depth(ctx, log.depth + 1);
         }
+        dropped::open(fiber);
         u64::from(log.depth)
     }
 );
@@ -552,7 +550,7 @@ system_stack_fn!(
     }
 );
 
-framed_fn!(
+system_stack_fn!(
     /// `rt_tx_commit(ctx) -> status`: see `crag_abi::RuntimeFn::TxCommit`.
     ///
     /// # Safety
@@ -565,9 +563,8 @@ framed_fn!(
         if status == TX_OK {
             // SAFETY: as the caller promises, a worker runs the fiber.
             let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
-            fiber.signals.commit(heap, types);
-            closed(fiber, heap, types);
-            stop_if_due(ctx);
+            let around = fiber.dropped.blocks() - 1;
+            close(fiber, heap, types, around, Outcome::Commit);
         }
         status
     }
@@ -1043,7 +1040,7 @@ pub(crate) unsafe fn unwind(ctx: *const TaskContext, depth: u64) {
     }
 }
 
-framed_fn!(
+system_stack_fn!(
     /// `rt_tx_abort(ctx)`: see `crag_abi::RuntimeFn::TxAbort`.
     ///
     /// # Safety
@@ -1051,12 +1048,7 @@ framed_fn!(
     /// The caller is in a block.
     fn rt_tx_abort(ctx: *const TaskContext) {
         // SAFETY: as the caller promises.
-        unsafe {
-            abort(ctx);
-            let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
-            dropped::failed(fiber, worker_of(ctx).0);
-            stop_if_due(&*ctx);
-        }
+        unsafe { abort(ctx) };
     }
 );
 
@@ -1081,11 +1073,11 @@ unsafe fn abort(ctx: *const TaskContext) {
     }
     // SAFETY: as the caller promises, a worker runs the fiber.
     let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
-    fiber.signals.fail(heap, types);
-    closed(fiber, heap, types);
+    let around = fiber.dropped.blocks() - 1;
+    close(fiber, heap, types, around, Outcome::Fail);
 }
 
-framed_fn!(
+system_stack_fn!(
     /// `rt_tx_discard(ctx)`: see `crag_abi::RuntimeFn::TxDiscard`.
     ///
     /// # Safety
@@ -1093,10 +1085,7 @@ framed_fn!(
     /// The caller is in a block.
     fn rt_tx_discard(ctx: *const TaskContext) {
         // SAFETY: as the caller promises.
-        unsafe {
-            discard(&*ctx);
-            stop_if_due(&*ctx);
-        }
+        unsafe { discard(&*ctx) };
     }
 );
 
@@ -1104,7 +1093,7 @@ framed_fn!(
 ///
 /// # Safety
 ///
-/// Called by the body of a `framed_fn!` for the fiber of `ctx`, which is in a
+/// Called by the body of a runtime function for the fiber of `ctx`, which is in a
 /// block.
 unsafe fn discard(ctx: &TaskContext) {
     // SAFETY: as the caller promises.
@@ -1113,11 +1102,10 @@ unsafe fn discard(ctx: &TaskContext) {
     log.attempts += 1;
     // SAFETY: as the caller promises, a worker runs the fiber.
     let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
-    fiber.signals.conflict(log.around, heap, types);
-    closed(fiber, heap, types);
+    close(fiber, heap, types, log.around, Outcome::Discard);
 }
 
-framed_fn!(
+system_stack_fn!(
     /// `rt_tx_retry(ctx)`: see `crag_abi::RuntimeFn::TxRetry`.
     fn rt_tx_retry(ctx: *const TaskContext) {
         // SAFETY: as the caller promises.
@@ -1142,6 +1130,10 @@ framed_fn!(
         log.start(ctx);
     }
 );
+
+#[cfg(all(test, loom))]
+#[path = "../tests/loom/stm.rs"]
+mod loom_taken;
 
 /// Loom model (Plan §11.7.13): two transfers between two cells commit or
 /// conflict, and a third transaction that reads both sees their total.

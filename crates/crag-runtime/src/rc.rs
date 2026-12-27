@@ -41,9 +41,9 @@ use crag_abi::{
 };
 
 use crate::die;
+use crate::dropped::Signal;
 use crate::fiber::TaskContext;
 use crate::heap::Heap;
-use crate::signals::signals_of;
 use crate::system::worker_of;
 use crate::{list, map};
 
@@ -435,7 +435,12 @@ pub(crate) unsafe fn waiting(ctx: &TaskContext, heap: &Heap) -> u64 {
     match heap.disposals() {
         0 => 0,
         // SAFETY: as the caller promises.
-        _ if unsafe { signals_of(ctx) }.in_block() => 0,
+        _ if unsafe { &*ctx.fiber.load(Ordering::Relaxed) }
+            .dropped
+            .in_block() =>
+        {
+            0
+        }
         n => n as u64,
     }
 }
@@ -443,8 +448,8 @@ pub(crate) unsafe fn waiting(ctx: &TaskContext, heap: &Heap) -> u64 {
 /// Two words of a runtime function's result, in its two result registers.
 #[repr(C)]
 pub struct Disposal {
-    ptr: *mut u8,
-    code: u64,
+    pub(crate) ptr: *mut u8,
+    pub(crate) code: u64,
 }
 
 impl Disposal {
@@ -453,9 +458,17 @@ impl Disposal {
         code: 0,
     };
 
-    /// Whether no box waits.
+    /// The delivery of a signal, whose code takes the reference.
+    pub(crate) fn signal(signal: Signal) -> Disposal {
+        Disposal {
+            ptr: signal.words[0] as *mut u8,
+            code: signal.code,
+        }
+    }
+
+    /// Whether no handler is to run.
     pub(crate) fn is_none(&self) -> bool {
-        self.ptr.is_null()
+        self.code == 0
     }
 }
 

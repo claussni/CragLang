@@ -371,27 +371,29 @@ unsafe extern "C" fn trap_entry(
             true => &[HandlerKind::Dispose, HandlerKind::Trap],
             false => &[],
         };
-        match unwind(worker, fiber, ret, fp, kinds, Some(&mut stack)) {
-            // A dispose handler that a trap ends does not stop the code
-            // that gives up what an earlier trap left (Specification
-            // §13.3).
-            Some((HandlerKind::Dispose, landing)) => {
-                // What the frame that asked for the handler computes goes on.
-                crate::lazy::left(&*ctx, called_at(fiber, landing.sp) + 1, Some(trap_kind));
-                crate::teardown::trapped(&trap(stack), "a dispose handler");
+        if let Some((by, landing)) = unwind(worker, fiber, ret, fp, kinds, Some(&mut stack)) {
+            let depth = called_at(fiber, landing.sp);
+            // A handler that the frame there asked for runs no more, that
+            // of a signal or of a box.
+            if (*fiber).disposing.last().is_some_and(|d| d.depth >= depth) {
                 crate::dispose::ended(fiber);
-                land(landing.sp, landing.fp, landing.pc)
+                crate::dispose::over(&mut *fiber, Worker::heap_and_types(worker).0, depth);
             }
-            Some((_, landing)) => {
-                crate::lazy::left(&*ctx, called_at(fiber, landing.sp), Some(trap_kind));
+            // A dispose handler that a trap ends does not stop the code
+            // that dropped the box (Specification §13.3), nor what that
+            // computes.
+            if by == HandlerKind::Dispose {
+                crate::lazy::left(&*ctx, depth + 1, Some(trap_kind));
+                crate::teardown::trapped(&trap(stack), "a dispose handler");
+            } else {
+                crate::lazy::left(&*ctx, depth, Some(trap_kind));
                 // The handler's frame and those below it stay.
                 (*fiber).caught_stack = stack;
                 (*ctx).caught_ret.store(at, Ordering::Relaxed);
                 (*ctx).caught_kind.store(kind, Ordering::Relaxed);
                 (*ctx).caught_position.store(position, Ordering::Relaxed);
-                land(landing.sp, landing.fp, landing.pc)
             }
-            None => {}
+            land(landing.sp, landing.fp, landing.pc)
         }
         // The fiber takes the trap, so nothing on this stack owns anything
         // when `leave` abandons it.
@@ -437,7 +439,13 @@ unsafe fn unwind(
         loop {
             let at = ret.read();
             let sp = ret as usize + 8;
+            // A trap in the handler of a signal that this frame asked for is
+            // the frame's own, unlike one in a dispose handler.
+            let signal = gather.fiber.disposing.last().is_some_and(|d| d.signal);
             for &kind in kinds {
+                if signal && kind == HandlerKind::Dispose {
+                    continue;
+                }
                 if let Some((pc, offset)) = code.handler(at, kind) {
                     gather.land(sp, fp);
                     let sp = fp - offset as usize;

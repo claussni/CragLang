@@ -28,7 +28,7 @@
 //!
 //! Inside a region where cancellation waits, the stack checks and waits go
 //! on; leaving the last region traps. `atomic` blocks and update closures are
-//! such regions while their signals are held (`Signals::in_block`), so
+//! such regions while they are open (`Dropped::in_block`), so
 //! nothing needs to be counted for them; `no_cancel` counts the others.
 //! Whether a task is in a region is for its own fiber to know ([`held_back`]),
 //! so a wait records it for the threads that may cancel the task meanwhile. A
@@ -132,7 +132,7 @@ pub(crate) fn cancelled(ctx: &TaskContext) -> bool {
 fn held_back(ctx: &TaskContext) -> bool {
     // SAFETY: as promised, a worker runs the fiber.
     let fiber = unsafe { &*ctx.fiber.load(Ordering::Relaxed) };
-    disposes(ctx) || fiber.signals.in_block() || crate::ext::in_closure(fiber)
+    disposes(ctx) || fiber.dropped.in_block() || crate::ext::in_closure(fiber)
 }
 
 /// Whether the task is in a dispose handler.
@@ -269,7 +269,7 @@ const REGION_BITS: u32 = 21;
 pub(crate) fn regions(fiber: &Fiber) -> u64 {
     let counts = [
         crate::stm::blocks(fiber),
-        u64::from(fiber.signals.blocks()),
+        fiber.dropped.blocks() as u64,
         fiber.ctx.no_cancel.load(Ordering::Relaxed) as u64,
     ];
     counts.iter().fold(0, |word, &count| {
@@ -292,7 +292,7 @@ pub(crate) unsafe fn leave_regions(ctx: *const TaskContext, mark: u64) {
     // SAFETY: as the caller promises. No reference to the fiber lives on.
     unsafe {
         crate::stm::unwind(ctx, count(2));
-        crate::refs::unwind(&*ctx, count(1) as u32);
+        crate::refs::unwind(&*ctx, count(1) as usize);
         leave_counted(
             &mut *(*ctx).fiber.load(Ordering::Relaxed),
             count(0) as usize,

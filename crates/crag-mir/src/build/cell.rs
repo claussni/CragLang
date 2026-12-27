@@ -390,8 +390,17 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.assign(unit, Rvalue::Intrinsic(Intrinsic::SignalReset, ops));
     }
 
-    /// Runs the dispose handlers of what a block dropped, if it was the
-    /// outermost, and delivers the signals its outcome made deliverable.
+    /// Emits a signal of type `ty`.
+    pub(super) fn emit(&mut self, qualifier: u8, signal: Operand<'db>, ty: Ty<'db>) {
+        let db = self.db;
+        // Its code is the same wherever it is emitted.
+        let owner = prelude_item(db, self.program, "Signal").map_or(self.owner, Owner::Item);
+        let deliver = InstanceKey::new(db, owner, vec![ty], Vec::new(), Vec::new(), Entry::Deliver);
+        self.deliver(Intrinsic::SignalEmit { qualifier, deliver }, vec![signal]);
+    }
+
+    /// Delivers the signals of a block and runs the dispose handlers of what
+    /// it dropped, if it was the outermost.
     fn drain_signals(&mut self) {
         self.deliver(Intrinsic::SignalDrain, Vec::new());
     }

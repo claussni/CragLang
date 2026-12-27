@@ -2196,4 +2196,43 @@ Format:
   (rejected: every query in between, such as `result_type`, would have to
   join, and the outcome would depend on where the cycle is entered); 8:
   dropping errors by their place, as before.
+
+## 2026-12-27: One list for what waits for the end of a block (step 1 of `resource-declaration`, round nine)
+- Context: rulings 53 to 55; §8.3.1, §9.3, §9.5, §9.5.1, §10.4, §11.2, §11.3,
+  §13.3; Plan §11.7.10. Signals and drops of a block were kept in two places and
+  asked for by two loops, which only the code after a block ran.
+- Decision:
+  1. An `emit` in a block is a step of `dropped`, like a drop and the end of a
+     signal handler, with its qualifier. Each open block knows where its steps
+     begin. Its end keeps, settles or gives up its signals in place, so an
+     inner commit has nothing to do.
+  2. A signal comes with the address of code that delivers it, one per signal
+     type (`Entry::Deliver`), as a box comes with that of its dispose code. So
+     `rt_disposal` and `rt_unwound` give out both in the same way, and
+     `dispose::next` is the one place that works the list off: after a block,
+     where a trap lands, and for a fiber that stopped. An `emit` outside a block
+     calls the same code. Protocol version 43.
+  3. The functions that end a block no longer stop a cancelled task. The next
+     call that finds nothing left to do does.
+  4. A signal's handler lets a trap out to the trap handlers around the code
+     that asked. Where a trap has landed, that is the same landing: the new trap
+     takes the place of the one that landed. In a task whose code has stopped,
+     it takes the place of the trap that stopped it.
+  5. An `update` closure in an `atomic` block opens a block for its signals.
+- Open, not settled by the text; what is built is:
+  - `emit fail` in an inner block that commits while the outer one aborts is
+    delivered, with the outer block's.
+  - `emit fail` of an inner block that failed in a discarded attempt is
+    delivered.
+  - The block's later signals are delivered, and its dispose handlers run, after
+    the handler of an earlier signal trapped, before the trap handler goes on.
+  - A trap handler of a cancelled task does not run when the handler of one of
+    the block's signals traps: the rest of the list is worked off, then the task
+    stops.
+  - A waiting cancellation stops a discarded attempt before its rerun, once the
+    attempt's `retry` signals and dispose handlers are through.
+- Alternatives: a second loop for signals at a trap's landing (rejected: the
+  worker, which ends a stopped fiber, has no such loop); the runtime calling a
+  signal's handler through a stub (rejected: it needs a second kind of entry
+  stub in every image).
 - By: implementer, 2026-12-27

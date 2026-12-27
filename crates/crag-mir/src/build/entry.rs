@@ -793,8 +793,26 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 reuse: None,
             };
             let value = b.assign(signal, record);
-            let qualifier = qualifier::PLAIN;
-            b.deliver(Intrinsic::SignalEmit { qualifier }, vec![value]);
+            b.emit(qualifier::PLAIN, value, signal);
+            b.terminate(Terminator::Return(b.unit()));
+        }))
+    }
+
+    /// Runs the handler of a signal, which this code is called with, or the
+    /// root's (§11.3).
+    pub(super) fn deliver_entry(&mut self) -> Option<Start<'a, 'db>> {
+        let &[ty] = self.instance.args(self.db).as_slice() else {
+            return None;
+        };
+        let signal = self.temp(ty);
+        // The code is called with one word. A signal without fields has none
+        // and leaves it to this.
+        if !counted(self.db, self.program, ty) {
+            self.temp(self.int());
+        }
+        self.params = self.locals.len();
+        Some(Box::new(move |b| {
+            b.deliver(Intrinsic::SignalRun, vec![Operand::Local(signal)]);
             b.terminate(Terminator::Return(b.unit()));
         }))
     }

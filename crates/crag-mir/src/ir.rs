@@ -589,11 +589,15 @@ pub enum Intrinsic<'db> {
     },
     /// Emits the signal (§11.2), with the qualifier of
     /// `crag_abi::SIGNAL_PLAIN` to `SIGNAL_RETRY`: held in a block, else
-    /// delivered at once.
+    /// delivered at once, by the code `deliver`.
     SignalEmit {
         qualifier: u8,
+        deliver: InstanceKey<'db>,
     },
-    /// Delivers the signals an outcome of a block made deliverable.
+    /// Runs the handler of the signal (§11.3), in the code that delivers it.
+    SignalRun,
+    /// Delivers the signals that the end of a block let go, and runs the
+    /// dispose handlers of what it dropped.
     SignalDrain,
     /// The mark of a block's handlers, an `Int`.
     SignalMark,
@@ -676,6 +680,7 @@ impl Intrinsic<'_> {
             | Intrinsic::ScopeResult
             | Intrinsic::ScopeCancel
             | Intrinsic::ScopeEnd
+            | Intrinsic::SignalRun
             | Intrinsic::SignalDrain
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
@@ -891,6 +896,7 @@ impl Intrinsic<'_> {
             | Intrinsic::ValueOp { .. }
             | Intrinsic::ValueShow { .. }
             | Intrinsic::SignalEmit { .. }
+            | Intrinsic::SignalRun
             | Intrinsic::SignalDrain
             | Intrinsic::SignalMark
             | Intrinsic::SignalOn
@@ -1050,9 +1056,9 @@ pub enum Terminator<'db> {
         inlined: BlockId,
         fallback: BlockId,
     },
-    /// Emits a signal or delivers those an outcome made deliverable:
-    /// `Intrinsic::SignalEmit` or `SignalDrain` with its operands. A signal
-    /// handler may run, so it has the handlers of a call. So has
+    /// Emits a signal or delivers one, or those of a block that is over:
+    /// `Intrinsic::SignalEmit`, `SignalRun` or `SignalDrain` with its
+    /// operands. A signal handler may run, so it has the handlers of a call. So has
     /// `Intrinsic::LazyTrap`, which does not go on.
     Deliver {
         op: Intrinsic<'db>,
@@ -1304,8 +1310,12 @@ impl<'db> MirBody<'db> {
                     out.push(*code);
                 }
             }
-            if let Terminator::Call { func, .. } | Terminator::TailCall { func, .. } =
-                &block.terminator
+            if let Terminator::Call { func, .. }
+            | Terminator::TailCall { func, .. }
+            | Terminator::Deliver {
+                op: Intrinsic::SignalEmit { deliver: func, .. },
+                ..
+            } = &block.terminator
             {
                 out.push(*func);
             }
@@ -1633,6 +1643,7 @@ fn func_name<'db>(db: &'db dyn Db, func: InstanceKey<'db>) -> String {
         Entry::Default(e) => format!("{owner}#default{}", e.index()),
         Entry::Dispose => format!("{owner}#dispose"),
         Entry::TrapSignal => format!("{owner}#emit"),
+        Entry::Deliver => format!("{owner}#deliver"),
         Entry::Part => format!("{owner}#part"),
         Entry::Check => format!("{owner}#check"),
         Entry::Adapter => format!("{owner}#adapter"),

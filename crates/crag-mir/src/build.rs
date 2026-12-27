@@ -75,7 +75,7 @@ pub fn build<'db>(
 ) -> Option<MirBody<'db>> {
     let (owner, entry) = (*instance.owner(db), *instance.entry(db));
     if let Owner::Item(item) = owner
-        && entry != Entry::Adapter
+        && !matches!(entry, Entry::Adapter | Entry::Deliver)
     {
         let params = match *item.kind(db) {
             ItemKind::Function => signature(db, program, item).type_params,
@@ -113,6 +113,7 @@ pub fn build<'db>(
         Entry::Default(expr) => b.default_entry(expr),
         Entry::Dispose => b.dispose_entry(),
         Entry::TrapSignal => b.trap_signal_entry(),
+        Entry::Deliver => b.deliver_entry(),
         Entry::Part => b.part_entry(),
         Entry::Check => b.check_entry(),
         Entry::Adapter => b.adapter_entry(),
@@ -451,9 +452,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         types: &'a InferenceResult<'db>,
     ) -> Self {
         let owner = *instance.owner(db);
-        // An adapter's type arguments are its types, concrete already.
+        // Those of an adapter and of a signal's delivery are types, concrete
+        // already.
         let generic = match owner {
-            _ if *instance.entry(db) == Entry::Adapter => None,
+            _ if matches!(instance.entry(db), Entry::Adapter | Entry::Deliver) => None,
             Owner::Item(item) if !instance.args(db).is_empty() => {
                 Some((item, instance.args(db).clone()))
             }

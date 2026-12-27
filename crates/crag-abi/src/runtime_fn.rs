@@ -150,10 +150,18 @@ table! {
         /// takes the reference. The runtime clears the box's word of the code
         /// first, so the next time its count reaches zero it is freed.
         ///
-        /// A trap in the handler ends only that (Specification §13.3): the
+        /// After a block it gives out in the same way, in the order in which
+        /// they came in the block, the signals of the block with the code that
+        /// delivers them (`SignalEmit`), and the boxes dropped there
+        /// (Specification §11.2). So generated code also asks after
+        /// `TxCommit`, `TxAbort`, `TxDiscard`, `RefCommit` and `RefDone`. In a
+        /// block it gives none.
+        ///
+        /// A trap in the handler of a box ends only that (Specification §13.3): the
         /// call of its code has a handler of kind `Dispose`, which goes on
-        /// asking. Once the last is through, a cancellation that waited for
-        /// them takes effect (§10.4): the function then traps instead of
+        /// asking. One in a signal's goes on as from any call. Once the last is
+        /// through, a cancellation that waited for them or for the block takes
+        /// effect (§10.4): the function then traps instead of
         /// returning, and the stack map of the call lists what is given up.
         ///
         /// The queue is the task's. Until the same code calls again, or a trap
@@ -372,15 +380,13 @@ table! {
         /// committed value's references go to the cell; one identical to the
         /// value read is not written and its references are given up
         /// (Specification §9.3), and so are those of a value that conflicted.
-        /// Unpins the task. A cancellation that waited for the update takes
-        /// effect here, also before a rerun.
+        /// Unpins the task.
         RefCommit = 42 => "rt_ref_commit",
 
         /// `rt_ref_done(ctx)`.
         ///
         /// Ends a read that writes nothing, as `use` or an update whose closure
-        /// gave an error: unpins the task. A cancellation that waited takes
-        /// effect here.
+        /// gave an error: unpins the task.
         RefDone = 43 => "rt_ref_done",
 
         /// `rt_ref_swap(ctx, cell, list, w0, w1) -> (w0, w1)`.
@@ -397,7 +403,7 @@ table! {
         /// for the outermost. The transaction is a region where cancellation
         /// waits. The task may suspend in it to read a lazy value that another
         /// computes. No dispose or signal handler runs in it (Specification
-        /// §9.5): `Disposal` and `SignalNext` give none before its end.
+        /// §9.5): `Disposal` gives none before its end.
         ///
         /// A ref cell made in the block is the attempt's own, as its version
         /// says ([`REF_VERSION_OFFSET`]), and the log leaves it out.
@@ -423,15 +429,13 @@ table! {
         ///
         /// Closes the block: an inner one keeps its writes for the outermost,
         /// which writes them all at once, [`TX_OK`], or [`TX_CONFLICT`] and it
-        /// must rerun. A cancellation that waited for the transaction takes
-        /// effect here once it has written.
+        /// must rerun.
         TxCommit = 48 => "rt_tx_commit",
 
         /// `rt_tx_abort(ctx)`.
         ///
         /// Closes a block whose value is an error: its writes are dropped, and
-        /// those of the blocks around it stay (Specification §9.5.1). A
-        /// cancellation that waited for the transaction takes effect here.
+        /// those of the blocks around it stay (Specification §9.5.1).
         TxAbort = 49 => "rt_tx_abort",
 
         /// `rt_tx_retry(ctx)`.
@@ -480,29 +484,26 @@ table! {
         /// or waits for any more (§10.1).
         ExtFree = 55 => "rt_ext_free",
 
-        /// `rt_signal_emit(ctx, qualifier, list, w0, w1, info) -> status`.
+        /// `rt_signal_emit(ctx, qualifier, list, w0, w1, code) -> status`.
         ///
         /// Emits a signal (Specification §11.2), laid out as the elements of
         /// the list type with index `list`. `qualifier` is one of
         /// [`SIGNAL_PLAIN`], [`SIGNAL_OK`], [`SIGNAL_FAIL`] and
         /// [`SIGNAL_RETRY`]. In an `atomic` block or an update closure the
-        /// signal is held, with its references, until the block's outcome
-        /// decides whether it is delivered (Implementation Plan §11.7.10):
-        /// [`SIGNAL_HELD`]. Elsewhere generated code delivers it itself, and
-        /// keeps its references: [`SIGNAL_DELIVER`]. `info` points at what
-        /// generated code knows of the signal's type, in its static data:
-        /// the type index, 1 if the value is a box whose header has the
-        /// index, and the type's shapes: the length of `Shapes::encode` and
-        /// the root shape's index, four bytes each, and the bytes.
+        /// runtime keeps the signal, with its references, until the end of
+        /// the outermost, when `Disposal` or `Unwound` gives it out if it is
+        /// to be delivered (Implementation Plan §11.7.10): [`SIGNAL_HELD`].
+        /// Elsewhere generated code delivers it itself: [`SIGNAL_DELIVER`].
+        /// `code` is the code that delivers it, which takes the first word,
+        /// zero for a signal of no words, with its reference.
         SignalEmit = 56 => "rt_signal_emit",
 
         /// `rt_signal_next(ctx, out) -> list`.
         ///
-        /// Takes the next signal an outcome made deliverable: its list type,
-        /// with its two words and its `info` at `out`, or [`SIGNAL_NONE`].
-        /// The signal is borrowed until the next call, which gives it up.
-        /// Generated code calls it after `TxCommit`, `TxAbort`, `TxDiscard`,
-        /// `RefCommit` and `RefDone` until there is none, and delivers each.
+        /// Takes the next signal that `Disposal` would give out, and gives it
+        /// up: its list type, with its two words at `out`, or
+        /// [`SIGNAL_NONE`]. For code of the runtime's tests, which has no
+        /// handlers.
         SignalNext = 57 => "rt_signal_next",
 
         /// `rt_lazy_new(ctx, list) -> lazy`.
@@ -639,7 +640,9 @@ table! {
         ///
         /// The root's handler of a signal no handler takes: writes it to
         /// standard error as its automatic `Show` does (Specification §11.3).
-        /// `info` is that of `SignalEmit`, and `w0` the signal's first word.
+        /// `info` points at static data: the length of `Shapes::encode` of the
+        /// signal's type and the root shape's index, four bytes each, and the
+        /// bytes. `w0` is the signal's first word.
         SignalDefault = 76 => "rt_signal_default",
 
         /// `rt_step(ctx, cell, words, count, fp, inlined)`.
@@ -955,13 +958,14 @@ table! {
         /// Gives up what a trap or a rerun left, the innermost first: what the
         /// frames above held, then what the calling frame handed over with
         /// `Leave`, ending the signal handlers past `mark` in their turn. When
-        /// a dispose handler comes due it returns the handler's box and code as
-        /// `Disposal` does, and two zeros once all is done. Generated code
+        /// a dispose handler or a signal comes due it returns the code and what
+        /// it takes as `Disposal` does, and two zeros once all is done. Generated code
         /// calls it in a loop where a trap or a rerun lands, before it pops the
         /// side stack. As with `Disposal`, a trap in one dispose handler
         /// neither stops the others nor replaces the trap that is handled
         /// (Specification §13.3), and a cancellation that waited for them takes
-        /// effect at the end.
+        /// effect at the end. One in a signal's handler replaces it, and the
+        /// call goes on asking then too.
         Unwound = 119 => "rt_unwound",
 
         /// `rt_outlive(ctx, ptr)`.
@@ -981,10 +985,8 @@ table! {
         /// `rt_tx_discard(ctx)`.
         ///
         /// After a conflict, ends the attempt of the outermost block, which
-        /// has written nothing. Generated code then runs the dispose handlers of
-        /// what it dropped (Specification §9.5) and delivers its `retry`
-        /// signals, before `TxRetry` starts the next one. A cancellation that
-        /// waited for the attempt takes effect here.
+        /// has written nothing. Generated code then asks for what waited for its
+        /// end (`Disposal`), before `TxRetry` starts the next one.
         TxDiscard = 122 => "rt_tx_discard",
 
         /// `rt_ref_take(ctx, cell, list, out) -> version`.

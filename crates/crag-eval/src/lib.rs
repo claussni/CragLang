@@ -262,6 +262,7 @@ impl<'db> Evaluation<'db> {
                 Entry::Default(_) => format!("a default in {name}"),
                 Entry::Dispose => format!("the dispose code of {name}"),
                 Entry::TrapSignal => format!("the code that emits {name}"),
+                Entry::Deliver => "the delivery of a signal".to_string(),
                 Entry::Part => name,
                 Entry::Check => format!("the conditions of {name}"),
             };
