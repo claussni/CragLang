@@ -1708,7 +1708,7 @@ A trap in a branch (§8.3) is not a result. In every combinator, allDone include
 
 In a task group (§10.2.1), a trap in the body or any task likewise cancels everything else in the group and continues to the handlers around it. Deliberate cancellation is never a failure.
 
-A cancelled task never runs on. Cancellation takes effect at every suspension point and at checks the compiler inserts in every call and loop, so a task that only computes stops too. It waits while the task is inside an atomic block or update closure, an `ext` closure, a foreign call, or a dispose handler, and takes effect when that finishes. Code whose changes must happen together already uses `atomic` (§9.5), which cancellation never splits.
+A cancelled task never runs on. Cancellation takes effect at every suspension point and at checks the compiler inserts in every call and loop, so a task that only computes stops too. It waits while the task is inside an atomic block or update closure, an `ext` closure, a foreign call, or a dispose handler, and takes effect when that finishes. After an atomic block or update closure, the signals and dispose handlers that waited for its end run first (§11.2). Code whose changes must happen together already uses `atomic` (§9.5), which cancellation never splits.
 
 Cancellation unwinds the task as a trap does, running dispose handlers and releasing `ext` locks, but it is not a trap and not a failure. The cancelled code never handles its own cancellation: no `on` handler sees it, `emit fail` does not fire, and nothing below the cancelling scope can stop it. The runtime keeps track of the tasks it cancelled, and the combinator or scope that cancels them produces the result: the winner of `first`, `firstDone` or `firstResult`, `TimedOut` from `within`.
 
@@ -1851,7 +1851,7 @@ atomic {
 }
 ```
 
-An unqualified `emit S` is delivered as soon as it is safe: immediately outside transactions, and on commit inside an `atomic` block or update closure, never from a discarded attempt. `ok` and `fail` bind to the innermost block that can succeed or fail, including tasks. Most code needs no qualifier.
+An unqualified `emit S` is delivered as soon as it is safe: immediately outside transactions, and on commit inside an `atomic` block or update closure, never from a discarded attempt. What waits for the end of the outermost block or closure, its signals and its dispose handlers (§9.5), then runs in the order in which it happened inside. `ok` and `fail` bind to the innermost block that can succeed or fail, including tasks. Most code needs no qualifier.
 
 ### 11.3 Signal handlers
 
