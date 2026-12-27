@@ -191,6 +191,11 @@ impl Cell {
         }
     }
 
+    /// The value of a cell that no other task can have.
+    pub(crate) fn words(&self) -> [u64; 2] {
+        self.value.each_ref().map(|w| w.load(Ordering::Relaxed))
+    }
+
     /// Stores a value in the locked cell: the old one.
     pub(crate) fn store(&self, words: [u64; 2]) -> [u64; 2] {
         let old = self.value.each_ref().map(|w| w.load(Ordering::Relaxed));
@@ -213,9 +218,38 @@ impl Cell {
             self.unlock(version);
             return None;
         };
+        Some(self.replace_as(new, words))
+    }
+
+    /// As `replace`, for the task that runs alone, whose writes go on.
+    fn replace_alone(&self, words: [u64; 2]) -> [u64; 2] {
+        self.replace_as(tick_alone(), words)
+    }
+
+    fn replace_as(&self, new: u64, words: [u64; 2]) -> [u64; 2] {
         let old = self.store(words);
         self.unlock(new);
-        Some(old)
+        old
+    }
+}
+
+/// Replaces the value of a cell for the task of `ctx`, which locked it from
+/// `version`, unless another runs alone. This one may, in a dispose handler of
+/// the block that does.
+///
+/// # Safety
+///
+/// Called by the body of a runtime function for the fiber of `ctx`.
+unsafe fn replace(
+    ctx: &TaskContext,
+    cell: &Cell,
+    version: u64,
+    words: [u64; 2],
+) -> Option<[u64; 2]> {
+    // SAFETY: as the caller promises.
+    match crate::stm::runs_alone(unsafe { &*ctx.fiber.load(Ordering::Relaxed) }) {
+        true => Some(cell.replace_alone(words)),
+        false => cell.replace(version, words),
     }
 }
 
@@ -306,7 +340,7 @@ framed_fn!(
         // SAFETY: as the caller promises.
         if let Some(log) = unsafe { running(ctx) } {
             // SAFETY: as the caller promises.
-            if !unsafe { log.write(cell, words, list) } {
+            if !unsafe { log.put((heap, types), cell, words, list) } {
                 // SAFETY: the cell or the log holds a reference besides the
                 // caller's.
                 unsafe {
@@ -348,7 +382,8 @@ framed_fn!(
                     }
                     break crag_abi::REF_CONFLICT;
                 }
-                if let Some(old) = cell.replace(version, words) {
+                // SAFETY: as the caller promises.
+                if let Some(old) = unsafe { replace(ctx, cell, version, words) } {
                     retire(heap, types, old, list);
                     break crag_abi::REF_COMMITTED;
                 }
@@ -426,7 +461,7 @@ system_stack_fn!(
             // attempt ends, and the caller gets references of its own.
             unsafe {
                 retain_value(old.as_mut_ptr().cast(), types.ref_cell_of(list));
-                if !log.write(cell, new, list) {
+                if !log.put((heap, types), cell, new, list) {
                     release_value(
                         heap,
                         types,
@@ -439,7 +474,8 @@ system_stack_fn!(
         }
         let mut old = loop {
             let version = cell.lock_any();
-            if let Some(old) = cell.replace(version, [w0, w1]) {
+            // SAFETY: as the caller promises.
+            if let Some(old) = unsafe { replace(&*ctx, cell, version, [w0, w1]) } {
                 break old;
             }
             wait_alone();
@@ -515,8 +551,11 @@ system_stack_fn!(
             let Some(result) = apply(op, ty, words[0], k) else {
                 return crag_abi::REF_OVERFLOW;
             };
-            // SAFETY: an integer holds no references.
-            unsafe { log.write(cell, [result, words[1]], list) };
+            // SAFETY: as the caller promises; an integer holds no references.
+            unsafe {
+                let (heap, types) = parts(&*ctx);
+                log.put((heap, types), cell, [result, words[1]], list);
+            }
             return crag_abi::REF_COMMITTED;
         }
         // SAFETY: as the caller promises.
@@ -530,7 +569,9 @@ system_stack_fn!(
                 cell.unlock(version);
                 return crag_abi::REF_OVERFLOW;
             };
-            if cell.replace(version, [result, words[1]]).is_some() {
+            // SAFETY: as the caller promises.
+            let written = unsafe { replace(&*ctx, cell, version, [result, words[1]]) };
+            if written.is_some() {
                 return crag_abi::REF_COMMITTED;
             }
             wait_alone();

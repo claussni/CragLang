@@ -63,6 +63,7 @@ use crate::heap::Heap;
 use crate::rc::{
     Disposal, Types, boxes_in, drop_box, header, holds_box, is_static, next_disposal, retain,
 };
+use crate::stm::bring_back;
 use crate::system::worker_of;
 
 /// A step of giving up what code that is left held.
@@ -341,6 +342,7 @@ impl<'a> Gather<'a> {
             Step::Handlers { count, hidden } => Some((*count, *hidden)),
             _ => None,
         });
+        bring_back(self.fiber, done.tx, self.heap, self.types);
         join(self.fiber, self.heap, done.queue, done.steps, done.side);
         if let Some((count, hidden)) = ended {
             (self.count, self.hidden) = (count.min(self.count), hidden.min(self.hidden));
@@ -501,7 +503,7 @@ framed_fn!(
             let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
             let (heap, types) = worker_of(ctx);
             let at = Extent::calling(fiber, &*ctx);
-            over(fiber, heap, at.entry);
+            over(fiber, heap, types, at.entry);
             loop {
                 let next = next_disposal(heap, types);
                 if !next.is_none() {

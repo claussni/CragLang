@@ -29,7 +29,9 @@
 //! Inside a region where cancellation waits, the stack checks and waits go
 //! on; leaving the last region traps. `atomic` blocks and update closures are
 //! such regions while their signals are held (`Signals::in_block`), so
-//! nothing needs to be counted for them; `no_cancel` counts the others. A
+//! nothing needs to be counted for them; `no_cancel` counts the others.
+//! Whether a task is in a region is for its own fiber to know ([`held_back`]),
+//! so a wait records it for the threads that may cancel the task meanwhile. A
 //! trap that a handler takes leaves the regions entered since the handler's
 //! block began ([`regions`], [`leave_regions`]).
 //! A scope's parent is in such a region from the scope's start to its end,
@@ -50,7 +52,6 @@ use crate::lazy::LazyCell;
 use crate::sched::{Shared, wake};
 use crate::scope::Scope;
 use crate::sentinel::{StopReason, request};
-use crate::signals::signals_of;
 use crate::stream::Channel;
 use crate::timer::TimerId;
 
@@ -80,6 +81,14 @@ pub(crate) enum Waiting {
     Lazy { cell: Arc<LazyCell>, token: u64 },
 }
 
+/// A wait of a suspended fiber.
+pub(crate) struct Wait {
+    waiting: Waiting,
+    /// Whether it waits in a region that holds its cancellation back, which
+    /// another thread cannot find out.
+    held_back: bool,
+}
+
 /// Cancels a task from any thread.
 #[derive(Clone)]
 pub struct CancelHandle(Arc<TaskContext>);
@@ -105,11 +114,25 @@ pub(crate) fn cancel(ctx: &TaskContext) {
     call_off(ctx);
 }
 
-/// Whether the task of `ctx` is cancelled and in no dispose handler. For
-/// the end of one a cancellation waits (Specification §10.4), and it does
-/// not reach the scopes the handler opens either.
+/// Whether the task of `ctx` is cancelled outside every region where
+/// cancellation waits, a scope whose parent it is aside. Inside one it does
+/// not reach the scopes the task opens or waits for either.
+///
+/// Called by the fiber itself, as `held_back`.
 pub(crate) fn cancelled(ctx: &TaskContext) -> bool {
-    ctx.cancel.load(Ordering::SeqCst) != 0 && !disposes(ctx)
+    ctx.cancel.load(Ordering::SeqCst) != 0 && !held_back(ctx)
+}
+
+/// Whether the task is in a region of Specification §10.4 for whose end its
+/// cancellation waits: an `atomic` block or update closure, an `ext` closure or
+/// a dispose handler. (A foreign call has no check inside.)
+///
+/// Called by the fiber itself: its blocks and locks are not for other threads
+/// to read.
+fn held_back(ctx: &TaskContext) -> bool {
+    // SAFETY: as promised, a worker runs the fiber.
+    let fiber = unsafe { &*ctx.fiber.load(Ordering::Relaxed) };
+    disposes(ctx) || fiber.signals.in_block() || crate::ext::in_closure(fiber)
 }
 
 /// Whether the task is in a dispose handler.
@@ -120,16 +143,17 @@ fn disposes(ctx: &TaskContext) -> bool {
 /// Whether the task of `ctx` is cancelled outside every region where
 /// cancellation waits, so that it must stop now.
 ///
-/// Called by the fiber itself: its blocks are not for other threads to read.
+/// Called by the fiber itself, as `held_back`.
 pub(crate) fn due(ctx: &TaskContext) -> bool {
-    // SAFETY: as promised, a worker runs the fiber.
-    due_after_block(ctx) && !unsafe { signals_of(ctx) }.in_block()
+    due_after_block(ctx) && cancelled(ctx)
 }
 
 /// Whether the task of `ctx` must stop once no `atomic` block or update
 /// closure holds its cancellation back.
 pub(crate) fn due_after_block(ctx: &TaskContext) -> bool {
-    cancelled(ctx) && ctx.no_cancel.load(Ordering::Relaxed) == 0
+    ctx.cancel.load(Ordering::SeqCst) != 0
+        && !disposes(ctx)
+        && ctx.no_cancel.load(Ordering::Relaxed) == 0
 }
 
 /// Makes the suspending runtime function running for `ctx`, or the one the
@@ -151,10 +175,12 @@ pub(crate) fn stop_if_due(ctx: &TaskContext) -> bool {
     due
 }
 
-/// Records what the fiber of `ctx`, which is suspending, waits for. A
-/// cancellation that came before the record is acted on now.
+/// Records what the fiber of `ctx`, which is suspending, waits for, and
+/// whether that is in a region that holds a cancellation back. One that came
+/// before the record is acted on now.
 pub(crate) fn wait_for(ctx: &TaskContext, waiting: Waiting) {
-    *ctx.waiting.lock().unwrap() = Some(waiting);
+    let held_back = held_back(ctx);
+    *ctx.waiting.lock().unwrap() = Some(Wait { waiting, held_back });
     if cancelled(ctx) {
         call_off(ctx);
     }
@@ -173,23 +199,24 @@ fn call_off(ctx: &TaskContext) {
     let waiting = {
         let mut waiting = ctx.waiting.lock().unwrap();
         match &*waiting {
-            // Counted before the wait, whose lock is held here.
-            _ if disposes(ctx) => None,
+            Some(wait) if wait.held_back => None,
             // A parent passes its cancellation on to its scope's tasks,
             // whether it waits for them or for a place to start one.
-            Some(Waiting::Tasks(scope) | Waiting::Start { scope, .. }) if scope.is_parent(ctx) => {
+            Some(Wait {
+                waiting: Waiting::Tasks(scope) | Waiting::Start { scope, .. },
+                ..
+            }) if scope.is_parent(ctx) => {
                 let scope = scope.clone();
                 drop(waiting);
                 scope.cancel();
                 return;
             }
-            // A block or update closure waits for nothing but in a dispose
-            // handler.
+            // The parent of a scope sees it through.
             Some(_) if ctx.no_cancel.load(Ordering::Relaxed) == 0 => waiting.take(),
             _ => None,
         }
     };
-    let fiber = match waiting {
+    let fiber = match waiting.map(|wait| wait.waiting) {
         Some(Waiting::Timer { shared, id }) => shared.reactor.cancel_sleep(id),
         Some(Waiting::Io { shared, fd, token }) => shared.reactor.cancel_io(fd, token),
         Some(Waiting::Start { scope, index }) => scope.call_off_start(index),

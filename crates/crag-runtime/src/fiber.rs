@@ -29,11 +29,11 @@ use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crag_abi::{
-    FUEL_OFFSET, HEAP_OFFSET, SIDE_END_OFFSET, SIDE_PTR_OFFSET, STACK_LIMIT_OFFSET, STACK_MARGIN,
-    TX_CONFLICT_OFFSET,
+    FUEL_OFFSET, HEAP_OFFSET, REF_VERSION_OFFSET, SIDE_END_OFFSET, SIDE_PTR_OFFSET,
+    STACK_LIMIT_OFFSET, STACK_MARGIN, TX_CONFLICT_OFFSET,
 };
 
-use crate::cancel::Waiting;
+use crate::cancel::Wait;
 use crate::dispose::Disposing;
 use crate::heap::Heap;
 use crate::meter::{Meter, Metering};
@@ -70,6 +70,9 @@ pub struct TaskContext {
     /// Nonzero once a ref function found that the transaction's attempt
     /// must rerun (`crag_abi::TX_CONFLICT_OFFSET`).
     pub(crate) tx_conflict: AtomicU64,
+    /// The version of the ref cells that generated code makes
+    /// (`crag_abi::REF_VERSION_OFFSET`).
+    pub(crate) ref_version: AtomicU64,
     /// The worker running the fiber. The assembly routines find the system
     /// stack through it.
     pub(crate) worker: AtomicPtr<Worker>,
@@ -112,13 +115,13 @@ pub struct TaskContext {
     pub(crate) call_fp: AtomicUsize,
     /// What the suspended fiber waits for, as far as a cancellation can
     /// call it off or must pass it on.
-    pub(crate) waiting: Mutex<Option<Waiting>>,
+    pub(crate) waiting: Mutex<Option<Wait>>,
     /// One more than the epoch the task is pinned to while it borrows a
     /// ref's value, zero when it is not pinned (Plan §11.7.6). Only the
     /// task's worker changes it.
     pub(crate) pinned: AtomicU64,
     /// The lazy values the task computes, innermost last (Plan §11.7.11).
-    pub(crate) lazy: Mutex<Vec<Arc<crate::lazy::LazyCell>>>,
+    pub(crate) lazy: Mutex<Vec<crate::lazy::Computing>>,
     /// The bytes of an inline value a write waits to write (Plan
     /// §11.7.14).
     pub(crate) io_hold: Mutex<Vec<u8>>,
@@ -130,6 +133,7 @@ const _: () = assert!(offset_of!(TaskContext, side_end) == SIDE_END_OFFSET as us
 const _: () = assert!(offset_of!(TaskContext, heap) == HEAP_OFFSET as usize);
 const _: () = assert!(offset_of!(TaskContext, fuel) == FUEL_OFFSET as usize);
 const _: () = assert!(offset_of!(TaskContext, tx_conflict) == TX_CONFLICT_OFFSET as usize);
+const _: () = assert!(offset_of!(TaskContext, ref_version) == REF_VERSION_OFFSET as usize);
 
 pub(crate) const STATUS_FINISHED: usize = 1;
 pub(crate) const STATUS_TRAPPED: usize = 2;
@@ -226,9 +230,10 @@ pub struct Fiber {
     /// The caller it runs received code for (Plan §11.10.9).
     pub(crate) received: Option<Box<crate::transport::Waiter>>,
     /// Its transaction log, once it has run an `atomic` block (Plan
-    /// §11.7.7).
+    /// §11.7.7). A dispose handler in the block has one of its own.
     pub(crate) tx: Option<Box<TxLog>>,
-    /// The `ext` lock it holds or waits for (Plan §11.7.9).
+    /// The `ext` locks it holds, the innermost last, and the one it waits
+    /// for (Plan §11.7.9).
     pub(crate) ext: Vec<crate::ext::Held>,
     /// The signals of the blocks it runs in (Plan §11.7.10).
     pub(crate) signals: crate::signals::Signals,
@@ -276,6 +281,7 @@ impl Fiber {
             // Unmetered: metered code it calls never runs out.
             fuel: AtomicI64::new(i64::MAX),
             tx_conflict: AtomicU64::new(0),
+            ref_version: AtomicU64::new(0),
             worker: AtomicPtr::new(std::ptr::null_mut()),
             saved_sp: AtomicUsize::new(0),
             status: AtomicUsize::new(0),

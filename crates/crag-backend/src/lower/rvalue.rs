@@ -472,6 +472,9 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Ok(())
             }
             (Intrinsic::SignalDrain, []) => {
+                // The outcome gave up what a ref held or what an attempt
+                // wrote, which goes at the drop (§13.3).
+                self.dispose();
                 let (head, take, done) = (self.new_block(), self.new_block(), self.new_block());
                 self.end(Term::Jump(head), Some(head));
                 let out = self.scratch();

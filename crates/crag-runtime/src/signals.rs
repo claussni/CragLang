@@ -381,13 +381,13 @@ pub(crate) unsafe fn signals_of<'a>(ctx: &TaskContext) -> &'a mut Signals {
     unsafe { &mut (*ctx.fiber.load(Ordering::Relaxed)).signals }
 }
 
-/// How far below the top of the fiber's stack the call of the `framed_fn!`
-/// running on `ctx` lies.
+/// How far below the top of the fiber's stack the call of the `framed_fn!` or
+/// `suspending_fn!` running on `ctx` lies.
 ///
 /// # Safety
 ///
 /// As for `signals_of`.
-unsafe fn call_depth(ctx: &TaskContext) -> usize {
+pub(crate) unsafe fn call_depth(ctx: &TaskContext) -> usize {
     // SAFETY: as the caller promises.
     let top = unsafe { (*ctx.fiber.load(Ordering::Relaxed)).stack.top() };
     top - ctx.call_sp.load(Ordering::Relaxed)

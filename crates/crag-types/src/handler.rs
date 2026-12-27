@@ -338,6 +338,36 @@ pub fn dispose_handler<'db>(
     None
 }
 
+/// Whether a type's declaration has an `on` clause for a kind of the prelude,
+/// by its name. The clause alone says so, whatever is wrong with its handler,
+/// so this may be asked while the body of the handler is inferred, on which
+/// `type_handlers` depends.
+pub(crate) fn declares_handler<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    kind: &str,
+) -> bool {
+    let TyKind::Named(item, _) = ty.kind(db) else {
+        return false;
+    };
+    let kind = prelude_item(db, program, kind);
+    let body = hir_body(db, program, Owner::Item(*item));
+    kind.is_some()
+        && body
+            .type_decl
+            .iter()
+            .flat_map(|decl| &decl.handlers)
+            .any(|clause| clause_kind(body, clause) == kind)
+}
+
+/// Whether a type has a `Dispose` handler, its own or that of a type it
+/// spreads, as `dispose_handler` finds it.
+pub(crate) fn has_dispose_handler<'db>(db: &'db dyn Db, program: Program, ty: Ty<'db>) -> bool {
+    std::iter::successors(Some(ty), |&t| parent(db, program, t))
+        .any(|t| declares_handler(db, program, t, "Dispose"))
+}
+
 /// The type a closure written as the handler of a clause of `item` is
 /// checked against, given the types its parameters are written with: the
 /// one member of the form that takes as many parameters and passes what

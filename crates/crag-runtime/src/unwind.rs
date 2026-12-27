@@ -376,11 +376,14 @@ unsafe extern "C" fn trap_entry(
             // that gives up what an earlier trap left (Specification
             // §13.3).
             Some((HandlerKind::Dispose, landing)) => {
+                // What the frame that asked for the handler computes goes on.
+                crate::lazy::left(&*ctx, called_at(fiber, landing.sp) + 1, Some(trap_kind));
                 crate::teardown::trapped(&trap(stack), "a dispose handler");
                 crate::dispose::ended(fiber);
                 land(landing.sp, landing.fp, landing.pc)
             }
             Some((_, landing)) => {
+                crate::lazy::left(&*ctx, called_at(fiber, landing.sp), Some(trap_kind));
                 // The handler's frame and those below it stay.
                 (*fiber).caught_stack = stack;
                 (*ctx).caught_ret.store(at, Ordering::Relaxed);
@@ -508,6 +511,17 @@ pub(crate) unsafe extern "C" fn rt_tx_throw(ctx: *const TaskContext) -> ! {
     )
 }
 
+/// How far below the top of the fiber's stack a runtime call lies that the
+/// frame with the stack pointer `sp` makes.
+///
+/// # Safety
+///
+/// The fiber is live.
+unsafe fn called_at(fiber: *const Fiber, sp: usize) -> usize {
+    // SAFETY: as the caller promises.
+    unsafe { (*fiber).stack.top() - sp + 8 }
+}
+
 /// The Rust half of `rt_tx_throw`: takes what the frames hold up to the
 /// first whose call has a handler, and continues that frame there.
 ///
@@ -523,7 +537,10 @@ unsafe extern "C" fn throw_entry(ctx: *const TaskContext, ret: *const usize, fp:
         let fiber = (*ctx).fiber.load(Ordering::Relaxed);
         let kinds = [HandlerKind::Transaction];
         match unwind(worker, fiber, ret, fp, &kinds, None) {
-            Some((_, landing)) => land(landing.sp, landing.fp, landing.pc),
+            Some((_, landing)) => {
+                crate::lazy::left(&*ctx, called_at(fiber, landing.sp), None);
+                land(landing.sp, landing.fp, landing.pc)
+            }
             None => die("a transaction's conflict reached no atomic block"),
         }
     }

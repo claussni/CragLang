@@ -156,6 +156,7 @@ macro_rules! suspending_fn {
         #[unsafe(no_mangle)]
         pub(crate) unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
             std::arch::naked_asm!(
+                "mov [rdi + {call_sp}], rsp",
                 "push rbx",
                 "push r12",
                 "mov r12, rdi",
@@ -215,6 +216,7 @@ macro_rules! suspending_fn {
                 raise = const std::mem::offset_of!($crate::fiber::TaskContext, raise),
                 raise_position = const std::mem::offset_of!($crate::fiber::TaskContext, raise_position),
                 trap = sym $crate::unwind::rt_trap,
+                call_sp = const std::mem::offset_of!($crate::fiber::TaskContext, call_sp),
                 park = const std::mem::offset_of!($crate::fiber::TaskContext, park),
                 saved_sp = const std::mem::offset_of!($crate::fiber::TaskContext, saved_sp),
                 wake0 = const std::mem::offset_of!($crate::fiber::TaskContext, wake_words),

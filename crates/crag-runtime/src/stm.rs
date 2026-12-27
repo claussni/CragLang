@@ -41,6 +41,24 @@
 //! cancelled task is then given up at a conflict after [`GIVE_UP_AFTER`]
 //! reruns, which have written nothing (Specification §10.4).
 //!
+//! A ref made in the attempt is the attempt's own: no other task can have it,
+//! since refs are never stored (Specification §9.2) and nothing in a block
+//! starts a task, and it is gone, or made again, whatever becomes of the
+//! attempt. So it needs no log. Generated code stamps such a cell with the
+//! block it is made in ([`OWN`]), and reads and writes go to the cell itself:
+//! its value goes when the ref's scope ends (§13.1), and the commit knows
+//! nothing of the cell, whose memory may be another's by then. Only an inner
+//! block that fails must take back what it wrote to the refs of the blocks
+//! around it, for which [`Undo`] keeps their values and the cells alive.
+//!
+//! A dispose handler that runs in a block is no part of the attempt. It gets
+//! nothing but a value, and a value holds no ref (§9.2), so all refs it can
+//! reach are its own, and "an aborted block discards all its ref changes"
+//! (§9.5.1) says nothing of them; and it runs once for each value, whatever
+//! becomes of the attempt (§13.3). So the transaction is set aside while it
+//! runs ([`set_aside`]): its refs change at once, for the tasks it starts
+//! too, and a block in it is a transaction of its own.
+//!
 //! The log belongs to the fiber and is kept between blocks, so a block
 //! allocates only when its log outgrows earlier ones. The values a block
 //! reads are borrowed, under the epoch's pin (§11.7.6); the values it
@@ -49,7 +67,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crag_abi::{TX_CONFLICT, TX_OK};
+use crag_abi::{HEADER_SIZE, TX_CONFLICT, TX_OK};
 use crag_dur::{CommitBatch, CommitOutcome, HeadMove, StoreError};
 
 use crate::cancel::{due_after_block, leave_counted, stop_if_due};
@@ -57,7 +75,7 @@ use crate::dur::{DurCell, DurStore};
 use crate::epoch::{pin, retire, unpin};
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
-use crate::rc::{Types, release_value};
+use crate::rc::{Types, drop_box, release_value, retain};
 use crate::refs::{Cell, back_off, clock, enter_alone, leave_alone, tick, tick_alone, wait_alone};
 use crate::sentinel::{StopReason, request};
 use crate::signals::signals_of;
@@ -79,12 +97,19 @@ pub(crate) struct TxLog {
     reads: Vec<(*const Cell, u64)>,
     /// The values written, the latest last, with their list types.
     writes: Vec<Write>,
-    /// The length of `writes` when each inner block began.
-    savepoints: Vec<usize>,
+    /// The refs of blocks around that inner blocks changed.
+    undo: Vec<Undo>,
+    /// The lengths of `writes` and `undo` when each inner block began.
+    savepoints: Vec<(usize, usize)>,
     /// The reruns of the outermost block.
     attempts: u32,
     /// Whether the block runs alone.
     alone: bool,
+    /// Whether a transaction around does, in whose dispose handler this one
+    /// is.
+    alone_around: bool,
+    /// Whether the attempt must rerun, while the transaction is set aside.
+    conflict: bool,
     /// A pause that came while the block ran alone.
     paused: bool,
     /// The regions that `no_cancel` counted when the outermost block began,
@@ -128,8 +153,60 @@ struct Write {
     list: u64,
 }
 
-// SAFETY: the cells outlive the blocks that use them, and a log is used
-// by its fiber's worker only.
+/// Marks the version of a cell that belongs to the attempt it was made in,
+/// with the number of blocks open then in the bits above the lock's. The clock
+/// never gets there.
+const OWN: u64 = 1 << 62;
+
+/// The value a cell of a block around had before an inner block changed it.
+struct Undo {
+    /// The cell, with a reference to its box.
+    cell: *const Cell,
+    words: [u64; 2],
+    list: u64,
+}
+
+impl Undo {
+    /// The box the cell lies in.
+    fn boxed(cell: *const Cell) -> *mut u8 {
+        // SAFETY: a cell that generated code made lies behind its header.
+        unsafe { cell.cast::<u8>().sub(HEADER_SIZE as usize).cast_mut() }
+    }
+
+    /// Keeps the value, with the cell's reference to it, and the cell.
+    ///
+    /// # Safety
+    ///
+    /// The cell is one that generated code made, and live.
+    unsafe fn keep(cell: *const Cell, words: [u64; 2], list: u64) -> Undo {
+        // SAFETY: as the caller promises.
+        unsafe { retain(Undo::boxed(cell)) };
+        Undo { cell, words, list }
+    }
+
+    /// Gives up the value and the reference to the cell.
+    fn drop(self, heap: &mut Heap, types: &Types) {
+        // SAFETY: it owns both.
+        unsafe {
+            give_up(heap, types, self.words, self.list);
+            drop_box(heap, types, Undo::boxed(self.cell));
+        }
+    }
+}
+
+/// Gives up the references of a value of the elements of list type `list`.
+///
+/// # Safety
+///
+/// The caller owns them, and nothing borrows the value.
+unsafe fn give_up(heap: &mut Heap, types: &Types, mut words: [u64; 2], list: u64) {
+    let element = types.ref_cell_of(list);
+    // SAFETY: as the caller promises.
+    unsafe { release_value(heap, types, words.as_mut_ptr().cast(), element) };
+}
+
+// SAFETY: the cells outlive the attempts that log them, those of the attempt
+// itself are not logged, and a log is used by its fiber's worker only.
 unsafe impl Send for TxLog {}
 
 impl TxLog {
@@ -140,26 +217,107 @@ impl TxLog {
 
     /// Gives up the values written since the `from`th.
     fn drop_writes(&mut self, from: usize, heap: &mut Heap, types: &Types) {
-        for mut w in self.writes.drain(from..) {
+        for w in self.writes.drain(from..) {
             // SAFETY: the log owns the values it holds, which no cell has.
-            unsafe {
-                release_value(
-                    heap,
-                    types,
-                    w.words.as_mut_ptr().cast(),
-                    types.ref_cell_of(w.list),
-                )
-            };
+            unsafe { give_up(heap, types, w.words, w.list) };
+        }
+    }
+
+    /// Whether the block runs alone, or one around does.
+    fn runs_alone(&self) -> bool {
+        self.alone || self.alone_around
+    }
+
+    /// Sets how many blocks are open, and with that the version of the cells
+    /// that generated code makes from here on.
+    fn set_depth(&mut self, ctx: &TaskContext, depth: u32) {
+        self.depth = depth;
+        ctx.ref_version.store(self.made_at(), Ordering::Relaxed);
+    }
+
+    /// The version of a cell made in the innermost block.
+    fn made_at(&self) -> u64 {
+        match self.depth {
+            0 => 0,
+            depth => OWN | u64::from(depth) << 1,
+        }
+    }
+
+    /// Writes `words` to `cell` in the attempt, in the log or, for a cell of
+    /// the attempt's own, at once: not when the cell has that value already,
+    /// and then the caller keeps its references.
+    ///
+    /// # Safety
+    ///
+    /// The cell is live, and nothing borrows its value.
+    pub(crate) unsafe fn put(
+        &mut self,
+        (heap, types): (&mut Heap, &Types),
+        cell: *const Cell,
+        words: [u64; 2],
+        list: u64,
+    ) -> bool {
+        // SAFETY: as the caller promises.
+        let c = unsafe { &*cell };
+        let version = c.version();
+        if version & OWN == 0 {
+            // SAFETY: as the caller promises.
+            return unsafe { self.write(cell, words, list) };
+        }
+        if c.words() == words {
+            return false;
+        }
+        let old = c.store(words);
+        let made = (version & !OWN) >> 1;
+        let from = self.savepoints.last().map_or(0, |&(_, undo)| undo);
+        let known = self.undo[from..].iter().any(|u| u.cell == cell);
+        if made < u64::from(self.depth) && !known {
+            // SAFETY: only generated code makes cells with such a version.
+            self.undo.push(unsafe { Undo::keep(cell, old, list) });
+        } else {
+            // SAFETY: the cell owned it.
+            unsafe { give_up(heap, types, old, list) };
+        }
+        true
+    }
+
+    /// The innermost block, inside another, ends and keeps what it wrote.
+    fn keep_inner(&mut self, ctx: &TaskContext, heap: &mut Heap, types: &Types) {
+        let (_, from) = self.savepoints.pop().expect("an inner block");
+        self.set_depth(ctx, self.depth - 1);
+        let around = self.savepoints.last().map_or(0, |&(_, undo)| undo);
+        for u in self.undo.split_off(from) {
+            // SAFETY: the entry keeps the cell alive.
+            let made = (unsafe { &*u.cell }.version() & !OWN) >> 1;
+            let known = self.undo[around..].iter().any(|v| v.cell == u.cell);
+            if made < u64::from(self.depth) && !known {
+                self.undo.push(u);
+            } else {
+                u.drop(heap, types);
+            }
+        }
+    }
+
+    /// The innermost block, inside another, fails: what it wrote is undone.
+    fn undo_inner(&mut self, ctx: &TaskContext, heap: &mut Heap, types: &Types) {
+        let (writes, undo) = self.savepoints.pop().expect("an inner block");
+        self.set_depth(ctx, self.depth - 1);
+        self.drop_writes(writes, heap, types);
+        for mut u in self.undo.split_off(undo).into_iter().rev() {
+            // SAFETY: the entry keeps the cell alive, which has a value of
+            // the same type.
+            u.words = unsafe { &*u.cell }.store(u.words);
+            u.drop(heap, types);
         }
     }
 
     /// Starts an attempt of the outermost block.
     fn start(&mut self, ctx: &TaskContext) {
-        if !self.alone {
+        if !self.runs_alone() {
             wait_alone();
         }
         pin(ctx);
-        self.depth = 1;
+        self.set_depth(ctx, 1);
         self.read_version = clock();
         ctx.tx_conflict.store(0, Ordering::Relaxed);
     }
@@ -168,12 +326,15 @@ impl TxLog {
     /// unpinned, unless an update around the block pinned it.
     fn clear(&mut self, ctx: &TaskContext, heap: &mut Heap, types: &Types) {
         self.drop_writes(0, heap, types);
+        for u in std::mem::take(&mut self.undo) {
+            u.drop(heap, types);
+        }
         self.reads.clear();
         self.savepoints.clear();
         self.durable.clear();
         self.dur_store = None;
         self.mixed = false;
-        self.depth = 0;
+        self.set_depth(ctx, 0);
         if !self.pinned {
             unpin(ctx, heap);
         }
@@ -210,7 +371,7 @@ impl TxLog {
 
 /// Becomes the task that runs alone, unless it already is.
 fn enter_alone_once(log: &mut TxLog) {
-    if !log.alone {
+    if !log.runs_alone() {
         enter_alone();
         log.alone = true;
     }
@@ -248,19 +409,54 @@ unsafe fn parts<'a>(ctx: &TaskContext) -> (&'a mut Heap, &'a Arc<Types>) {
 /// left to go on with it, and it may wait for one of them. If others write
 /// what it read meanwhile, it reruns once more.
 pub(crate) fn suspends(fiber: &mut Fiber, ctx: &TaskContext) {
-    if let Some(log) = &mut fiber.tx {
+    for log in logs(fiber) {
         log.no_longer_alone(ctx);
+        log.alone_around = false;
+    }
+}
+
+/// The transaction the fiber runs, and those set aside around it.
+fn logs(fiber: &mut Fiber) -> impl Iterator<Item = &mut TxLog> {
+    let aside = fiber.disposing.iter_mut().filter_map(|d| d.tx.as_mut());
+    fiber.tx.iter_mut().chain(aside).map(|log| &mut **log)
+}
+
+/// A dispose handler starts: the transaction it runs in, if any, waits for its
+/// end, for `bring_back`.
+pub(crate) fn set_aside(fiber: &mut Fiber) -> Option<Box<TxLog>> {
+    let mut log = fiber.tx.take_if(|log| log.depth > 0)?;
+    log.conflict = fiber.ctx.tx_conflict.swap(0, Ordering::Relaxed) != 0;
+    fiber.ctx.ref_version.store(0, Ordering::Relaxed);
+    Some(log)
+}
+
+/// A dispose handler is over, and with it what it had begun: the transaction
+/// around it goes on.
+pub(crate) fn bring_back(
+    fiber: &mut Fiber,
+    around: Option<Box<TxLog>>,
+    heap: &mut Heap,
+    types: &Types,
+) {
+    let ctx = fiber.ctx.clone();
+    stopped(fiber, &ctx, heap, types);
+    if let Some(log) = around {
+        ctx.tx_conflict
+            .store(u64::from(log.conflict), Ordering::Relaxed);
+        ctx.ref_version.store(log.made_at(), Ordering::Relaxed);
+        fiber.tx = Some(log);
     }
 }
 
 /// Whether the fiber runs a block alone, so that it is not preempted.
 pub(crate) fn runs_alone(fiber: &Fiber) -> bool {
-    fiber.tx.as_ref().is_some_and(|log| log.alone)
+    let aside = fiber.disposing.iter().filter_map(|d| d.tx.as_ref());
+    fiber.tx.iter().chain(aside).any(|log| log.alone)
 }
 
 /// Keeps a pause of a fiber that runs alone for the block's end.
 pub(crate) fn defer_pause(fiber: &mut Fiber) {
-    if let Some(log) = &mut fiber.tx {
+    if let Some(log) = logs(fiber).find(|log| log.alone) {
         log.paused = true;
     }
 }
@@ -290,9 +486,15 @@ pub(crate) unsafe fn running<'a>(ctx: &TaskContext) -> Option<&'a mut TxLog> {
 }
 
 /// Records that the running attempt must rerun, for generated code to
-/// leave it (`crag_abi::TX_CONFLICT_OFFSET`).
+/// leave it (`crag_abi::TX_CONFLICT_OFFSET`), and leaves the regions entered
+/// in it that `no_cancel` counts, with their locks: as after a trap, before the
+/// dispose handlers of what the attempt held run (`leave`).
 pub(crate) fn conflicted(ctx: &TaskContext) {
     ctx.tx_conflict.store(1, Ordering::Relaxed);
+    // SAFETY: called by a runtime function for the fiber of `ctx`.
+    let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
+    let region = fiber.tx.as_ref().map_or(0, |log| log.region);
+    leave_counted(fiber, region);
 }
 
 system_stack_fn!(
@@ -302,13 +504,15 @@ system_stack_fn!(
         let (ctx, log, signals) = unsafe { (&*ctx, log_of(&*ctx), signals_of(&*ctx)) };
         signals.open();
         if log.depth == 0 {
+            // SAFETY: as the caller promises, a worker runs the fiber.
+            log.alone_around = runs_alone(unsafe { &*ctx.fiber.load(Ordering::Relaxed) });
             log.around = signals.blocks() - 1;
             log.region = ctx.no_cancel.load(Ordering::Relaxed);
             log.pinned = ctx.pinned.load(Ordering::Relaxed) != 0;
             log.start(ctx);
         } else {
-            log.savepoints.push(log.writes.len());
-            log.depth += 1;
+            log.savepoints.push((log.writes.len(), log.undo.len()));
+            log.set_depth(ctx, log.depth + 1);
         }
         u64::from(log.depth)
     }
@@ -332,7 +536,11 @@ system_stack_fn!(
                 unsafe { out.cast::<[u64; 2]>().write_unaligned(words) };
                 TX_OK
             }
-            None => TX_CONFLICT,
+            None => {
+                // SAFETY: as the caller promises.
+                conflicted(unsafe { &*ctx });
+                TX_CONFLICT
+            }
         }
     }
 );
@@ -348,19 +556,12 @@ system_stack_fn!(
     fn rt_tx_write(ctx: *const TaskContext, cell: *const Cell, list: u64, w0: u64, w1: u64) {
         // SAFETY: as the caller promises.
         let (log, (heap, types)) = unsafe { (log_of(&*ctx), parts(&*ctx)) };
-        let mut words = [w0, w1];
+        let words = [w0, w1];
         // SAFETY: as the caller promises.
-        if !unsafe { log.write(cell, words, list) } {
+        if !unsafe { log.put((heap, types), cell, words, list) } {
             // SAFETY: the cell or the log holds a reference besides the
             // caller's, and the pin keeps the cell's.
-            unsafe {
-                release_value(
-                    heap,
-                    types,
-                    words.as_mut_ptr().cast(),
-                    types.ref_cell_of(list),
-                )
-            };
+            unsafe { give_up(heap, types, words, list) };
         }
     }
 );
@@ -387,8 +588,7 @@ framed_fn!(
 /// Commits the innermost block.
 fn commit(ctx: &TaskContext, log: &mut TxLog, heap: &mut Heap, types: &Arc<Types>) -> u64 {
     if log.depth > 1 {
-        log.savepoints.pop();
-        log.depth -= 1;
+        log.keep_inner(ctx, heap, types);
         return TX_OK;
     }
     if log.writes.is_empty() {
@@ -398,6 +598,7 @@ fn commit(ctx: &TaskContext, log: &mut TxLog, heap: &mut Heap, types: &Arc<Types
     }
     // SAFETY: as the caller promises, the cells are live.
     let Some(old) = (unsafe { log.store() }) else {
+        conflicted(ctx);
         return TX_CONFLICT;
     };
     for (words, list) in old {
@@ -415,18 +616,21 @@ impl TxLog {
     ///
     /// The cell is live.
     pub(crate) unsafe fn read(&mut self, cell: *const Cell) -> Option<[u64; 2]> {
+        // SAFETY: as the caller promises.
+        let c = unsafe { &*cell };
+        if c.version() & OWN != 0 {
+            return Some(c.words());
+        }
         if let Some(w) = self.written(cell) {
             return Some(w.words);
         }
-        // SAFETY: as the caller promises.
-        let c = unsafe { &*cell };
         let mut spins = 0;
         let (version, words) = loop {
             match c.try_read() {
                 Some(read) => break read,
                 // Writes under way end soon; they make the others
                 // conflict.
-                None if self.alone => back_off(&mut spins),
+                None if self.runs_alone() => back_off(&mut spins),
                 None => return None,
             }
         };
@@ -497,7 +701,7 @@ impl TxLog {
                 Some(read) => break read,
                 // Writes under way end soon; they make the others
                 // conflict.
-                None if self.alone => back_off(&mut spins),
+                None if self.runs_alone() => back_off(&mut spins),
                 None => return None,
             }
         };
@@ -587,14 +791,14 @@ impl TxLog {
                         locked.push(version);
                         break;
                     }
-                } else if !log.alone {
+                } else if !log.runs_alone() {
                     unlock(&locked, log);
                     return Ok(None);
                 }
                 back_off(&mut spins);
             }
         }
-        let version = if log.alone {
+        let version = if log.runs_alone() {
             tick_alone()
         } else {
             match tick() {
@@ -735,14 +939,14 @@ impl TxLog {
                         locked.push(version);
                         break;
                     }
-                } else if !log.alone {
+                } else if !log.runs_alone() {
                     unlock(&locked, log);
                     return None;
                 }
                 back_off(&mut spins);
             }
         }
-        let version = if log.alone {
+        let version = if log.runs_alone() {
             tick_alone()
         } else {
             match tick() {
@@ -833,12 +1037,9 @@ unsafe fn abort(ctx: *const TaskContext) {
     let (ctx, log, (heap, types)) = unsafe { (&*ctx, log_of(&*ctx), parts(&*ctx)) };
     // SAFETY: as the caller promises.
     unsafe { signals_of(ctx) }.fail(heap, types);
-    match log.savepoints.pop() {
-        Some(from) => {
-            log.drop_writes(from, heap, types);
-            log.depth -= 1;
-        }
-        None => log.finish(ctx, heap, types),
+    match log.depth {
+        0 | 1 => log.finish(ctx, heap, types),
+        _ => log.undo_inner(ctx, heap, types),
     }
 }
 
@@ -861,12 +1062,6 @@ framed_fn!(
         }
         signals.conflict(log.around, true, heap, types);
         log.clear(ctx, heap, types);
-        // Those that code the conflict left was in.
-        // SAFETY: as the caller promises, a worker runs the fiber.
-        leave_counted(
-            unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) },
-            log.region,
-        );
         log.attempts += 1;
         if log.attempts >= ALONE_AFTER {
             enter_alone_once(log);

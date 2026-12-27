@@ -44,7 +44,7 @@ use crate::body_types;
 use crate::def::{TypeDefKind, prelude_item, type_def, type_header};
 use crate::derive::bans;
 use crate::generic::{MarkerBound, bounds, param_bound};
-use crate::handler::dispose_handler;
+use crate::handler::{declares_handler, has_dispose_handler};
 use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -257,7 +257,7 @@ impl<'db> Walk<'db> {
                 if crate::resource::resource_type(db, self.program, ty) {
                     return self.not(ty, Why::Resource);
                 }
-                if dispose_handler(db, self.program, ty).is_some() {
+                if has_dispose_handler(db, self.program, ty) {
                     return self.not(ty, Why::Dispose);
                 }
                 if body_types(db, self.program, Owner::Item(*item))
@@ -529,7 +529,7 @@ impl<'db> StorableWalk<'db> {
                 // An opaque type travels through its own codec pair, so
                 // its hidden fields are its handlers' business (§18.9).
                 if type_def(db, self.program, *item).opaque {
-                    let has = |kind| crate::lifecycle_handler(db, self.program, ty, kind).is_some();
+                    let has = |kind| declares_handler(db, self.program, ty, kind);
                     return match has("Encode") && has("Decode") {
                         true => Ok(()),
                         false => self.not(ty, WhyNotStorable::Opaque),

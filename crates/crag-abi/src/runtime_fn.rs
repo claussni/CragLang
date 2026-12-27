@@ -360,7 +360,7 @@ table! {
         /// two words to `out`, borrowed, and the version they belong to. The
         /// task stays pinned until `RefCommit` or `RefDone`, so a value a
         /// write replaces meanwhile is not released (Implementation Plan
-        /// §11.7.6). Nothing between may suspend.
+        /// §11.7.6).
         RefRead = 41 => "rt_ref_read",
 
         /// `rt_ref_commit(ctx, cell, version, list, w0, w1) -> status`.
@@ -394,8 +394,13 @@ table! {
         /// an attempt of a transaction, an inner one takes a savepoint
         /// (Implementation Plan §11.7.7). Gives the number of blocks open, 1
         /// for the outermost. The transaction is a region where cancellation
-        /// waits, its reruns included, and nothing in it may suspend but a
-        /// dispose handler.
+        /// waits, its reruns included. The task may suspend in it, to read a
+        /// lazy value that another computes and in a dispose handler, which is
+        /// no part of the transaction: ref functions and blocks in it act as if
+        /// there were none around.
+        ///
+        /// A ref cell made in the block is the attempt's own, as its version
+        /// says ([`REF_VERSION_OFFSET`]), and the log leaves it out.
         TxBegin = 45 => "rt_tx_begin",
 
         /// `rt_tx_read(ctx, cell, out) -> status`.
@@ -458,7 +463,8 @@ table! {
         ///
         /// Takes the lock before an access closure runs, suspending while
         /// another task holds it; a point where a cancelled task traps. A task
-        /// holds at most one lock, and one that stops gives it up.
+        /// holds at most one lock, and one more in each dispose handler that
+        /// runs in a closure; one that stops gives them up.
         ExtLock = 53 => "rt_ext_lock",
 
         /// `rt_ext_unlock(ctx, ext)`.
