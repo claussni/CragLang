@@ -145,24 +145,24 @@ table! {
         /// dispose code, or two zeros when none waits (Implementation Plan
         /// §11.6.11). Freeing a box of a type with a handler does not free it:
         /// the runtime gives it a count of one again and queues it, since it
-        /// never runs Crag code itself. Generated code calls this after every
-        /// release that left boxes in the queue, and calls each `code(ctx, ptr)`, which
-        /// takes the reference. The runtime clears the box's word of the code
-        /// first, so the next time its count reaches zero it is freed.
+        /// never runs Crag code itself. Generated code calls each
+        /// `code(ctx, ptr)`, which takes the reference. The runtime clears the
+        /// box's word of the code first, so the next time its count reaches
+        /// zero it is freed.
         ///
-        /// After a block it gives out in the same way, in the order in which
-        /// they came in the block, the signals of the block with the code that
-        /// delivers them (`SignalEmit`), and the boxes dropped there
-        /// (Specification §11.2). So generated code also asks after
-        /// `TxCommit`, `TxAbort`, `TxDiscard`, `RefCommit` and `RefDone`. In a
-        /// block it gives none.
+        /// Generated code asks after every release that left boxes in the queue.
+        /// It has no trap handlers for a signal's handler. So where a block is
+        /// over whose signals wait, as when a value of the code around goes with
+        /// it, this gives out none: they and what follows them, with the boxes
+        /// just released at the end, wait for `Drain`. In a block it gives
+        /// none at all.
         ///
         /// A trap in the handler of a box ends only that (Specification §13.3): the
         /// call of its code has a handler of kind `Dispose`, which goes on
-        /// asking. One in a signal's goes on as from any call. Once the last is
-        /// through, a cancellation that waited for them or for the block takes
-        /// effect (§10.4): the function then traps instead of
-        /// returning, and the stack map of the call lists what is given up.
+        /// asking. Once the last is through, a cancellation that waited for them
+        /// or for the block takes effect (§10.4): the function then traps
+        /// instead of returning, and the stack map of the call lists what is
+        /// given up.
         ///
         /// The queue is the task's. Until the same code calls again, or a trap
         /// leaves it, the handler runs: the boxes behind its own are kept from
@@ -403,7 +403,7 @@ table! {
         /// for the outermost. The transaction is a region where cancellation
         /// waits. The task may suspend in it to read a lazy value that another
         /// computes. No dispose or signal handler runs in it (Specification
-        /// §9.5): `Disposal` gives none before its end.
+        /// §9.5): `Disposal` and `Drain` give none before its end.
         ///
         /// A ref cell made in the block is the attempt's own, as its version
         /// says ([`REF_VERSION_OFFSET`]), and the log leaves it out.
@@ -491,7 +491,7 @@ table! {
         /// [`SIGNAL_PLAIN`], [`SIGNAL_OK`], [`SIGNAL_FAIL`] and
         /// [`SIGNAL_RETRY`]. In an `atomic` block or an update closure the
         /// runtime keeps the signal, with its references, until the end of
-        /// the outermost, when `Disposal` or `Unwound` gives it out if it is
+        /// the outermost, when `Drain` or `Unwound` gives it out if it is
         /// to be delivered (Implementation Plan §11.7.10): [`SIGNAL_HELD`].
         /// Elsewhere generated code delivers it itself: [`SIGNAL_DELIVER`].
         /// `code` is the code that delivers it, which takes the first word,
@@ -500,7 +500,7 @@ table! {
 
         /// `rt_signal_next(ctx, out) -> list`.
         ///
-        /// Takes the next signal that `Disposal` would give out, and gives it
+        /// Takes the next signal that `Drain` would give out, and gives it
         /// up: its list type, with its two words at `out`, or
         /// [`SIGNAL_NONE`]. For code of the runtime's tests, which has no
         /// handlers.
@@ -953,19 +953,21 @@ table! {
         /// whatever order they are handed over.
         Leave = 118 => "rt_leave",
 
-        /// `rt_unwound(ctx, mark) -> (ptr, code)`.
+        /// `rt_unwound(ctx, mark, signals) -> (ptr, code)`.
         ///
         /// Gives up what a trap or a rerun left, the innermost first: what the
         /// frames above held, then what the calling frame handed over with
         /// `Leave`, ending the signal handlers past `mark` in their turn. When
         /// a dispose handler or a signal comes due it returns the code and what
-        /// it takes as `Disposal` does, and two zeros once all is done. Generated code
-        /// calls it in a loop where a trap or a rerun lands, before it pops the
-        /// side stack. As with `Disposal`, a trap in one dispose handler
+        /// it takes as `Disposal` does, and two zeros once all is done. Generated
+        /// code calls it in a loop where a trap or a rerun lands, before it pops
+        /// the side stack. As with `Disposal`, a trap in one dispose handler
         /// neither stops the others nor replaces the trap that is handled
         /// (Specification §13.3), and a cancellation that waited for them takes
         /// effect at the end. One in a signal's handler replaces it, and the
-        /// call goes on asking then too.
+        /// call goes on asking then too. Signals come due only where a trap
+        /// landed, which `signals` says with 1: after a rerun the block is still
+        /// open.
         Unwound = 119 => "rt_unwound",
 
         /// `rt_outlive(ctx, ptr)`.
@@ -986,7 +988,7 @@ table! {
         ///
         /// After a conflict, ends the attempt of the outermost block, which
         /// has written nothing. Generated code then asks for what waited for its
-        /// end (`Disposal`), before `TxRetry` starts the next one.
+        /// end (`Drain`), before `TxRetry` starts the next one.
         TxDiscard = 122 => "rt_tx_discard",
 
         /// `rt_ref_take(ctx, cell, list, out) -> version`.
@@ -996,6 +998,17 @@ table! {
         /// the read or the transaction ends, so that a write that replaces the
         /// value need not wait to give it up (Specification §13.3).
         RefTake = 123 => "rt_ref_take",
+
+        /// `rt_drain(ctx) -> (ptr, code)`.
+        ///
+        /// `Disposal` for the end of a block: it gives out, in the order in which
+        /// they came in the block, the signals of the block with the code that
+        /// delivers them (`SignalEmit`), and the boxes dropped there
+        /// (Specification §11.2). Generated code asks after `TxCommit`,
+        /// `TxAbort`, `TxDiscard`, `RefCommit` and `RefDone`. The calls of what
+        /// it gives have the trap handlers of that place: a trap in a signal's
+        /// handler goes on as from any call.
+        Drain = 124 => "rt_drain",
     }
     /// The symbol the loader looks up.
     fn symbol -> &'static str;

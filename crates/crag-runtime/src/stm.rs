@@ -105,8 +105,8 @@ pub(crate) struct TxLog {
     /// The lengths of `writes` and `undo` when each inner block began.
     savepoints: Vec<(usize, usize)>,
     /// The reruns of the outermost block. A handler that runs between two
-    /// attempts, and may run blocks, leaves it as it was (`dispose`).
-    pub(crate) attempts: u32,
+    /// attempts, and may run blocks, has a log of its own (`dispose`).
+    attempts: u32,
     /// Whether the block runs alone.
     alone: bool,
     /// A pause that came while the block ran alone.
@@ -352,6 +352,11 @@ impl TxLog {
         self.stamp = new_stamp();
         self.set_depth(ctx, 1);
         self.read_version = clock();
+    }
+
+    /// Whether no block is open, and none runs alone.
+    pub(crate) fn idle(&self) -> bool {
+        self.depth == 0 && !self.alone && !self.paused
     }
 
     /// Forgets the attempt: its writes are given up.

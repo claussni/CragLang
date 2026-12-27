@@ -229,7 +229,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let unit = Ty::unit(self.db);
         let mut reset = |i, args| self.assign(unit, Rvalue::Intrinsic(i, args));
         reset(Intrinsic::LeaveRegions, vec![marks.regions]);
-        reset(Intrinsic::Unwound, vec![marks.signals]);
+        reset(Intrinsic::Unwound { trapped: true }, vec![marks.signals]);
         reset(Intrinsic::SideReset, marks.side.into());
     }
 

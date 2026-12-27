@@ -48,7 +48,7 @@ use crag_abi::{
 
 use crate::die;
 use crate::fiber::{Fiber, STATUS_TRAPPED, TaskContext, Worker};
-use crate::leave::{Gather, Kept};
+use crate::leave::{Kept, arrive, drops, frame};
 use crate::system::Words;
 use crate::text::make_text;
 
@@ -373,12 +373,6 @@ unsafe extern "C" fn trap_entry(
         };
         if let Some((by, landing)) = unwind(worker, fiber, ret, fp, kinds, Some(&mut stack)) {
             let depth = called_at(fiber, landing.sp);
-            // A handler that the frame there asked for runs no more, that
-            // of a signal or of a box.
-            if (*fiber).disposing.last().is_some_and(|d| d.depth >= depth) {
-                crate::dispose::ended(fiber);
-                crate::dispose::over(&mut *fiber, Worker::heap_and_types(worker).0, depth);
-            }
             // A dispose handler that a trap ends does not stop the code
             // that dropped the box (Specification §13.3), nor what that
             // computes.
@@ -435,19 +429,20 @@ unsafe fn unwind(
     // into that frame lies just above it.
     unsafe {
         let code = Worker::code(worker);
-        let mut gather = Gather::new(worker, fiber);
+        drops(&mut *fiber, Worker::heap_and_types(worker).0);
         loop {
             let at = ret.read();
             let sp = ret as usize + 8;
             // A trap in the handler of a signal that this frame asked for is
             // the frame's own, unlike one in a dispose handler.
-            let signal = gather.fiber.disposing.last().is_some_and(|d| d.signal);
+            let signal = (*fiber).disposing.last().is_some_and(|d| d.signal);
             for &kind in kinds {
                 if signal && kind == HandlerKind::Dispose {
                     continue;
                 }
                 if let Some((pc, offset)) = code.handler(at, kind) {
-                    gather.land(sp, fp);
+                    arrive(worker, fiber, sp, fp);
+                    crate::dispose::left(&*fiber);
                     let sp = fp - offset as usize;
                     return Some((kind, Landing { sp, fp, pc }));
                 }
@@ -455,8 +450,8 @@ unsafe fn unwind(
             if let Some(stack) = &mut stack {
                 code.frames_at(at, stack);
             }
-            let held = code.kept(gather.fiber, at, sp);
-            gather.frame(held, sp, fp);
+            arrive(worker, fiber, sp, fp);
+            frame(&mut *fiber, code.kept(&*fiber, at, sp), sp, fp);
             if fp == 0 {
                 return None;
             }

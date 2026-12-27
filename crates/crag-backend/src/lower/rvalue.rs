@@ -411,8 +411,9 @@ impl<'a, 'db> Lower<'a, 'db> {
 
     /// Emits a signal, `Intrinsic::SignalEmit` with its operand, runs the
     /// handler of one, `Intrinsic::SignalRun`, or does what waited for the
-    /// end of a block, `Intrinsic::SignalDrain` (§11.3). A trap in a signal handler, or a rerun, goes on to the
-    /// `handlers`, as does the trap of a lazy value, `Intrinsic::LazyTrap`.
+    /// end of a block, `Intrinsic::SignalDrain` (§11.3). A trap in a signal
+    /// handler, or a rerun, goes on to the `handlers`, as does the trap of a
+    /// lazy value, `Intrinsic::LazyTrap`.
     pub(super) fn deliver(
         &mut self,
         op: Intrinsic<'db>,

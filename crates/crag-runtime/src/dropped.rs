@@ -32,10 +32,8 @@
 //! signals when it fails.
 //!
 //! A signal handler stays active until every value created under it is gone
-//! (§11.3), so one that ended in the block comes back for what was dropped
-//! and emitted while it was active. The steps say where: a handler is
-//! registered again, with a reference to its environment, before the first
-//! step that needs it, and ends where it ended in the block.
+//! (§11.3), so each step has the handlers that were active at its place
+//! (`leave::Step`), whether or not the block has ended them since.
 
 use std::collections::VecDeque;
 
@@ -45,21 +43,16 @@ use crate::dispose::left;
 use crate::epoch::unpin;
 use crate::fiber::Fiber;
 use crate::heap::Heap;
-use crate::leave::Step;
+use crate::leave::{Act, Step};
 use crate::rc::{Types, release_value};
 
 /// The `atomic` blocks and update closures that the task runs, and what
 /// happened in them.
 #[derive(Default)]
 pub(crate) struct Dropped {
-    steps: VecDeque<Step>,
+    pub(crate) steps: VecDeque<Step>,
     /// Where the steps of each open block begin, the outermost first.
     blocks: Vec<usize>,
-    /// How many signal handlers there were when the outermost block began,
-    /// and how many of those registered since the steps have registered and
-    /// not ended.
-    base: usize,
-    known: usize,
 }
 
 /// A signal emitted in a block.
@@ -69,6 +62,9 @@ pub(crate) struct Signal {
     pub(crate) words: [u64; 2],
     /// The code that delivers it, which takes the first word.
     pub(crate) code: u64,
+    /// Whether a dispose handler emitted it that a trap ended since: a trap
+    /// in its own handler ends no more than that either (§13.3).
+    pub(crate) disposes: bool,
 }
 
 impl Signal {
@@ -105,7 +101,6 @@ impl Dropped {
 /// not asked for, comes before what happens in this one.
 pub(crate) fn open(fiber: &mut Fiber) {
     if !fiber.dropped.in_block() {
-        fiber.dropped.base = fiber.signals.state().0;
         std::mem::swap(&mut fiber.dropped.steps, &mut fiber.leaving.steps);
     }
     let start = fiber.dropped.steps.len();
@@ -114,64 +109,26 @@ pub(crate) fn open(fiber: &mut Fiber) {
 
 /// Takes down an emission in a block.
 pub(crate) fn emitted(fiber: &mut Fiber, heap: &mut Heap, qualifier: u64, signal: Signal) {
-    boxes(fiber, heap);
-    handlers(fiber);
-    let steps = &mut fiber.dropped.steps;
-    steps.push_back(Step::Signal(Some(qualifier), signal));
+    note_drops(fiber, heap);
+    let step = Step {
+        place: fiber.signals.place(),
+        act: Act::Signal(Some(qualifier), signal),
+    };
+    fiber.dropped.steps.push_back(step);
 }
 
 /// Takes down what was dropped in a block since the last time. To be called
 /// before the signal handlers change.
-pub(crate) fn boxes(fiber: &mut Fiber, heap: &mut Heap) {
-    if heap.disposals() != 0 {
-        handlers(fiber);
-        let boxes = Step::Queued(heap.take_disposals());
-        fiber.dropped.steps.push_back(boxes);
-    }
-}
-
-/// Makes the steps register the handlers of the block that are active now.
-fn handlers(fiber: &mut Fiber) {
-    let Dropped {
-        steps, base, known, ..
-    } = &mut fiber.dropped;
-    for k in *base + *known..fiber.signals.state().0 {
-        steps.push_back(Step::Handler(fiber.signals.keep(k)));
-        *known += 1;
-    }
-}
-
-/// Ends the signal handlers past the first `count`, and the hiding past the
-/// first `hidden` ranges.
-pub(crate) fn cut(fiber: &mut Fiber, heap: &mut Heap, count: usize, hidden: usize) {
-    if fiber.dropped.in_block() {
-        boxes(fiber, heap);
-        end(fiber, count);
-    }
-    fiber.signals.cut(count, hidden);
-}
-
-/// Makes the steps end the handlers past the first `count`.
-fn end(fiber: &mut Fiber, count: usize) {
-    let hidden = fiber.signals.state().1;
-    let Dropped {
-        steps, base, known, ..
-    } = &mut fiber.dropped;
-    while *known > 0 && *base + *known > count {
-        *known -= 1;
-        let count = *base + *known;
-        steps.push_back(Step::Handlers { count, hidden });
-        let env = fiber.signals.env(count);
-        if !env.is_null() {
-            steps.push_back(Step::Release(env));
-        }
+pub(crate) fn note_drops(fiber: &mut Fiber, heap: &mut Heap) {
+    if heap.disposals() != 0 && fiber.dropped.in_block() {
+        let step = Step::queued(heap, fiber.signals.place());
+        fiber.dropped.steps.push_back(step);
     }
 }
 
 /// Ends the blocks past the first `count`, all in the same way, and gives up
 /// what the task read there. With the outermost, the task borrows no value any
-/// more, and what waited for it is next to do. The code of the block may have
-/// been left with its handlers registered: they are set aside meanwhile.
+/// more, and what waited for it is next to do.
 pub(crate) fn close(
     fiber: &mut Fiber,
     heap: &mut Heap,
@@ -186,21 +143,20 @@ pub(crate) fn close(
     let inner = count != 0;
     if fiber.dropped.steps.len() > start && !(inner && outcome == Outcome::Commit) {
         let steps = &mut fiber.dropped.steps;
-        for step in steps.split_off(start) {
-            match step {
-                Step::Signal(Some(qualifier), signal) => match (outcome, qualifier) {
+        for mut step in steps.split_off(start) {
+            if let Act::Signal(decided @ Some(_), _) = &mut step.act {
+                match (outcome, decided.unwrap_or_default()) {
                     (Outcome::Commit, SIGNAL_PLAIN | SIGNAL_OK)
                     | (Outcome::Fail, SIGNAL_FAIL)
-                    | (Outcome::Discard, SIGNAL_RETRY) => {
-                        steps.push_back(Step::Signal(None, signal));
+                    | (Outcome::Discard, SIGNAL_RETRY) => *decided = None,
+                    (Outcome::Fail, SIGNAL_RETRY) if inner => {}
+                    _ => {
+                        steps.extend(step.give_up(heap, types));
+                        continue;
                     }
-                    (Outcome::Fail, SIGNAL_RETRY) if inner => {
-                        steps.push_back(Step::Signal(Some(qualifier), signal));
-                    }
-                    _ => signal.give_up(heap, types),
-                },
-                step => steps.push_back(step),
+                }
             }
+            steps.push_back(step);
         }
     }
     while let Some((mut words, list, _)) = fiber.taken.pop_if(|t| t.2 > count) {
@@ -212,12 +168,13 @@ pub(crate) fn close(
         return;
     }
     unpin(&fiber.ctx, heap);
-    if heap.disposals() != 0 || !fiber.dropped.steps.is_empty() {
-        boxes(fiber, heap);
-        let base = fiber.dropped.base;
-        end(fiber, base);
+    // Its own frees are the last thing in it.
+    if heap.disposals() != 0 {
+        let step = Step::queued(heap, fiber.signals.place());
+        fiber.dropped.steps.push_back(step);
+    }
+    if !fiber.dropped.steps.is_empty() {
         let mut steps = std::mem::take(&mut fiber.dropped.steps);
-        steps.extend(fiber.signals.set_aside(base).map(Step::Aside));
         steps.append(&mut fiber.leaving.steps);
         fiber.leaving.steps = steps;
     }

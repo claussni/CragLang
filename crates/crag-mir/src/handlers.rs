@@ -77,7 +77,7 @@ impl Handlers {
         set.extend(registers(statement));
         if let Statement::Assign(
             _,
-            Rvalue::Intrinsic(Intrinsic::SignalReset | Intrinsic::Unwound, args),
+            Rvalue::Intrinsic(Intrinsic::SignalReset | Intrinsic::Unwound { .. }, args),
         ) = statement
             && let Some(Operand::Local(mark)) = args.first()
         {

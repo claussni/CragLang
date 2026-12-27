@@ -442,7 +442,7 @@ impl Leaving {
     pub(crate) fn before(&self, statement: &Statement<'_>, after: bool) -> bool {
         match statement {
             Statement::Assign(_, Rvalue::Intrinsic(op, _)) => match op {
-                Intrinsic::Unwound | Intrinsic::TxThrow => true,
+                Intrinsic::Unwound { .. } | Intrinsic::TxThrow => true,
                 Intrinsic::LeaveRegions => after,
                 op => after && op.is_pure(),
             },

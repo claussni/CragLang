@@ -135,6 +135,7 @@ pub fn runtime_fn_addr(func: RuntimeFn) -> usize {
         RuntimeFn::TextConcat => text::rt_text_concat as *const () as usize,
         RuntimeFn::TextEquals => text::rt_text_equals as *const () as usize,
         RuntimeFn::TextShow => text::rt_text_show as *const () as usize,
+        RuntimeFn::Drain => dispose::rt_drain as *const () as usize,
         RuntimeFn::Disposal => dispose::rt_disposal as *const () as usize,
         RuntimeFn::Leave => leave::rt_leave as *const () as usize,
         RuntimeFn::Unwound => leave::rt_unwound as *const () as usize,

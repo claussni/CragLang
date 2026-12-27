@@ -338,7 +338,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.switch_to(handler);
         self.assign(
             unit,
-            Rvalue::Intrinsic(Intrinsic::Unwound, vec![signal_mark]),
+            Rvalue::Intrinsic(Intrinsic::Unwound { trapped: false }, vec![signal_mark]),
         );
         self.assign(
             unit,
