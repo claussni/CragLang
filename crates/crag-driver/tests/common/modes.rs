@@ -117,3 +117,29 @@ pub fn child(name: &str, app: &str, mode: Mode) -> Result<(String, String), Stri
         _ => Err(format!("{name} ({mode:?}): {}\n{out}{err}", output.status)),
     }
 }
+
+/// For programs with `REPEATED`: what the case `name` printed the last time it ran, as
+/// it was not met all the times before.
+pub fn since_met<'a>(out: &'a str, name: &str) -> Vec<&'a str> {
+    let start = format!("{name}: ");
+    let lines: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(&start)).collect();
+    let unmet = lines.iter().rposition(|l| l.starts_with("not met with"));
+    lines[unmet.map_or(0, |at| at + 1)..].to_vec()
+}
+
+/// Cases that need something to happen in time, which other work on the machine can
+/// delay. `met` runs the case for a time or an amount of work, and gives whether it
+/// happened. If not, it runs again with twice as much, and what it printed doesn't
+/// count (`since_met`). After too many times the case prints that it was never met,
+/// which none expects.
+pub const REPEATED: &str = r#"
+fn repeated(name: Str, start: Int, met: (Int) -> Bool) -> () {
+  var n = start
+  for i in 1..8 {
+    if met(n) { return () }
+    printLine("{name}: not met with {n}")
+    n = n * 2
+  }
+  printLine("{name}: never met")
+}
+"#;
