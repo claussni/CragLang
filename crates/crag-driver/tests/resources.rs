@@ -40,11 +40,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use crag_driver::{Project, Repl, Scratch, check};
+use crag_driver::{Project, Repl, Scratch};
 
-/// The test process ends if the tests take longer than this together. They take
-/// minutes, and several times as long beside other builds.
-const WATCHDOG_SECS: u64 = 1800;
+/// The test process ends if the tests take longer than this together. They take a
+/// few minutes, and longer beside other builds.
+const WATCHDOG_SECS: u64 = 600;
 
 const MANIFEST: &str = "package demo 0.1\nruntime 0.0\n";
 
@@ -97,14 +97,11 @@ fn diagnose_modules(name: &str, modules: &[(&str, &str)]) -> Vec<(String, String
     common::watchdog(WATCHDOG_SECS, "the resource checks hung");
     let mut files = vec![("package.crag", MANIFEST)];
     files.extend_from_slice(modules);
-    let dir = common::project(&format!("res-{name}"), &files);
-    let project = Project::load(&dir).unwrap();
-    let found = check(&project)
+    let files: Vec<_> = files
         .iter()
-        .map(|d| (d.code.to_string(), d.message.clone()))
+        .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
         .collect();
-    let _ = std::fs::remove_dir_all(&dir);
-    found
+    common::diagnose(&format!("res-{name}"), &files).unwrap()
 }
 
 fn codes(found: &[(String, String)]) -> Vec<&str> {
@@ -175,6 +172,14 @@ fn run_modules(name: &str, modules: &[(&str, &str)], set: &[&str]) -> Output {
     output
 }
 
+/// The variables set in each mode: both tiers, each without torture and with.
+const MODES: [&[&str]; 4] = [
+    &[],
+    &["CRAG_TORTURE"],
+    &["CRAG_OPT"],
+    &["CRAG_TORTURE", "CRAG_OPT"],
+];
+
 /// What goes wrong when the project runs in both tiers, each with torture and
 /// without: every run should succeed and print the lines of `expected`, in this
 /// order or, with `sorted`, in any.
@@ -184,14 +189,8 @@ fn wrong_runs(
     expected: &[String],
     sorted: bool,
 ) -> Vec<String> {
-    let modes: [&[&str]; 4] = [
-        &[],
-        &["CRAG_TORTURE"],
-        &["CRAG_OPT"],
-        &["CRAG_TORTURE", "CRAG_OPT"],
-    ];
     let mut wrong = Vec::new();
-    for set in modes {
+    for set in MODES {
         let output = run_modules(name, modules, set);
         let found = stdout(&output);
         let mut lines: Vec<&str> = found.lines().collect();
@@ -2372,6 +2371,11 @@ fn main() -> () {
 
 /// Runs each case in the program of `code` in all four modes. `direct` and
 /// `through` name the lines with the narrower result and with that of the form.
+///
+/// The cases of one mode run in one process, since each pays for the check of
+/// `std`: every case is a module, whose `main` the program calls after a
+/// heading. If they don't all print what they should, each runs alone in all
+/// modes, to tell which goes wrong.
 fn narrower_results(
     kind: &str,
     code: &str,
@@ -2379,46 +2383,98 @@ fn narrower_results(
     direct: &[&str],
     through: &[&str],
 ) {
-    let run = |case: &Narrower| {
-        let app = format!("{NARROWER_TYPES}{code}")
-            .replace("$R", case.narrow)
-            .replace("$W", case.wide)
-            .replace("$V", case.value)
-            .replace("$D", case.direct)
-            .replace("$B", case.shown);
-        let [narrow, wide] = case.prints;
-        let mut expected: Vec<String> = Vec::new();
-        expected.extend(direct.iter().map(|line| format!("{line} {narrow}")));
-        expected.extend(through.iter().map(|line| format!("{line} {wide}")));
-        if case.name == "Disposed" {
-            let each = format!("disposed {narrow}");
-            expected.extend(expected.clone().iter().map(|_| each.clone()));
-        }
-        expected.sort_unstable();
-        let name = format!("narrower-{kind}-{}", case.name);
-        wrong_runs(&name, &[("app.crag", &app)], &expected, true)
-    };
-    // A few at a time: each run is a process that compiles.
-    let mut groups: [Vec<&Narrower>; 4] = Default::default();
-    for (at, case) in cases.iter().enumerate() {
-        groups[at % 4].push(case);
-    }
-    let wrong: Vec<String> = std::thread::scope(|scope| {
-        let runs: Vec<_> = groups
+    let programs: Vec<(&str, String, Vec<String>)> = cases
+        .iter()
+        .map(|case| {
+            let app = format!("{NARROWER_TYPES}{code}")
+                .replace("$R", case.narrow)
+                .replace("$W", case.wide)
+                .replace("$V", case.value)
+                .replace("$D", case.direct)
+                .replace("$B", case.shown);
+            let [narrow, wide] = case.prints;
+            let mut expected: Vec<String> = Vec::new();
+            expected.extend(direct.iter().map(|line| format!("{line} {narrow}")));
+            expected.extend(through.iter().map(|line| format!("{line} {wide}")));
+            if case.name == "Disposed" {
+                let each = format!("disposed {narrow}");
+                expected.extend(expected.clone().iter().map(|_| each.clone()));
+            }
+            expected.sort_unstable();
+            (case.name, app, expected)
+        })
+        .collect();
+    // The modes run beside each other.
+    let together: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = MODES
             .iter()
-            .map(|group| {
-                scope.spawn(|| group.iter().flat_map(|case| run(case)).collect::<Vec<_>>())
+            .enumerate()
+            .map(|(at, set)| {
+                let name = format!("narrower-{kind}-{at}");
+                let programs = &programs;
+                scope.spawn(move || wrong_together(&name, programs, set))
             })
             .collect();
-        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        runs.into_iter().filter_map(|r| r.join().unwrap()).collect()
     });
-    assert!(
-        wrong.is_empty(),
-        "{} of {} runs go wrong:\n{}",
-        wrong.len(),
-        cases.len() * 4,
-        wrong.join("\n")
+    if together.is_empty() {
+        return;
+    }
+    let alone: Vec<String> = programs
+        .iter()
+        .flat_map(|(name, app, expected)| {
+            let name = format!("narrower-{kind}-{name}");
+            wrong_runs(&name, &[("app.crag", app)], expected, true)
+        })
+        .collect();
+    panic!(
+        "alone, {} of {} runs go wrong:\n{}\ntogether:\n{}",
+        alone.len(),
+        programs.len() * MODES.len(),
+        alone.join("\n"),
+        together.join("\n")
     );
+}
+
+/// What goes wrong when the programs, each with its name and the sorted lines
+/// it prints, run one after the other in one process in the mode `set`.
+fn wrong_together(
+    name: &str,
+    programs: &[(&str, String, Vec<String>)],
+    set: &[&str],
+) -> Option<String> {
+    let mut main = "import std.io\n".to_string();
+    let mut calls = String::new();
+    let mut files = Vec::new();
+    for (at, (case, app, _)) in programs.iter().enumerate() {
+        main += &format!("import demo.case{at}.{{main as main{at}}}\n");
+        calls += &format!("  printLine(\"== {case}\")\n  main{at}()\n");
+        let module = app.replace("\nfn main()", "\npub fn main()");
+        files.push((format!("case{at}.crag"), module));
+    }
+    main += &format!("\nfn main() -> () {{\n{calls}}}\n");
+    files.push(("app.crag".into(), main));
+    let modules: Vec<_> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+    let output = run_modules(name, &modules, set);
+    let printed = stdout(&output);
+    // What each program printed, by its heading; nothing comes before the first.
+    let mut found: Vec<(&str, Vec<String>)> = Vec::new();
+    for line in printed.lines() {
+        match (line.strip_prefix("== "), found.last_mut()) {
+            (Some(case), _) => found.push((case, Vec::new())),
+            (None, Some((_, lines))) => lines.push(line.to_string()),
+            (None, None) => found.push(("no heading", vec![line.to_string()])),
+        }
+    }
+    for (_, lines) in &mut found {
+        lines.sort_unstable();
+    }
+    let expected: Vec<(&str, Vec<String>)> = programs
+        .iter()
+        .map(|(case, _, lines)| (*case, lines.clone()))
+        .collect();
+    (!output.status.success() || found != expected)
+        .then(|| format!("{name} {set:?}: {}\n{}", output.status, all_of(&output)))
 }
 
 #[test]
