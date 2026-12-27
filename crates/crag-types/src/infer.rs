@@ -36,6 +36,7 @@
 //! than guessed.
 
 use std::collections::HashMap;
+use std::mem::discriminant;
 
 use crag_db::Db;
 use crag_hir::{
@@ -48,18 +49,19 @@ use crate::case::{Checker, PatternMatrix};
 use crate::def::SigParam;
 use crate::def::{
     HeaderKind, TypeLowerer, alias_target, place_positional, prelude_item, signature, type_header,
-    value_type,
 };
 use crate::derive::{Derived, derived_op};
-use crate::effect::{EffectSet, Inferred, Walker};
+use crate::effect::{EffectSet, Inferred, Walker, named_effects};
 use crate::escape::{EscapeLevel, EscapeWalker, Escapes};
 use crate::generic::{
-    CallSite, Filling, FitError, Instance, Slot, Unstated, Written, bind, check_markers,
-    function_at, instantiate, mentions, slots, type_param_names, written_show,
+    CallSite, Filling, FitError, Instance, Slot, Written, bind, check_markers, function_at,
+    instantiate, mentions, slots, type_param_names, written_show,
 };
 use crate::group::{
-    GroupMember, error_type, function_effects, group_of, param_escapes, result_type,
+    Solving, error_type, function_effects, param_escapes, reported_for_group, result_in, stated_in,
+    value_in,
 };
+use crate::handler::clause_functions;
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{declared_fields, fields_of, is_subtype, join, normalize};
 use crate::resource::resource_cell;
@@ -78,43 +80,62 @@ mod select;
 mod stmt;
 mod value;
 
-/// The types of one body. Runs apart from `body_types` for the queries
-/// that ask for a success type or a value's type.
-pub fn infer<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> InferenceResult<'db> {
-    infer_in_group(db, program, owner, &[])
-}
-
-/// As `infer`, with the check that what fills a form gives no error
-/// that neither its signature states nor the form allows (`Infer::check_forms`). That needs the errors
-/// that every function leaves to inference, and those need `infer` of its
-/// body, so only the final types of a body ask for them.
+/// The types of one body, once the groups of what it uses are solved, with
+/// the check that what fills a form gives no error that neither its
+/// signature states nor the form allows (`Infer::check_forms`).
 pub fn infer_checked<'db>(
     db: &'db dyn Db,
     program: Program,
     owner: Owner<'db>,
 ) -> InferenceResult<'db> {
-    infer_body(db, program, owner, &[], true)
+    let (mut result, _) = infer_body(db, program, owner, None, &[]);
+    let of_form = |e: &TypeError<'db>| matches!(e.kind, ErrorKind::Unstated(_));
+    let refused: Vec<ExprId> = result
+        .errors
+        .iter()
+        .filter(|e| of_form(e))
+        .filter_map(|e| match e.site {
+            Site::Expr(id) if result.callees.iter().any(|(e, _)| *e == id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    // What a refused call gives is not known, so an error that is none once
+    // that is left open follows from it.
+    if !refused.is_empty() && result.errors.iter().any(|e| !of_form(e)) {
+        let (open, _) = infer_body(db, program, owner, None, &refused);
+        result.errors.retain(|e| {
+            let same = |o: &TypeError<'db>| {
+                o.site == e.site && discriminant(&o.kind) == discriminant(&e.kind)
+            };
+            of_form(e) || open.errors.iter().any(same)
+        });
+    }
+    result
 }
 
-/// The types of one body while the errors of its group are solved: a call
-/// of a member of `group` gives its written success type and the errors
-/// found so far (§11.5.2).
-pub fn infer_in_group<'db>(
+/// The types of one body while its group is solved (§11.5.2), with the
+/// functions and values it uses: what the solution so far says of a member
+/// of the group holds, and the errors are not all there.
+pub(crate) fn infer_in_group<'db>(
     db: &'db dyn Db,
     program: Program,
     owner: Owner<'db>,
-    group: &[GroupMember<'db>],
-) -> InferenceResult<'db> {
-    infer_body(db, program, owner, group, false)
+    solving: &Solving<'db>,
+) -> (InferenceResult<'db>, Uses<'db>) {
+    infer_body(db, program, owner, Some(solving), &[])
 }
+
+/// Functions and module-level values, each with the expression that uses it,
+/// where one does.
+pub type Uses<'db> = Vec<(ItemId<'db>, Option<ExprId>)>;
 
 fn infer_body<'db>(
     db: &'db dyn Db,
     program: Program,
     owner: Owner<'db>,
-    group: &[GroupMember<'db>],
-    checked: bool,
-) -> InferenceResult<'db> {
+    solving: Option<&Solving<'db>>,
+    refused: &[ExprId],
+) -> (InferenceResult<'db>, Uses<'db>) {
     let body = hir_body(db, program, owner);
     let generic_owner = match owner {
         Owner::Item(item) => Some(item),
@@ -135,6 +156,7 @@ fn infer_body<'db>(
         iterations: Vec::new(),
         shows: Vec::new(),
         built: Vec::new(),
+        ranges: Vec::new(),
         sent: Vec::new(),
         consumes: Vec::new(),
         trap_handlers: Vec::new(),
@@ -146,7 +168,8 @@ fn infer_body<'db>(
         range: prelude_item(db, program, "Range").map(|e| type_identity(db, program, e)),
         range_from: prelude_item(db, program, "RangeFrom").map(|e| type_identity(db, program, e)),
         module: owner.module(db),
-        group,
+        solving,
+        refused,
         error: error_type(db, program),
         generic: generic_owner.filter(|&item| *item.kind(db) == ItemKind::Function),
         embed: generic_owner.filter(|&item| *item.kind(db) == ItemKind::Embed),
@@ -159,7 +182,7 @@ fn infer_body<'db>(
                 let ty = cx.module_value();
                 // Module-level bindings hold only Solid values (§5.5); a
                 // REPL session's may hold any.
-                if let (Some(ty), Some(root)) = (ty, body.root)
+                if let (Some(ty), Some(root), None) = (ty, body.root, solving)
                     && item.module(db).path(db) != crag_hir::SESSION
                     && let Err(why) = crate::marker::solid(db, program, ty)
                 {
@@ -182,7 +205,7 @@ fn infer_body<'db>(
             None
         }
     };
-    if checked {
+    if solving.is_none() {
         cx.check_forms();
     }
     // Effects matter for what runs: functions, tests, module-level values,
@@ -234,28 +257,32 @@ fn infer_body<'db>(
             );
             let walked = walker.walk_body();
             cx.lower.errors.extend(walked.errors);
-            let captures = crate::marker::capture_errors(db, program, body, &cx.bindings);
-            cx.lower.errors.extend(captures);
-            // The resources of the body, with the closures that escape
-            // known (Chapter 23).
-            let resources = crate::resource::Checker {
-                db,
-                program,
-                owner,
-                body,
-                exprs: &cx.exprs,
-                bindings: &cx.bindings,
-                callees: &cx.callees,
-                consumes: &cx.consumes,
-                escapes: &walked.escapes,
-                result,
-            };
-            cx.lower.errors.extend(resources.check());
+            // What only checks waits for the solution, which it may ask for.
+            if solving.is_none() {
+                let captures = crate::marker::capture_errors(db, program, body, &cx.bindings);
+                cx.lower.errors.extend(captures);
+                // The resources of the body, with the closures that escape
+                // known (Chapter 23).
+                let resources = crate::resource::Checker {
+                    db,
+                    program,
+                    owner,
+                    body,
+                    exprs: &cx.exprs,
+                    bindings: &cx.bindings,
+                    callees: &cx.callees,
+                    consumes: &cx.consumes,
+                    escapes: &walked.escapes,
+                    result,
+                };
+                cx.lower.errors.extend(resources.check());
+            }
             walked.escapes
         }
     };
     crate::resource::widenings(db, program, &mut cx.lower.errors);
-    InferenceResult {
+    let uses = solving.map_or(Vec::new(), |solving| cx.uses(solving));
+    let result = InferenceResult {
         exprs: cx.exprs,
         pats: cx.pats,
         bindings: cx.bindings,
@@ -272,6 +299,19 @@ fn infer_body<'db>(
         effects,
         escapes,
         errors: cx.lower.errors,
+    };
+    (result, uses)
+}
+
+/// The generic functions that a callee calls.
+fn instances<'a, 'db>(callee: &'a Callee<'db>) -> Vec<&'a Instance<'db>> {
+    match callee {
+        Callee::Instance(instance) => vec![instance],
+        Callee::Dispatch(dispatch) => {
+            let arms = dispatch.arms.iter();
+            arms.flat_map(|arm| instances(&arm.callee)).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -308,6 +348,9 @@ struct Infer<'a, 'db> {
     /// The generic types that values are built of, with what fills their
     /// bounds.
     built: Vec<(ExprId, Instance<'db>)>,
+    /// The ranges of types that have a `next` and a `compare` of their own,
+    /// by the range.
+    ranges: Vec<(ExprId, Iteration<'db>)>,
     trap_handlers: Vec<(ExprId, Ty<'db>)>,
     sent: Vec<ExprId>,
     /// The consume calls made on a resource binding (§23.3.4).
@@ -332,9 +375,10 @@ struct Infer<'a, 'db> {
     range_from: Option<ItemId<'db>>,
     /// The module of the body, whose scope says which types are discrete.
     module: ModuleId,
-    /// While a group's errors are solved, the errors of its members so
-    /// far.
-    group: &'a [GroupMember<'db>],
+    /// While the body's group is solved, what is known of its members.
+    solving: Option<&'a Solving<'db>>,
+    /// The calls whose results are left open, each being refused already.
+    refused: &'a [ExprId],
     /// The prelude's `Error` (§8.1).
     error: Option<Ty<'db>>,
     /// The function being checked, whose type parameters are opaque here
@@ -433,28 +477,23 @@ impl<'a, 'db> Infer<'a, 'db> {
 
     /// Reports each use of a form that a function fills which can also give
     /// an error neither its signature states nor the form allows (§4 item 3).
+    /// What the form says is what the use gives all the same, so no other
+    /// function's error follows from this one.
     fn check_forms(&mut self) {
-        let (db, program) = (self.db, self.program);
+        let (db, program, at) = (self.db, self.program, self.call_site());
         let mut uses = Vec::new();
         for (id, callee) in &self.callees {
-            let called: Vec<_> = match callee {
-                Callee::Dispatch(dispatch) => dispatch.arms.iter().map(|a| &a.callee).collect(),
-                callee => vec![callee],
-            };
-            for callee in called {
-                if let Callee::Instance(instance) = callee {
-                    uses.push((*id, instance.unstated(db, program)));
-                }
-            }
+            let instances = instances(callee).into_iter();
+            uses.extend(instances.map(|i| (*id, i.unstated(db, program, at))));
         }
         for (id, instance) in &self.built {
-            uses.push((*id, instance.unstated(db, program)));
+            uses.push((*id, instance.unstated(db, program, at)));
         }
         let text = self.builtin(Builtin::Str);
         for (id, show) in &self.shows {
-            uses.push((*id, show.unstated(db, program, text)));
+            uses.push((*id, show.unstated(db, program, text, at)));
         }
-        for (id, iteration) in &self.iterations {
+        for (id, iteration) in self.ranges.iter().chain(&self.iterations) {
             let never = Ty::never(db);
             let functions = match iteration {
                 Iteration::Stepped { next, compare } => {
@@ -465,37 +504,71 @@ impl<'a, 'db> Infer<'a, 'db> {
                 Iteration::Listed(list) => vec![(list, never)],
             };
             let functions = functions.into_iter();
-            uses.extend(functions.map(|(f, allowed)| (*id, f.unstated(db, program, allowed))));
+            uses.extend(functions.map(|(f, allowed)| (*id, f.unstated(db, program, allowed, at))));
         }
-        let mut found: Vec<(ExprId, Unstated<'db>)> = Vec::new();
+        let mut found: Vec<ExprId> = Vec::new();
         for (id, unstated) in uses {
             if let Some(unstated) = unstated
-                && !found.iter().any(|(e, _)| *e == id)
+                && !found.contains(&id)
             {
-                found.push((id, unstated));
+                found.push(id);
+                self.error(Site::Expr(id), ErrorKind::Unstated(unstated));
             }
         }
-        // What such a call gives is not known, so an error in what is made of
-        // it follows from this one.
-        let body = self.body;
-        let calls = |e: ExprId| {
-            matches!(
-                body.expr(e),
-                Expr::Call { .. }
-                    | Expr::MethodCall { .. }
-                    | Expr::TypedCall { .. }
-                    | Expr::Field { .. }
-            )
+    }
+
+    /// The functions and module-level values that the body uses, itself or
+    /// through a form, and those whose types it waited for in vain.
+    fn uses(&self, solving: &Solving<'db>) -> Uses<'db> {
+        let mut uses = Vec::new();
+        let add = |uses: &mut Uses<'db>, id: ExprId, by: &Filling<'db>| {
+            let functions = by.functions().into_iter();
+            uses.extend(functions.map(|f| (f, Some(id))));
         };
-        self.lower.errors.retain(|error| match error.site {
-            Site::Expr(e) => !found
-                .iter()
-                .any(|(id, _)| e == *id || calls(e) && body.children(e).contains(id)),
-            _ => true,
-        });
-        for (id, unstated) in found {
-            self.error(Site::Expr(id), ErrorKind::Unstated(unstated));
+        for (i, expr) in self.body.exprs.iter().enumerate() {
+            if let Expr::Name {
+                local: None,
+                item: Some(Resolution::Value { value: Some(v), .. }),
+                ..
+            } = expr
+            {
+                uses.push((*v, Some(ExprId(i as u32))));
+            }
         }
+        for (id, callee) in &self.callees {
+            if let Callee::Function(f) = callee {
+                uses.push((*f, Some(*id)));
+            }
+            if let Callee::Dispatch(dispatch) = callee {
+                let plain = dispatch.arms.iter().filter_map(|arm| match &arm.callee {
+                    Callee::Function(f) => Some((*f, Some(*id))),
+                    _ => None,
+                });
+                uses.extend(plain);
+            }
+            for instance in instances(callee) {
+                add(&mut uses, *id, &Filling::Function(instance.clone()));
+            }
+        }
+        for (id, instance) in &self.built {
+            add(&mut uses, *id, &Filling::Function(instance.clone()));
+        }
+        for (id, show) in &self.shows {
+            add(&mut uses, *id, show);
+        }
+        for (id, iteration) in self.ranges.iter().chain(&self.iterations) {
+            for by in iteration.functions() {
+                add(&mut uses, *id, by);
+            }
+        }
+        if let (Some(_), Some(root)) = (self.embed, self.body.root)
+            && let Some(ty) = self.exprs[root.index()]
+        {
+            let handlers = clause_functions(self.db, self.program, ty, "Embed");
+            uses.extend(handlers.iter().map(|&f| (f, Some(root))));
+        }
+        uses.extend(solving.unknown());
+        uses
     }
 
     fn builtin(&self, builtin: Builtin) -> Ty<'db> {
@@ -665,17 +738,13 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// What a call of `function` gives, or none for a recursive function
     /// without a written success type.
     fn result_of(&self, function: ItemId<'db>) -> Option<Ty<'db>> {
-        if let Some(member) = self.group.iter().find(|m| m.function == function) {
-            let success = signature(self.db, self.program, function).result?;
-            return Some(self.join(success, member.errors));
-        }
-        result_type(self.db, self.program, function)
+        result_in(self.db, self.program, self.solving, function)
     }
 
     /// The levels of `function`'s parameters: of its group's solution so
     /// far while that is solved.
     fn escapes_of(&self, function: ItemId<'db>) -> Vec<EscapeLevel> {
-        match self.group.iter().find(|m| m.function == function) {
+        match self.solving.and_then(|s| s.member(function)) {
             Some(member) => member.escapes.clone(),
             None => param_escapes(self.db, self.program, function).clone(),
         }
@@ -684,7 +753,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// The effects of `function`: of its group's solution so far while
     /// that is solved.
     fn effects_of(&self, function: ItemId<'db>) -> EffectSet {
-        match self.group.iter().find(|m| m.function == function) {
+        match self.solving.and_then(|s| s.member(function)) {
             Some(member) => member.effects,
             None => function_effects(self.db, self.program, function),
         }
@@ -693,10 +762,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// The success type of `function`, which a type-qualified call and
     /// the return-type filter compare (§5.6.1).
     fn success_of(&self, function: ItemId<'db>) -> Option<Ty<'db>> {
-        match signature(self.db, self.program, function).result {
-            Some(success) => Some(success),
-            None => self.result_of(function).map(|r| self.successes_of(r)),
-        }
+        stated_in(self.db, self.program, self.solving, function)
     }
 
     fn module_value(&mut self) -> Option<Ty<'db>> {
@@ -788,6 +854,8 @@ impl<'a, 'db> Infer<'a, 'db> {
             exprs: &self.exprs,
             bindings: &self.bindings,
             callees: &self.callees,
+            shows: &self.shows,
+            iterations: &self.iterations,
             consumes: &self.consumes,
         }
     }
@@ -813,7 +881,14 @@ impl<'a, 'db> Infer<'a, 'db> {
         if let Some(ty) = self.typed.remove(&id) {
             return ty;
         }
-        let ty = self.infer_expr(id, expected);
+        let outer = self.solving.map(|s| s.asks_for(Some(id)));
+        let mut ty = self.infer_expr(id, expected);
+        if let (Some(solving), Some(outer)) = (self.solving, outer) {
+            solving.asks_for(outer);
+        }
+        if self.refused.contains(&id) {
+            ty = self.err_ty();
+        }
         self.exprs[id.index()] = Some(ty);
         ty
     }

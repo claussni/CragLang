@@ -57,8 +57,8 @@ pub use case::{ListLen, Value};
 pub use decision::{Bindings, DecisionTree, Position, Step, decision_tree};
 pub use def::{
     FieldDef, HeaderKind, SigParam, Signature, TypeDef, TypeDefKind, TypeHeader, alias_target,
-    c_out, c_signature, is_cstr, is_public, place_positional, prelude_item, signature,
-    success_type, type_def, type_header, type_parent, value_type,
+    c_out, c_signature, is_cstr, is_public, place_positional, prelude_item, signature, type_def,
+    type_header, type_parent,
 };
 pub use derive::{Derived, derived_op, derived_parts, hidden_types, opens};
 pub use effect::{EffectSet, Restriction};
@@ -70,7 +70,8 @@ pub use generic::{
 };
 pub use group::{
     Group, GroupMember, callees, error_members, error_type, function_effects, group_errors,
-    group_of, param_escapes, recursion_errors, result_type, success_members,
+    group_of, param_escapes, reaches, recursion_errors, recursive_group, result_type,
+    success_members, success_type, value_type,
 };
 pub use handler::{
     Handler, HandlerCode, Handlers, dispose_handler, lifecycle_handler, type_handlers,

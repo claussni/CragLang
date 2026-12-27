@@ -46,8 +46,10 @@ use crag_hir::{
 
 use crate::body_types;
 use crate::def::{TypeDefKind, TypeLowerer, prelude_item, signature, type_def, type_header};
-use crate::generic::{CallSite, Instance, bind, instantiate_handler};
-use crate::group::{function_effects, result_type};
+use crate::effect::filling_effects;
+use crate::generic::{CallSite, Filling, Instance, bind, instantiate_handler};
+use crate::group::{function_effects, result_type, success_type};
+use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, parent, subst};
 use crate::resource::type_parts;
 use crate::result::{ErrorKind, Site, TypeError};
@@ -84,10 +86,14 @@ pub enum HandlerCode<'db> {
 impl<'db> Handler<'db> {
     /// The type of what the handler gives.
     pub fn result(&self, db: &'db dyn Db) -> Ty<'db> {
-        match self.ty.kind(db) {
-            TyKind::Fn { result, .. } => *result,
-            _ => Ty::error(db),
-        }
+        result_of(db, self.ty)
+    }
+}
+
+fn result_of<'db>(db: &'db dyn Db, function: Ty<'db>) -> Ty<'db> {
+    match function.kind(db) {
+        TyKind::Fn { result, .. } => *result,
+        _ => Ty::error(db),
     }
 }
 
@@ -202,10 +208,7 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
             }
         };
         let name = *functions[0].name(db);
-        let at_type = CallSite {
-            module: *item.module(db),
-            caller: Some(item),
-        };
+        let at_type = CallSite::new(*item.module(db), Some(item));
         let mut fits = Vec::new();
         for &function in &functions {
             for &member in &form.members {
@@ -214,10 +217,26 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
                 }
             }
         }
+        // Of several that fit one member, the most specific one, as for any
+        // form (§5.6.1).
+        if fits.iter().all(|(_, member)| *member == fits[0].1) {
+            let ranked = |function: ItemId<'db>| Ranked {
+                function,
+                module: *function.module(db),
+                params: {
+                    let params = signature(db, program, function).params.iter();
+                    params.map(|p| Some(p.ty)).collect()
+                },
+            };
+            let ranks: Vec<Ranked<'db>> = fits.iter().map(|(i, _)| ranked(i.function)).collect();
+            let best = most_specific(db, program, &ranks);
+            fits = best.into_iter().map(|i| fits[i].clone()).collect();
+        }
         match &fits[..] {
-            [((function, ty), member)] => {
-                let (function, ty, member) = (function.clone(), *ty, *member);
-                if form.pure && function_effects(db, program, function.function).has_effects() {
+            [(function, member)] => {
+                let (function, member) = (Filling::Function(function.clone()), *member);
+                let effects_of = |f| function_effects(db, program, f);
+                if form.pure && filling_effects(&function, &effects_of).has_effects() {
                     error(
                         at,
                         ErrorKind::HandlerNotPure {
@@ -227,6 +246,15 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
                     );
                     continue;
                 }
+                // The clause is a use of the form (§4 item 3).
+                let allowed = result_of(db, member);
+                if let Some(unstated) = function.unstated(db, program, allowed, at_type) {
+                    error(at, ErrorKind::Unstated(unstated));
+                }
+                let Filling::Function(function) = function else {
+                    unreachable!("made above");
+                };
+                let ty = whole_type(db, program, &function);
                 out.handlers.push(Handler {
                     kind,
                     code: HandlerCode::Function(function),
@@ -247,7 +275,7 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
                 at,
                 ErrorKind::Ambiguous {
                     name,
-                    candidates: fits.iter().map(|f| f.0.0.function).collect(),
+                    candidates: fits.iter().map(|(i, _)| i.function).collect(),
                 },
             ),
         }
@@ -281,10 +309,8 @@ pub fn lifecycle_handler<'db>(
         // arguments, so it is instantiated again.
         HandlerCode::Function(function) => {
             let function_args: Vec<Ty<'db>> = function.args.iter().map(|&t| in_args(t)).collect();
-            let at_type = CallSite {
-                module: *item.module(db),
-                caller: args.iter().find_map(|&t| param_owner(db, t)),
-            };
+            let caller = args.iter().find_map(|&t| param_owner(db, t));
+            let at_type = CallSite::new(*item.module(db), caller);
             let function =
                 instantiate_handler(db, program, function.function, &function_args, at_type)
                     .ok()?;
@@ -357,6 +383,30 @@ pub(crate) fn declares_handler<'db>(
             .iter()
             .flat_map(|decl| &decl.handlers)
             .any(|clause| clause_kind(body, clause) == kind)
+}
+
+/// The functions that the clause for a kind of the prelude names in the
+/// declaration of a type, whichever of them it means.
+pub(crate) fn clause_functions<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    kind: &str,
+) -> &'db [ItemId<'db>] {
+    let TyKind::Named(item, _) = ty.kind(db) else {
+        return &[];
+    };
+    let kind = prelude_item(db, program, kind);
+    let body = hir_body(db, program, Owner::Item(*item));
+    let mut clauses = body.type_decl.iter().flat_map(|decl| &decl.handlers);
+    let clause = clauses.find(|clause| kind.is_some() && clause_kind(body, clause) == kind);
+    match clause.map(|clause| body.expr(clause.handler)) {
+        Some(Expr::Name {
+            item: Some(Resolution::Value { functions, .. }),
+            ..
+        }) => functions,
+        _ => &[],
+    }
 }
 
 /// Whether a type has a `Dispose` handler, its own or that of a type it
@@ -446,16 +496,16 @@ pub(crate) fn declaring<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db
     Ty::new(db, TyKind::Named(item, declaring_args(db, program, item)))
 }
 
-/// The instance of `function` that fits a member of a form, if one does,
-/// and its type as a value: a generic function takes the type arguments
-/// the member fixes.
+/// The instance of `function` that by its signature fits a member of a
+/// form, if one does (§4 item 3): a generic function takes the type
+/// arguments the member fixes.
 fn fit<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
     member: Ty<'db>,
-    at: CallSite<'db>,
-) -> Option<(Instance<'db>, Ty<'db>)> {
+    at: CallSite<'_, 'db>,
+) -> Option<Instance<'db>> {
     let ty = function_type(db, program, function)?;
     let count = signature(db, program, function).type_params;
     let mut args = vec![None; count];
@@ -485,10 +535,7 @@ fn fit<'db>(
     if !is_subtype(db, program, ty, member) {
         return None;
     }
-    Some((
-        instantiate_handler(db, program, function, &args, at).ok()?,
-        ty,
-    ))
+    instantiate_handler(db, program, function, &args, at).ok()
 }
 
 /// The form of a kind's handlers for a declaring type.
@@ -533,11 +580,11 @@ fn handler_form<'db>(
     })
 }
 
-/// The type of a function as a value, with its whole result, errors and
-/// all, in its own type parameters.
+/// The type of a function as a value by its signature, in its own type
+/// parameters.
 fn function_type<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> Option<Ty<'db>> {
     let sig = signature(db, program, function);
-    let result = result_type(db, program, function)?;
+    let result = success_type(db, program, function)?;
     let params = sig.params.iter().map(|p| p.ty).collect();
     Some(Ty::new(
         db,
@@ -547,4 +594,21 @@ fn function_type<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) 
             pure: false,
         },
     ))
+}
+
+/// The type of an instance as a value, with its whole result, errors and
+/// all.
+fn whole_type<'db>(db: &'db dyn Db, program: Program, instance: &Instance<'db>) -> Ty<'db> {
+    let function = instance.function;
+    let at_args = |t: Ty<'db>| subst(db, program, t, function, &instance.args);
+    let result = result_type(db, program, function).unwrap_or(Ty::error(db));
+    let params = signature(db, program, function).params.iter();
+    Ty::new(
+        db,
+        TyKind::Fn {
+            params: params.map(|p| at_args(p.ty)).collect(),
+            result: at_args(result),
+            pure: false,
+        },
+    )
 }

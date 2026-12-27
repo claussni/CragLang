@@ -70,7 +70,7 @@ use crate::generic::{
     Filling, FitError, FormBound, MarkerBound, bind, bounds, bounds_follow, form_def, mentions,
     mentions_any, slots, type_param_names,
 };
-use crate::group::stated_result;
+use crate::group::{Solving, stated_in};
 use crate::handler::{HandlerCode, declaring, dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
@@ -591,14 +591,15 @@ fn defines_for_every<'db>(
     form: ItemId<'db>,
     slot: ItemId<'db>,
     ty: Ty<'db>,
+    solving: Option<&Solving<'db>>,
 ) -> bool {
     let TyKind::Named(item, _) = ty.kind(db) else {
         return false;
     };
     defined_with(db, program, function, form, slot, ty).is_some_and(|args| {
-        let given = stated_result(db, program, function);
+        let given = stated_in(db, program, solving, function);
         gives(db, program, (function, &args, given), (form, slot), ty)
-            && bounds_follow(db, program, function, &args, *item)
+            && bounds_follow(db, program, function, &args, *item, solving)
     })
 }
 
@@ -627,10 +628,11 @@ fn defined<'db>(
     item: ItemId<'db>,
     form: ItemId<'db>,
     slot: ItemId<'db>,
+    solving: Option<&Solving<'db>>,
 ) -> bool {
     let ty = declaring(db, program, type_identity(db, program, item));
     functions_of_module(db, program, item, slot)
-        .any(|f| defines_for_every(db, program, f, form, slot, ty))
+        .any(|f| defines_for_every(db, program, f, form, slot, ty, solving))
 }
 
 /// Whether the module of the resource type that `bound` is asked of lacks
@@ -643,12 +645,13 @@ pub(crate) fn lacks_function<'db>(
     program: Program,
     bound: &FormBound<'db>,
     slot: ItemId<'db>,
+    solving: Option<&Solving<'db>>,
 ) -> bool {
     let Some(TyKind::Named(item, _)) = bound.args.first().map(|ty| ty.kind(db)) else {
         return false;
     };
     resource_forms(db, program, *item).contains(&bound.form)
-        && !defined(db, program, *item, bound.form, slot)
+        && !defined(db, program, *item, bound.form, slot, solving)
 }
 
 /// The functions that the type a resource form is asked of has for `slot`:
@@ -974,7 +977,8 @@ pub(crate) fn resource_errors<'db>(
                 // not stand for it (ruling 14 of 2026-12-24).
                 for f in form_functions(db, program, ty) {
                     let filler = tree.items.iter().map(|other| other.id).find(|&other| {
-                        !f.consume && defines_for_every(db, program, other, f.form, f.slot, ty)
+                        !f.consume
+                            && defines_for_every(db, program, other, f.form, f.slot, ty, None)
                     });
                     if let Some((_, consume)) = filler.and_then(|g| consuming(db, program, g))
                         && forms.contains(&f.form)
@@ -994,7 +998,9 @@ pub(crate) fn resource_errors<'db>(
                 for &form in forms {
                     let missing: Vec<Name<'db>> = form_functions(db, program, ty)
                         .iter()
-                        .filter(|f| f.form == form && !defined(db, program, item, form, f.slot))
+                        .filter(|f| {
+                            f.form == form && !defined(db, program, item, form, f.slot, None)
+                        })
                         .map(|f| f.name)
                         .collect();
                     if !missing.is_empty() {

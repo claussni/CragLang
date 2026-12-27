@@ -213,7 +213,7 @@ pub(crate) fn derive<'db>(
     program: Program,
     op: Derived,
     ty: Ty<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
     within: Within<'_, 'db>,
 ) -> Option<Parts<'db>> {
     let around = std::iter::successors(within.asked, |a| a.outer);
@@ -257,7 +257,7 @@ struct Walk<'a, 'db> {
     op: Derived,
     /// What the form's function gives. None without one in the prelude.
     result: Option<Ty<'db>>,
-    at: CallSite<'db>,
+    at: CallSite<'a, 'db>,
     within: Within<'a, 'db>,
     seen: Vec<Ty<'db>>,
     own: Vec<(Part<'db>, Filling<'db>)>,

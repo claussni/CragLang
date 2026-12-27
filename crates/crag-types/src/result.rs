@@ -41,6 +41,15 @@ pub enum Iteration<'db> {
     },
 }
 
+impl<'db> Iteration<'db> {
+    pub(crate) fn functions(&self) -> Vec<&Filling<'db>> {
+        match self {
+            Iteration::Listed(list) => vec![list],
+            Iteration::Stepped { next, compare } => vec![next, compare],
+        }
+    }
+}
+
 /// A `?.` access on a value that can be `Empty` (§6.8).
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct Optional<'db> {

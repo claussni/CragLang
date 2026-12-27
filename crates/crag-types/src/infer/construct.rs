@@ -201,6 +201,9 @@ impl<'a, 'db> Infer<'a, 'db> {
         if shown.is_never(db) || shown.is_error(db) {
             return;
         }
+        if let Some(solving) = self.solving {
+            solving.asks_for(Some(id));
+        }
         match written_show(db, program, shown, self.call_site()) {
             Written::By(show) => self.shows.push((id, show)),
             Written::Walked => {}

@@ -41,7 +41,7 @@ use crag_hir::{
 
 use crate::def::signature;
 use crate::generic::{Filling, Instance};
-use crate::result::{Callee, ErrorKind, Site, TypeError};
+use crate::result::{Callee, ErrorKind, Iteration, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// The effects of a function or a closure: the effects themselves, and
@@ -329,6 +329,10 @@ pub struct Inferred<'a, 'db> {
     pub exprs: &'a [Option<Ty<'db>>],
     pub bindings: &'a [Option<Ty<'db>>],
     pub callees: &'a [(ExprId, Callee<'db>)],
+    /// What writes the interpolated values.
+    pub shows: &'a [(ExprId, Filling<'db>)],
+    /// What the loops call to walk what they iterate.
+    pub iterations: &'a [(ExprId, Iteration<'db>)],
     /// The consume calls made on a resource binding: each takes the
     /// binding's lock, an `ext` access (§23.6).
     pub consumes: &'a [ExprId],
@@ -346,6 +350,9 @@ pub struct Walker<'a, 'db> {
     /// far, or solved.
     pub effects_of: &'a dyn Fn(ItemId<'db>) -> EffectSet,
     consumes: &'a [ExprId],
+    /// By the expression, the functions that the language calls on its
+    /// value.
+    applied: HashMap<ExprId, Vec<&'a Filling<'db>>>,
     by_expr: HashMap<ExprId, usize>,
     /// The value each simple `let` binds.
     values: HashMap<BindingId, ExprId>,
@@ -371,8 +378,17 @@ impl<'a, 'db> Walker<'a, 'db> {
             exprs,
             bindings,
             callees,
+            shows,
+            iterations,
             consumes,
         } = inferred;
+        let mut applied: HashMap<ExprId, Vec<&Filling<'db>>> = HashMap::new();
+        for (e, show) in shows {
+            applied.entry(*e).or_default().push(show);
+        }
+        for (e, iteration) in iterations {
+            applied.entry(*e).or_default().extend(iteration.functions());
+        }
         let by_expr = callees
             .iter()
             .enumerate()
@@ -415,6 +431,7 @@ impl<'a, 'db> Walker<'a, 'db> {
             callees,
             effects_of,
             consumes,
+            applied,
             by_expr,
             values,
             dur_values,
@@ -519,6 +536,21 @@ impl<'a, 'db> Walker<'a, 'db> {
     }
 
     fn walk(&mut self, expr: ExprId, found: &mut Vec<Occurrence>) {
+        self.walk_expr(expr, found);
+        let functions = self.applied.get(&expr).into_iter().flatten();
+        let effects = functions.fold(EffectSet::NONE, |e, f| {
+            e.union(filling_effects(f, self.effects_of))
+        });
+        if !effects.is_empty() {
+            found.push(Occurrence {
+                site: expr,
+                effects,
+                cell: None,
+            });
+        }
+    }
+
+    fn walk_expr(&mut self, expr: ExprId, found: &mut Vec<Occurrence>) {
         let body = self.body;
         match body.expr(expr) {
             // Run where they are called or read.
@@ -702,10 +734,8 @@ impl<'a, 'db> Walker<'a, 'db> {
     /// The effects of a call.
     fn call(&mut self, call: ExprId, callee: &Callee<'db>) -> EffectSet {
         match callee {
-            Callee::Function(f) => self.apply(call, *f, &[]),
-            Callee::Instance(instance) => {
-                self.apply(call, instance.function, &instance.fillings.clone())
-            }
+            Callee::Function(f) => self.apply(call, *f, None),
+            Callee::Instance(instance) => self.apply(call, instance.function, Some(instance)),
             Callee::Slot(k) => EffectSet::slot(*k as usize),
             Callee::Dispatch(dispatch) => dispatch
                 .arms
@@ -753,14 +783,14 @@ impl<'a, 'db> Walker<'a, 'db> {
         effects
     }
 
-    /// The effects of calling `function` with the call's arguments and
-    /// slot fillings. A call of an `is Pure` function must give it no
+    /// The effects of calling `function` with the call's arguments and what
+    /// fills its slots and parts. A call of an `is Pure` function must give it no
     /// effects through what it passes.
     fn apply(
         &mut self,
         call: ExprId,
         function: ItemId<'db>,
-        fillings: &[Filling<'db>],
+        instance: Option<&Instance<'db>>,
     ) -> EffectSet {
         let own = (self.effects_of)(function);
         let by_param = self.by_param(call, function);
@@ -771,14 +801,16 @@ impl<'a, 'db> Walker<'a, 'db> {
                 .fold(EffectSet::NONE, |e, &a| e.union(self.value(a)));
             args.push(e);
         }
-        let mut slots: Vec<EffectSet> = Vec::new();
-        for filling in fillings {
-            slots.push(self.filling(filling));
-        }
+        let slots: Vec<EffectSet> = instance
+            .iter()
+            .flat_map(|i| &i.fillings)
+            .map(|f| filling_effects(f, self.effects_of))
+            .collect();
         let effects = own.substitute(
             &mut |i| args.get(i).copied().unwrap_or(EffectSet::NONE),
             &mut |k| open_slot(slots.get(k)),
         );
+        let effects = instance.map_or(effects, |i| effects.union(part_effects(i, self.effects_of)));
         if !effects.is_empty()
             && hir_body(self.db, self.program, crag_hir::Owner::Item(function)).pure
         {
@@ -798,23 +830,6 @@ impl<'a, 'db> Walker<'a, 'db> {
             }
         }
         effects
-    }
-
-    /// The effects of the function filling a slot.
-    fn filling(&mut self, filling: &Filling<'db>) -> EffectSet {
-        match filling {
-            Filling::Slot(k) => EffectSet::slot(*k as usize),
-            Filling::Function(Instance {
-                function, fillings, ..
-            }) => {
-                let own = (self.effects_of)(*function);
-                let mut slots = Vec::new();
-                for f in fillings {
-                    slots.push(self.filling(f));
-                }
-                own.substitute(&mut |_| EffectSet::all(), &mut |k| open_slot(slots.get(k)))
-            }
-        }
     }
 
     /// The effects of calling a function value: a closure, a local
@@ -865,23 +880,7 @@ impl<'a, 'db> Walker<'a, 'db> {
             // (`tally[Int]`).
             Expr::Name { local: None, .. } | Expr::TypeArgs { .. } => {
                 if let Some(&i) = self.by_expr.get(&expr) {
-                    let callee = self.callees[i].1.clone();
-                    return match callee {
-                        Callee::Function(f) => (self.effects_of)(f).closed(),
-                        Callee::Instance(instance) => {
-                            self.filling(&Filling::Function(instance)).closed()
-                        }
-                        Callee::Slot(k) => EffectSet::slot(k as usize),
-                        Callee::Dispatch(dispatch) => {
-                            dispatch.arms.iter().fold(EffectSet::NONE, |e, arm| {
-                                e.union(match &arm.callee {
-                                    Callee::Function(f) => (self.effects_of)(*f).closed(),
-                                    _ => EffectSet::all(),
-                                })
-                            })
-                        }
-                        _ => EffectSet::all(),
-                    };
+                    return named_effects(&self.callees[i].1, self.effects_of);
                 }
             }
             _ => {}
@@ -1081,6 +1080,58 @@ fn admits_effects<'db>(db: &'db dyn Db, ty: Ty<'db>) -> bool {
         TyKind::Union(members) => members.iter().any(|&m| admits_effects(db, m)),
         _ => false,
     }
+}
+
+/// The effects of calling a declared function used as a value, whose
+/// entries for its parameters no call here replaces.
+pub(crate) fn named_effects<'db>(
+    callee: &Callee<'db>,
+    effects_of: &dyn Fn(ItemId<'db>) -> EffectSet,
+) -> EffectSet {
+    match callee {
+        Callee::Function(f) => effects_of(*f).closed(),
+        Callee::Instance(instance) => instance_effects(instance, effects_of),
+        Callee::Slot(k) => EffectSet::slot(*k as usize),
+        Callee::Dispatch(dispatch) => dispatch.arms.iter().fold(EffectSet::NONE, |e, arm| {
+            e.union(named_effects(&arm.callee, effects_of))
+        }),
+        _ => EffectSet::all(),
+    }
+}
+
+/// The effects of the function that fills a slot, or that the language
+/// calls, with an entry for each slot of the caller it calls.
+pub(crate) fn filling_effects<'db>(
+    filling: &Filling<'db>,
+    effects_of: &dyn Fn(ItemId<'db>) -> EffectSet,
+) -> EffectSet {
+    match filling {
+        Filling::Slot(k) => EffectSet::slot(*k as usize),
+        Filling::Function(instance) => instance_effects(instance, effects_of),
+    }
+}
+
+fn instance_effects<'db>(
+    instance: &Instance<'db>,
+    effects_of: &dyn Fn(ItemId<'db>) -> EffectSet,
+) -> EffectSet {
+    let fillings = instance.fillings.iter();
+    let slots: Vec<EffectSet> = fillings.map(|f| filling_effects(f, effects_of)).collect();
+    effects_of(instance.function)
+        .substitute(&mut |_| EffectSet::all(), &mut |k| open_slot(slots.get(k)))
+        .union(part_effects(instance, effects_of))
+}
+
+/// The effects of the functions that a derived one calls for the parts of
+/// its values (§19.11).
+fn part_effects<'db>(
+    instance: &Instance<'db>,
+    effects_of: &dyn Fn(ItemId<'db>) -> EffectSet,
+) -> EffectSet {
+    let parts = instance.parts.iter();
+    parts.fold(EffectSet::NONE, |e, (_, by)| {
+        e.union(filling_effects(by, effects_of))
+    })
 }
 
 /// The effects of calling a slot, given those of its filling. A slot that

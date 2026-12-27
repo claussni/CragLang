@@ -971,17 +971,14 @@ impl Repl {
         let (key, ty) = root(&self.project, self.session.module, INPUT);
         let db = &self.project.db;
         self.shown_type = (ty != Ty::unit(db)).then(|| ty.display(db));
-        let at = CallSite {
-            module: self.session.module,
-            caller: None,
-        };
+        let at = CallSite::new(self.session.module, None);
         // `()` shows nothing, and a type's own `show` writes its value, as
         // those of its parts write them. The image writes any other, also
         // one that does not fit `Show` or whose `show` may give an error.
         let own = match written_show(db, self.project.program, ty, at) {
             Written::By(show) => {
                 let text = Ty::builtin(db, Builtin::Str);
-                show.unstated(db, self.project.program, text).is_none()
+                show.unstated(db, self.project.program, text, at).is_none()
             }
             Written::Walked | Written::Unfit => false,
         };
