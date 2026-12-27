@@ -133,6 +133,7 @@ impl Slot {
 fn files<'a>(modules: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     common::watchdog(900, "the tests of what fills a form hung");
     let mut files = vec![("package.crag", MANIFEST)];
+    files.retain(|(path, _)| modules.iter().all(|(own, _)| own != path));
     files.extend_from_slice(modules);
     files
 }
@@ -152,7 +153,9 @@ fn stated(modules: &[(&str, &str)]) -> Vec<(String, usize, String)> {
 }
 
 /// The diagnostics of the modules: path, line, code and message. If the compiler
-/// panics, its message, so that a table goes on with its other programs.
+/// panics, its message, so that a table goes on with its other programs. No program
+/// here is ahead of the compiler, so E0901 ("Something the compiler does not support
+/// yet") is wrong in each, whatever else the test looks for.
 fn places(
     name: &str,
     modules: &[(&str, &str)],
@@ -160,7 +163,12 @@ fn places(
     let files = files(modules);
     let found =
         std::panic::catch_unwind(|| common::diagnose_places(&format!("forms-{name}"), &files));
-    found.map_err(|panic| format!("{name}: the compiler panicked: {}", message_of(&*panic)))
+    let found =
+        found.map_err(|panic| format!("{name}: the compiler panicked: {}", message_of(&*panic)))?;
+    match found.iter().any(|(_, _, code, _)| code == "E0901") {
+        true => Err(format!("{name}: E0901 in {found:?}")),
+        false => Ok(found),
+    }
 }
 
 /// What is wrong with the diagnostics of the modules: they should be those the
@@ -640,7 +648,7 @@ fn uses(t: Two) -> () {{
 "#
     );
     refused_where_stated("two", &[("app.crag", &app)], &["risk", "Two", "Worse"]);
-    let found = common::diagnose_places("forms-two", &files(&[("app.crag", &app)]));
+    let found = places("two", &[("app.crag", &app)]).unwrap();
     for (_, _, _, message) in &found {
         assert!(!message.contains("Odd"), "{message}");
     }
@@ -841,7 +849,10 @@ fn both_orders(functions: &[String; 2], rest: &str, marks: &[(&str, &str)]) -> [
 /// `missing` state no result, at the line named `link` or the one named `close`.
 fn wrong_group(name: &str, app: &str, missing: &[&str]) -> Option<String> {
     let modules = [("app.crag", app), ("lib.crag", LIB)];
-    let found = common::diagnose_places(&format!("forms-{name}"), &files(&modules));
+    let found = match places(name, &modules) {
+        Ok(found) => found,
+        Err(message) => return Some(message),
+    };
     let right = match &found[..] {
         [(path, line, code, message)] => {
             let text = app.lines().nth(line.saturating_sub(1)).unwrap_or("");
@@ -851,7 +862,7 @@ fn wrong_group(name: &str, app: &str, missing: &[&str]) -> Option<String> {
                 && code == "E0472"
                 && (text.contains("// @link") || text.contains("// @close"))
                 && [
-                    "show", "equals", "compare", "close", "told", "convert", "step",
+                    "show", "equals", "compare", "close", "told", "convert", "step", "size",
                 ]
                 .iter()
                 .all(|name| after.contains(&format!("`{name}`")) == missing.contains(name))
@@ -992,6 +1003,11 @@ fn an_effect_in_a_cycle_reaches_a_pure_function() {
 
 /// The program with its declarations in every order, each with its number.
 fn orders(name: &str, parts: [&str; 3], rest: &str) -> Vec<(String, String)> {
+    orders_after(&format!("import std.io\n\n{ODD}"), name, parts, rest)
+}
+
+/// As `orders`, with `head` in front: the imports.
+fn orders_after(head: &str, name: &str, parts: [&str; 3], rest: &str) -> Vec<(String, String)> {
     const ORDERS: [[usize; 3]; 6] = [
         [0, 1, 2],
         [0, 2, 1],
@@ -1005,10 +1021,7 @@ fn orders(name: &str, parts: [&str; 3], rest: &str) -> Vec<(String, String)> {
         .enumerate()
         .map(|(at, order)| {
             let parts = order.map(|k| format!("{}\n", parts[k])).concat();
-            (
-                format!("{name}-{at}"),
-                format!("import std.io\n\n{ODD}{parts}{rest}"),
-            )
+            (format!("{name}-{at}"), format!("{head}{parts}{rest}"))
         })
         .collect()
 }
@@ -1024,20 +1037,31 @@ fn message_of(panic: &(dyn std::any::Any + Send)) -> &str {
 
 /// What is wrong when a program that nothing refuses runs: it should print `expected`.
 fn runs_wrong(name: &str, app: &str, expected: &str) -> Option<String> {
-    let ran = std::panic::catch_unwind(|| prints(name, &[("app.crag", app)], expected));
+    modules_run_wrong(name, &[("app.crag", app)], expected)
+}
+
+/// As `runs_wrong`, for the modules given.
+fn modules_run_wrong(name: &str, modules: &[(&str, &str)], expected: &str) -> Option<String> {
+    let ran = std::panic::catch_unwind(|| prints(name, modules, expected));
     ran.err()
         .map(|panic| format!("{name}: it ran wrong: {}", message_of(&*panic)))
 }
 
-/// Asserts of each program that nothing refuses it and that it prints `expected`.
-fn all_print(programs: &[(String, String)], expected: &str) {
-    let wrong: Vec<String> = programs
+/// What is wrong with the programs: nothing should refuse them, and each should print
+/// `expected`.
+fn wrong_prints(programs: &[(String, String)], expected: &str) -> Vec<String> {
+    programs
         .iter()
         .filter_map(|(name, app)| {
             wrong_places(name, &[("app.crag", app)], &[])
                 .or_else(|| runs_wrong(name, app, expected))
         })
-        .collect();
+        .collect()
+}
+
+/// Asserts of each program that nothing refuses it and that it prints `expected`.
+fn all_print(programs: &[(String, String)], expected: &str) {
+    let wrong = wrong_prints(programs, expected);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1381,6 +1405,268 @@ fn an_error_for_recursion_names_only_functions_without_a_written_result() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+const TRANSPORT: &str = "import std.io\nimport std.transport\n\n";
+
+#[test]
+fn an_expr_literal_that_reads_a_module_value_is_a_correct_program() {
+    // §18.6 item 3: "a module-level binding the body reads (§5.5) is a capture too
+    // […] Its value is read when the closure literal makes the `Expr`, which computes
+    // it if nothing has yet", and "Locally, an `Expr[F]` is usable anywhere an `F` is
+    // expected". `limit` writes only an `Int`, so it needs neither `P` nor `show`,
+    // and all results are written (§3.13.1).
+    let mut wrong = Vec::new();
+    let limit = "let limit: Int = \"{1}\".byteCount()\n";
+    let main = "fn main() -> () { printLine(\"{P(n: 1)} {limit}\") }\n";
+    for (name, value, expected) in [("made", "P", "P 1\n"), ("run", "P{e(p.n)}", "P2 1\n")] {
+        let show = format!(
+            "fn show(p: P) -> Str {{\n  \
+             let e: Expr[((Int) -> Int is Pure)] = {{ n: Int -> n + limit }}\n  \"{value}\"\n}}\n"
+        );
+        let parts = ["type P(n: Int)\n", limit, &show];
+        let name = format!("expr-{name}");
+        wrong.extend(wrong_prints(
+            &orders_after(TRANSPORT, &name, parts, main),
+            expected,
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_value_that_depends_on_itself_through_an_expr_literal_is_an_error() {
+    // §18.6 item 3, as above, and §5.5: module-level values "are evaluated at compile
+    // time or once on first use". So `limit` needs `f`, which needs `limit`. It is
+    // reported where `limit` is read, as without the `Expr`.
+    for (name, ty) in [
+        ("expr", "Expr[((Int) -> Int is Pure)]"),
+        ("closure", "((Int) -> Int is Pure)"),
+    ] {
+        let f = format!(
+            "fn f() -> Int {{\n  let e: {ty} = {{ n: Int -> n + limit }} // !E0473\n  e(1)\n}}\n"
+        );
+        let parts = ["let limit = f()\n", &f, "fn main() -> () { }\n"];
+        let name = format!("value-circle-{name}");
+        all_refused(&orders_after(TRANSPORT, &name, parts, ""), &[]);
+    }
+}
+
+#[test]
+fn a_dispose_closure_beside_a_default_that_borrows_is_a_correct_program() {
+    // §11.5: "A type declares its cleanup with an `on Dispose` clause that names a
+    // function or a closure." §23.3.3: a closure's parameter of the type is a borrow,
+    // and "Passing it on to another borrowing parameter is fine". §23.2 rule 5: after
+    // a consume function the "`Dispose` handler does not run", and §23.6: a trap "runs
+    // the `Dispose` handler of every live resource it drops", at once for an
+    // `Immediate` type.
+    let mut wrong = Vec::new();
+    let head = "import std.io\nimport std.resource\n\n";
+    let peek = "fn peek(r: Res) -> Int { r.n }\n";
+    let close = "fn close(r: Res) -> () { printLine(\"closed {r.n}\") }\n";
+    let released = "fn main() -> () {\n  ext r = Res(n: 1)\n  r.close()\n}\n";
+    let dropped = "fn risky(n: Int) -> Int {\n  on Trap { t -> 0 }\n  ext r = Res(n: 1)\n  \
+                   let part = 10 / n\n  r.close()\n  part\n}\n\n\
+                   fn main() -> () {\n  printLine(\"{risky(\"\".byteCount())}\")\n  \
+                   printLine(\"{risky(5)}\")\n}\n";
+    for (name, markers, handler, main, expected) in [
+        (
+            "released",
+            "Closable",
+            "\"dropped\"",
+            released,
+            "closed 1\n",
+        ),
+        (
+            "dropped",
+            "{ Closable, Immediate }",
+            "\"dropped {peek(r)}\"",
+            dropped,
+            "dropped 1\n0\nclosed 1\n2\n",
+        ),
+    ] {
+        let res = format!(
+            "opaque type Res(n: Int, look: (Res) -> Int = {{ r -> peek(r) }}) is {markers}\n  \
+             on Dispose {{ r -> printLine({handler}) }}\n"
+        );
+        let programs = orders_after(head, &format!("dispose-{name}"), [&res, peek, close], main);
+        wrong.extend(wrong_prints(&programs, expected));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_error_the_language_adds_may_have_a_subtype_whose_condition_calls_the_function() {
+    // Three constructs give an error type that the function does not name. §3.10.1:
+    // `Percent(n)` "returns `Percent | Invalid`". §21.7: "The result type of `update`,
+    // `swap`, `empty` and `atomic` on a `dur` includes `StoreError`"; `use` does not
+    // name it. §16.1: "An import may also write a `char*` result as `Str`: the call
+    // […] gives `Str | NotUtf8`". Each function states its result (§3.13.1), and
+    // nothing here needs a value of `Odd` to make one. No store can be opened yet, so
+    // the function with the `dur` parameter (§21.2) is not called.
+    let fine = |body: &str| format!("fn fine(n: Int) -> Bool {{\n{body}}}\n");
+    let odd = |parent: &str| format!("type Odd(..{parent}, n: Int) where fine(n)\n");
+    let main = "fn main() -> () { printLine(\"{fine(3)} {Odd(n: 2).n}\") }\n";
+
+    let small = "type Small = Int where this < 10\n";
+    let body = "  let r = Small(n)\n  [1].map({ x -> r }).count() > 0\n";
+    let parts = [small, &odd("Invalid"), &fine(body)];
+    // `Odd` has the fields of `Invalid` too, among them an `Origin`.
+    let only = "fn main() -> () { printLine(\"{fine(3)}\") }\n";
+    let invalid = orders_after("import std.io\n\n", "adds-invalid", parts, only);
+
+    let body = "  fn stored(d: Dur[Int]) -> Int {\n    let r = atomic { d.use() + n }\n    \
+                [1].map({ x -> r }).count()\n  }\n  n > 0\n";
+    let parts = [&odd("StoreError"), &fine(body), main];
+    let store = orders_after("import std.io\n\n", "adds-store", parts, "");
+
+    let head = "import std.io\nimport std.c\nimport cLib(\"c\").{ strerror(n: CInt) -> Str }\n\n";
+    let body = "  let r = strerror(0)\n  [1].map({ x -> r }).count() > 0\n";
+    let parts = [&odd("NotUtf8"), &fine(body), main];
+    let utf8 = orders_after(head, "adds-utf8", parts, "");
+
+    // §14.5.1: a package's manifest declares its native libraries.
+    let manifest = format!("{MANIFEST}native c \"libc.so.6\"\n");
+    let sbom = "native demo c \"libc.so.6\"\n";
+    let mut wrong = Vec::new();
+    for (programs, native, expected) in [
+        (invalid, false, "True\n"),
+        (store, false, "True 2\n"),
+        (utf8, true, "True 2\n"),
+    ] {
+        for (name, app) in &programs {
+            let mut modules = vec![("app.crag", app.as_str())];
+            if native {
+                modules.extend([("package.crag", manifest.as_str()), ("sbom.crag", sbom)]);
+            }
+            wrong.extend(
+                wrong_places(name, &modules, &[])
+                    .or_else(|| modules_run_wrong(name, &modules, expected)),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_default_or_handler_that_does_not_run_for_a_value_does_not_refuse_it() {
+    // §5.5: a module-level value is "evaluated at compile time or once on first use".
+    // `origin` states its `next`, so making it reads no default, and `base` is made by
+    // its constructor, not by the handler, which is for a resource (§18.4.1 item 4).
+    // So neither value needs itself.
+    let mut wrong = Vec::new();
+    let main = "fn main() -> () { printLine(\"{P(n: 5).next} {origin.next}\") }\n";
+    let parts = [
+        "type P(n: Int, next: Int = origin.n + 1)\n",
+        "let origin = P(n: 1, next: 2)\n",
+        main,
+    ];
+    wrong.extend(wrong_prints(&orders("default-unused", parts, ""), "2 2\n"));
+
+    let parts = [
+        "distinct type Level(n: Int)\n  on Embed { text: Str -> Level(n: base.n) }\n",
+        "let base = Level(n: 1)\n",
+        "fn main() -> () { printLine(\"{base.n}\") }\n",
+    ];
+    wrong.extend(wrong_prints(&orders("handler-unused", parts, ""), "1\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_default_or_condition_that_runs_for_a_value_and_reads_it_is_an_error() {
+    // The other side of the test above: here the default is the value of `next`, and
+    // §3.10.1 checks the condition of every value that is made. Both read `origin`.
+    for (name, ty) in [
+        ("default", "type P(n: Int, next: Int = origin.n + 1)"),
+        ("condition", "type P(n: Int) where n >= origin.n"),
+    ] {
+        let ty = format!("{ty} // !E0473\n");
+        let parts = [&ty, "let origin = P(n: 1)\n", "fn main() -> () { }\n"];
+        all_refused(&orders(&format!("{name}-read"), parts, ""), &[]);
+    }
+}
+
+#[test]
+fn an_overload_that_cannot_take_the_argument_makes_no_function_recursive() {
+    // §3.13.1: functions form a group "when inferring their success types depends on
+    // each other, including through every overload the return-type filter must compare
+    // (§5.6.1)". §5.6: "`T(x)` calls the `convert` that takes `x`", and §5.6.1: "When
+    // several candidates are viable". The overload that calls `step` takes no such
+    // argument, so there is nothing to compare, and §3.13.1: "A function that is not
+    // `pub` may leave its whole return type to inference."
+    let mut wrong = Vec::new();
+    let k = "type K(n: Int)\n";
+    let convert = "fn convert(k: K) { step(k.n) }\n";
+    let main = "fn main() -> () { printLine(\"{K(n: 1).n} {step(3)} {convert(K(n: 4))}\") }\n";
+    for (name, call) in [("type", "Int8(n)"), ("name", "Int8.convert(n)")] {
+        let step = format!("fn step(n: Int) {{ {call} }}\n");
+        let programs = orders(&format!("cannot-{name}"), [k, convert, &step], main);
+        wrong.extend(wrong_prints(&programs, "1 3 4\n"));
+    }
+
+    let text = "fn size(s: Str) -> Int { s.byteCount() }\n";
+    let int = "fn size(n: Int) -> Int { n }\n";
+    let of_k = "fn size(k: K) { step(k.n) }\n";
+    let of_two = "fn size(a: Int, b: Int) { step(a + b) }\n";
+    for (name, other, own, call, value) in [
+        ("plain", text, of_k, "size(\"ab\")", "size(K(n: 1))"),
+        ("qualified", text, of_k, "Int.size(\"ab\")", "size(K(n: 1))"),
+        ("count", int, of_two, "size(n)", "size(0, 2)"),
+    ] {
+        let step = format!("fn step(n: Int) {{ {call} + 1 }}\n");
+        let rest = format!("{k}fn main() -> () {{ printLine(\"{{{value}}}\") }}\n");
+        let programs = orders(&format!("cannot-size-{name}"), [other, own, &step], &rest);
+        wrong.extend(wrong_prints(&programs, "3\n"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_overload_the_return_type_filter_must_compare_makes_its_functions_recursive() {
+    // §3.13.1, as above: "even one the call does not choose […] each member states its
+    // success type […]; the diagnostic names every member missing one". Here the
+    // overload takes the argument, so whether its success type is the one asked for
+    // (§6.3: "choosing among the overloads of `f` those whose success type is `T`") is
+    // a question about `step`.
+    let int = "fn size(n: Int) -> Int { n }\n";
+    let mut wrong = Vec::new();
+    for (name, function, own, call, other) in [
+        (
+            "type",
+            "convert",
+            "fn convert(n: Int) { step(n) }",
+            "Int8(n)",
+            "",
+        ),
+        (
+            "name",
+            "convert",
+            "fn convert(n: Int) { step(n) }",
+            "Int8.convert(n)",
+            "",
+        ),
+        (
+            "size",
+            "size",
+            "fn size(n: Int) { step(n) }",
+            "Int.size(n)",
+            int,
+        ),
+        (
+            "generic",
+            "size",
+            "fn size[T](x: T) { step(1) }",
+            "Int.size(n)",
+            int,
+        ),
+    ] {
+        let own = format!("{own} // @link\n");
+        let step = format!("fn step(n: Int) {{ {call} }} // @close\n");
+        for (name, app) in orders(&format!("must-{name}"), [&own, &step, other], "") {
+            wrong.extend(wrong_group(&name, &app, &[function, "step"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn an_effect_of_a_function_of_a_form_reaches_a_pure_function() {
     // §3.14, as above, without a cycle.
@@ -1644,7 +1930,7 @@ fn a_lifecycle_handler_is_chosen_by_its_signature() {
     // the two errors is reported is not said, but the clause is refused.
     let bytes = "\nfn load(data: Bytes) -> Level { Level(n: 2) }\n";
     let app = format!("{ODD}{}{bytes}", load.replace(" // !E0526", ""));
-    let found = common::diagnose_places("forms-handler-two", &files(&[("app.crag", &app)]));
+    let found = places("handler-two", &[("app.crag", &app)]).unwrap();
     let clause = app
         .lines()
         .position(|line| line.contains("on Embed"))
