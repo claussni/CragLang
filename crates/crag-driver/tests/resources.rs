@@ -2554,6 +2554,50 @@ fn main() -> () {
 }
 
 #[test]
+fn an_unstated_close_error_reaches_the_caller_through_closable() {
+    // §4 item 3: only an error "that neither the signature states nor the form
+    // allows" is wrong at the use, and `Closable` has `consume close(r: T) -> () |
+    // CloseError` (§23.2). So the caller through the form gets the `CloseError` and
+    // handles it by `case` (§8.2). "A consume function ends the resource whatever it
+    // returns", so its `Dispose` handler never runs (§23.2 rule 5).
+    let app = r#"import std.io
+import std.resource
+
+opaque type Conn(n: Int) is { Closable, Immediate } on Dispose abandon
+
+fn abandon(c: Conn) -> () { printLine("abandoned") }
+
+fn close(c: Conn) -> () {
+  printLine("closing {c.n}")
+  if c.n == 0 { return CloseError(message: "broken") }
+  ()
+}
+
+fn good() -> Conn { Conn(n: 1) }
+
+fn broken() -> Conn { Conn(n: 0) }
+
+fn hold[T: Closable](make: () -> T) -> Str {
+  ext c = make()
+  case c.close() {
+    CloseError(message:) -> "failed: {message}"
+    _ -> "closed"
+  }
+}
+
+fn main() -> () {
+  printLine(hold(good))
+  printLine(hold(broken))
+}
+"#;
+    prints(
+        "unstated-close",
+        &[("app.crag", app)],
+        &["closing 1", "closed", "closing 0", "failed: broken"],
+    );
+}
+
+#[test]
 fn a_function_that_returns_more_than_an_ordinary_form_says_does_not_fit_it() {
     // §4 item 3: "A function may return less than the form says, as a function
     // value may (§3.13.3)", where "`S`'s result fits `T`'s". Here the result of

@@ -1,8 +1,8 @@
 // §4 item 3: a function that fills a form "is chosen by its written signature",
-// also where its body can give an error that the signature does not state; "the
-// use that needs the form is an error". So the module of `Two` defines every
-// function of its form (§23.2 rule 3), and a direct call needs no form: it has
-// the result that §8.1 infers.
+// also where its body can give an error "that neither the signature states nor the
+// form allows"; "the use that needs the form is an error". So the module of `Two`
+// defines every function of its form (§23.2 rule 3), and a direct call needs no
+// form: it has the result that §8.1 infers.
 form Looks[T] {
   consume finish(t: T) -> ()
   look(t: T) -> Int

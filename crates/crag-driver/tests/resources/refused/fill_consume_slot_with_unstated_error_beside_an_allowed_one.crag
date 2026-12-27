@@ -1,0 +1,24 @@
+// §4 item 3: "If its body can also give an error that neither the signature states
+// nor the form allows, it stays chosen, and the use that needs the form is an error
+// that names it". `Closable` allows a `CloseError` (§23.2), but this `close` can
+// give a `MakeError` too. [E0526]
+opaque type Conn(n: Int) is Closable
+
+fn conn() -> Conn {
+  Conn(n: 2)
+}
+
+fn close(c: Conn) -> () {
+  if c.n == 0 { return CloseError(message: "broken") }
+  if c.n == 1 { return MakeError(n: 1) }
+  ()
+}
+
+fn hold[T: Closable](make: () -> T) -> () | CloseError {
+  ext c = make()
+  c.close()
+}
+
+fn f() -> () | CloseError {
+  hold(conn)
+}

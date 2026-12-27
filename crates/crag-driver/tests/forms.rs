@@ -15,9 +15,10 @@
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
 //! Which function fills a form (Specification §4 item 3, §4.6, §5.6.1, §19.11;
-//! ruling 52): "It is chosen by its written signature. If its body can also give
-//! an error that the signature does not state, it stays chosen, and the use that
-//! needs the form is an error that names it; no other function takes its place."
+//! ruling 52 and "An unstated error that the form allows fits"): "It is chosen by
+//! its written signature. If its body can also give an error that neither the
+//! signature states nor the form allows, it stays chosen, and the use that needs the
+//! form is an error that names it; no other function takes its place."
 //!
 //! That error is E0526 ("Diagnostic code of ruling 52" in
 //! `docs/agents/decisions.md`). A program says itself where it is refused: a line
@@ -26,6 +27,8 @@
 mod common;
 
 use std::process::Command;
+
+use common::modes::{ALL_MODES, child};
 
 const MANIFEST: &str = "package demo 0.1\nruntime 0.0\nmain demo.app\n";
 
@@ -528,4 +531,124 @@ fn an_overload_without_the_bound_is_chosen_where_the_result_is_wider() {
         point_with(FIELDS[0]).replace("(p: Point) -> Str", "(p: Point) -> Str | Odd")
     );
     prints("wider-tell", &[("app.crag", &app)], "8\n");
+}
+
+/// A form that allows an error, and functions that write only the `Int`.
+/// `Under` gives an error that spreads the allowed one.
+const RISKY: &str = r#"type Odd(..Error, n: Int)
+type Odder(..Odd, m: Int)
+type Worse(..Error, n: Int)
+
+form Risky[T] {
+  risk(x: T) -> Int | Odd
+}
+
+type Point(n: Int)
+
+fn risk(p: Point) -> Int {
+  if p.n == 0 { return Odd(n: 5) }
+  p.n
+}
+
+type Under(n: Int)
+
+fn risk(u: Under) -> Int {
+  if u.n == 0 { return Odder(n: 6, m: 7) }
+  u.n
+}
+
+fn told[T: Risky](x: T) -> Str {
+  case x.risk() {
+    n: Int -> "gave {n}"
+    Odd(n:) -> "odd {n}"
+  }
+}
+
+fn passed[T](x: T) -> Str where Risky[T] { told(x) }
+
+fn value[T: Risky](x: T) -> Str {
+  let f: (T) -> Int | Odd = risk
+  case f(x) {
+    n: Int -> "gave {n}"
+    Odd(n:) -> "odd {n}"
+  }
+}
+"#;
+
+#[test]
+fn an_unstated_error_that_the_form_allows_fits() {
+    // §4 item 3: the use is an error where the body gives an error "that neither the
+    // signature states nor the form allows". Here the form allows it, also by a parent
+    // (§3.13.3: "`S` spreads `T`"), so the call through the form gives it, and "a
+    // result must be handled exhaustively, by `case`" (§8.2), as any other.
+    let app = format!(
+        r#"{RISKY}
+fn main() -> () {{
+  printLine("{{told(Point(n: 1))}}, {{told(Point(n: 0))}}")
+  printLine("{{passed(Point(n: 1))}}, {{passed(Point(n: 0))}}")
+  printLine("{{value(Point(n: 1))}}, {{value(Point(n: 0))}}")
+  printLine("{{told(Under(n: 2))}}, {{told(Under(n: 0))}}")
+  printLine([Point(n: 3), Point(n: 0)].map(told).join(", "))
+}}
+"#
+    );
+    common::watchdog(900, "the tests of what fills a form hung");
+    for mode in ALL_MODES {
+        let (out, err) = child("forms-allowed", &app, mode).unwrap();
+        assert_eq!(
+            out, "gave 1, odd 5\ngave 1, odd 5\ngave 1, odd 5\ngave 2, odd 6\ngave 3, odd 5\n",
+            "{mode:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn of_two_unstated_errors_only_the_one_the_form_does_not_allow_is_named() {
+    // §4 item 3, as above. `Two` can give `Odd`, which `Risky` allows, and `Worse`,
+    // which it doesn't. `Over` gives an `Odd` where the form allows only `Odder`, which
+    // spreads it: a parent does not fit its subtype (§3.13.3).
+    let app = format!(
+        r#"{RISKY}
+type Two(n: Int)
+
+fn risk(t: Two) -> Int {{
+  if t.n == 0 {{ return Odd(n: 1) }}
+  if t.n == 1 {{ return Worse(n: 1) }}
+  t.n
+}}
+
+fn uses(t: Two) -> () {{
+  let a = told(t) // !E0526
+  let b = passed(t) // !E0526
+  let c = value(t) // !E0526
+}}
+"#
+    );
+    refused_where_stated("two", &[("app.crag", &app)], &["risk", "Two", "Worse"]);
+    let found = common::diagnose_places("forms-two", &files(&[("app.crag", &app)]));
+    for (_, _, _, message) in &found {
+        assert!(!message.contains("Odd"), "{message}");
+    }
+
+    let app = format!(
+        r#"{RISKY}
+form Narrow[T] {{
+  slim(x: T) -> Int | Odder
+}}
+
+type Over(n: Int)
+
+fn slim(o: Over) -> Int {{
+  if o.n == 0 {{ return Odd(n: 1) }}
+  o.n
+}}
+
+fn narrow[T: Narrow](x: T) -> Int | Odder {{ x.slim() }}
+
+fn uses(o: Over) -> () {{
+  let a = narrow(o) // !E0526
+}}
+"#
+    );
+    refused_where_stated("over", &[("app.crag", &app)], &["slim", "Over", "Odd"]);
 }

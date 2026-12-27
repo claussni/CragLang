@@ -1,8 +1,9 @@
 // §4 item 3: a function that fills a form "is chosen by its written signature.
-// If its body can also give an error that the signature does not state, it stays
-// chosen, and the use that needs the form is an error that names it". So `Two`
-// has a `look` of the form (§23.2 rule 3), and the declaration is no error, but
-// the call that gives `Two` for a parameter bounded by the form is. [E0526]
+// If its body can also give an error that neither the signature states nor the
+// form allows, it stays chosen, and the use that needs the form is an error that
+// names it". So `Two` has a `look` of the form (§23.2 rule 3), and the declaration
+// is no error, but the call that gives `Two` for a parameter bounded by the form
+// is. [E0526]
 form Looks[T] {
   consume finish(t: T) -> ()
   look(t: T) -> Int
