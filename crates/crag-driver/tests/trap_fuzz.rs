@@ -44,16 +44,19 @@
 //! has tests in `concurrency.rs`.
 //!
 //! `CRAG_FUZZ=100` makes more bodies, `CRAG_FUZZ_SEED=7` others. A failure
-//! prints the seed and the smallest program found that still fails.
+//! prints the seed, what the first run showed, and the smallest program found
+//! that still fails. When running it again shows nothing wrong, it prints the
+//! complete output of the first run instead. A program that does not end is
+//! killed and fails as such, apart from the wrong results.
 
 mod common;
 
 use std::collections::HashMap;
 use std::fs;
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+
+use common::modes::{ALL_MODES, Ended, Mode, Ran, run_to_end};
 
 /// xorshift64*: small, seedable and good enough to mix programs.
 struct Rng(u64);
@@ -954,32 +957,6 @@ impl Case {
     }
 }
 
-/// How a child process runs a program.
-#[derive(Clone, Copy, Debug)]
-struct Mode {
-    torture: bool,
-    optimize: bool,
-}
-
-const MODES: [Mode; 4] = [
-    Mode {
-        torture: false,
-        optimize: true,
-    },
-    Mode {
-        torture: true,
-        optimize: true,
-    },
-    Mode {
-        torture: false,
-        optimize: false,
-    },
-    Mode {
-        torture: true,
-        optimize: false,
-    },
-];
-
 /// The program that runs the cases one after the other.
 fn program(cases: &[Case]) -> String {
     let (functions, calls): (String, String) = cases.iter().map(Case::code).unzip();
@@ -989,9 +966,24 @@ fn program(cases: &[Case]) -> String {
 /// What is wrong, with the case and the run that show it when that is known.
 type Wrong = (Option<(usize, usize)>, String);
 
+/// How a run went.
+struct Finding {
+    wrong: Vec<Wrong>,
+    /// It was killed, being stuck or slow; nothing else is known to be wrong.
+    killed: bool,
+    /// All that it printed.
+    output: String,
+}
+
+impl Finding {
+    fn is_fine(&self) -> bool {
+        self.wrong.is_empty()
+    }
+}
+
 /// Runs the cases in one process and compares what they print. Gives the
 /// compiler's errors for a program that is none.
-fn wrong(cases: &[Case], mode: Mode) -> Result<Vec<Wrong>, String> {
+fn run(cases: &[Case], mode: Mode) -> Result<Finding, String> {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let root = common::project(
         &format!("trap-fuzz-{}", RUNS.fetch_add(1, Ordering::Relaxed)),
@@ -1003,47 +995,26 @@ fn wrong(cases: &[Case], mode: Mode) -> Result<Vec<Wrong>, String> {
             ("app.crag", &program(cases)),
         ],
     );
-    let output = |name: &str| fs::File::create(root.join(name)).unwrap();
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_crag"));
-    for (name, on) in [("CRAG_TORTURE", mode.torture), ("CRAG_OPT", mode.optimize)] {
-        command.env_remove(name);
-        if on {
-            command.env(name, "1");
-        }
-    }
-    let mut child = command
-        .arg("run")
-        .current_dir(&root)
-        .stdin(Stdio::null())
-        .stdout(output("out"))
-        .stderr(output("err"))
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let read = |name| String::from_utf8_lossy(&fs::read(root.join(name)).unwrap()).into_owned();
-    let (out, err) = (read("out"), read("err"));
+    let Ran { ended, out, err } = run_to_end(mode.command(), &root);
     let _ = fs::remove_dir_all(&root);
-    // The compiler's errors, before anything ran.
-    if status.is_some_and(|s| s.code() == Some(1)) {
-        return Err(err);
-    }
-    if !status.is_some_and(|s| s.success()) {
-        let status = status.map_or("no end within 30 seconds".into(), |s| s.to_string());
+    let killed = matches!(ended, Ended::Killed(_));
+    let status = match ended {
+        // The compiler's errors, before anything ran.
+        Ended::Exited(status) if status.code() == Some(1) => return Err(err),
+        Ended::Exited(status) if status.success() => None,
+        Ended::Exited(status) => Some(status.to_string()),
+        Ended::Killed(reason) => Some(reason),
+    };
+    let output = format!("{out}{err}");
+    if let Some(status) = status {
         // The last lines tell where it was.
         let last = out.lines().count().saturating_sub(12);
-        let out: Vec<&str> = out.lines().skip(last).collect();
-        return Ok(vec![(None, format!("{status}\n{}\n{err}", out.join("\n")))]);
+        let lines: Vec<&str> = out.lines().skip(last).collect();
+        return Ok(Finding {
+            wrong: vec![(None, format!("{status}\n{}\n{err}", lines.join("\n")))],
+            killed,
+            output,
+        });
     }
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for line in out.lines() {
@@ -1068,14 +1039,26 @@ fn wrong(cases: &[Case], mode: Mode) -> Result<Vec<Wrong>, String> {
             .map(|line| (None, format!("not expected: {line}"))),
     );
     wrong.sort();
-    Ok(wrong)
+    Ok(Finding {
+        wrong,
+        killed: false,
+        output,
+    })
 }
 
-/// The smallest case found that is wrong alone, with what is wrong, or all
-/// the cases when none is.
-fn smallest(cases: &[Case], mode: Mode) -> (Vec<Case>, String) {
-    let found = wrong(cases, mode).unwrap_or_default();
-    let alone = |case: &Case| wrong(std::slice::from_ref(case), mode).unwrap_or_default();
+/// The smallest case found that is wrong alone, with what is wrong. When none
+/// is, all the cases, with the complete output of the run that `first` tells
+/// of, which stays the evidence.
+fn smallest(cases: &[Case], mode: Mode, first: &Finding) -> (Vec<Case>, String) {
+    let found = &first.wrong;
+    if first.killed {
+        // Each smaller program that hangs would take its time again.
+        return (cases.to_vec(), list(found));
+    }
+    let alone = |case: &Case| {
+        let again = run(std::slice::from_ref(case), mode);
+        again.map_or_else(|_| Vec::new(), |f| f.wrong)
+    };
     // Without a statement that narrows a union, others may be refused.
     let fails = |case: &Case| !alone(case).is_empty();
     let run_of = |&(id, by): &(usize, usize)| {
@@ -1101,7 +1084,12 @@ fn smallest(cases: &[Case], mode: Mode) -> (Vec<Case>, String) {
         }),
     };
     let Some(mut case) = single else {
-        return (cases.to_vec(), list(&found));
+        let what = list(found);
+        let what = format!(
+            "{what}\nNo case is wrong when it runs again alone. All that the run printed:\n{}",
+            first.output
+        );
+        return (cases.to_vec(), what);
     };
     let mut k = case.statements.len();
     while k > 0 {
@@ -1119,7 +1107,11 @@ fn smallest(cases: &[Case], mode: Mode) -> (Vec<Case>, String) {
             case = less;
         }
     }
-    let what = list(&alone(&case));
+    let what = format!(
+        "{}\nThe case below, alone:\n{}",
+        list(found),
+        list(&alone(&case))
+    );
     (vec![case], what)
 }
 
@@ -1138,14 +1130,14 @@ fn number(name: &str, otherwise: u64) -> u64 {
 fn a_trap_at_any_point_disposes_of_each_value_once() {
     let bodies = number("CRAG_FUZZ", 20);
     let seed = number("CRAG_FUZZ_SEED", 0x00C1_7A9E);
-    common::watchdog(240 + bodies * 10, "the trap fuzz run hung");
+    common::watchdog(1300 + bodies * 10, "the trap fuzz run hung");
     let mut rng = Rng(seed | 1);
     let mut cases: Vec<Case> = Vec::new();
     for _ in 0..bodies {
         let id = cases.len();
         cases.extend(cases_of_a_body(&mut rng, id));
     }
-    let runs: Vec<(&[Case], Mode)> = MODES
+    let runs: Vec<(&[Case], Mode)> = ALL_MODES
         .iter()
         .flat_map(|&mode| cases.chunks(BATCH).map(move |batch| (batch, mode)))
         .collect();
@@ -1155,20 +1147,21 @@ fn a_trap_at_any_point_disposes_of_each_value_once() {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let Some(&(batch, mode)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let found = wrong(batch, mode);
+                    let found = run(batch, mode);
                     let found = found.unwrap_or_else(|e| panic!("{e}\n{}", program(batch)));
-                    if !found.is_empty() {
-                        failures.lock().unwrap().push((batch, mode));
+                    if !found.is_fine() {
+                        failures.lock().unwrap().push((batch, mode, found));
                     }
                 }
             });
         }
     });
     let failures = failures.into_inner().unwrap();
+    let killed = failures.iter().filter(|(.., f)| f.killed).count();
     let shown: Vec<String> = std::thread::scope(|scope| {
         let some = failures.iter().take(number("CRAG_FUZZ_SHOW", 2) as usize);
         let shrinking: Vec<_> = some
-            .map(|&(batch, mode)| scope.spawn(move || (smallest(batch, mode), mode)))
+            .map(|(batch, mode, found)| scope.spawn(move || (smallest(batch, *mode, found), mode)))
             .collect();
         let found = shrinking.into_iter().map(|s| s.join().unwrap());
         found
@@ -1177,8 +1170,8 @@ fn a_trap_at_any_point_disposes_of_each_value_once() {
     });
     assert!(
         failures.is_empty(),
-        "seed {seed}: {} of {} runs of {} cases are wrong\n\n{}",
-        failures.len(),
+        "seed {seed}: {} of {} runs of {} cases are wrong, and {killed} more were killed\n\n{}",
+        failures.len() - killed,
         runs.len(),
         cases.len(),
         shown.join("\n")

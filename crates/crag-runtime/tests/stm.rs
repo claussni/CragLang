@@ -28,7 +28,7 @@ use std::time::Duration;
 mod common;
 
 use common::{BOXES, INTS, Image, block, konst, lir, r, runtime, types};
-use crag_abi::{RuntimeFn, TX_CONFLICT, TX_OK};
+use crag_abi::{RuntimeFn, TX_CONFLICT, TX_CONFLICT_OFFSET, TX_OK};
 use crag_codegen::{BinOp, BlockId, Cond, Inst, LirFunction, Term, VReg};
 use crag_runtime::sentinel::StopReason;
 use crag_runtime::{FiberConfig, FiberState, Scheduler, SchedulerConfig, Types, Worker};
@@ -95,15 +95,55 @@ fn yields() -> Inst {
     runtime(RuntimeFn::Yield, vec![], vec![])
 }
 
+/// Ends the attempt of the outermost block and starts the next, as a block
+/// does that conflicted.
+fn retry() -> [Inst; 2] {
+    [RuntimeFn::TxDiscard, RuntimeFn::TxRetry].map(|f| runtime(f, vec![], vec![]))
+}
+
 fn retries(n: usize) -> impl Iterator<Item = Inst> {
-    (0..n).map(|_| runtime(RuntimeFn::TxRetry, vec![], vec![]))
+    (0..n).flat_map(|_| retry())
+}
+
+/// Reads `cell` to `out` and opens the update, which `write` or `done` ends.
+fn read(cell: VReg, out: VReg, version: VReg) -> Inst {
+    runtime(RuntimeFn::RefRead, vec![cell, out], vec![version])
+}
+
+/// Ends a read that writes nothing.
+fn done() -> Inst {
+    runtime(RuntimeFn::RefDone, vec![], vec![])
+}
+
+/// Ends the update that `read` opened, with the value `w` and zero. In a
+/// block its status is always that it is committed: to the log.
+fn write(cell: VReg, version: VReg, list: VReg, [w, zero]: [VReg; 2], status: VReg) -> Inst {
+    let args = vec![cell, version, list, w, zero];
+    runtime(RuntimeFn::RefCommit, args, vec![status])
+}
+
+/// `dst` becomes the word that says whether a read of the attempt conflicted.
+fn conflicted(dst: VReg) -> [Inst; 2] {
+    [
+        Inst::Context { dst },
+        Inst::Load {
+            dst,
+            addr: dst,
+            offset: TX_CONFLICT_OFFSET,
+        },
+    ]
+}
+
+/// The parts one after the other.
+fn seq<const N: usize>(parts: [Vec<Inst>; N]) -> Vec<Inst> {
+    parts.into_iter().flatten().collect()
 }
 
 /// `transfer(a, b, n, out) = conflicts`: moves one from `a` to `b` `n`
 /// times, each in an `atomic` block, rerunning on conflicts.
 fn transfer() -> LirFunction {
     let (a, b, n, out) = (r(0), r(1), r(2), r(3));
-    let (i, one, zero, list, s, flag, va, vb, conflicts) =
+    let (i, one, zero, list, s, flag, value, version, conflicts) =
         (r(4), r(5), r(6), r(7), r(8), r(9), r(10), r(11), r(12));
     lir(
         4,
@@ -131,32 +171,29 @@ fn transfer() -> LirFunction {
             ),
             block(vec![begin()], Term::Jump(BlockId(3))),
             block(
-                vec![
-                    runtime(RuntimeFn::TxRead, vec![a, out], vec![s]),
-                    load(va, out),
-                    runtime(RuntimeFn::TxRead, vec![b, out], vec![flag]),
-                    load(vb, out),
-                    bin(BinOp::Or, s, s, flag),
-                    ne(flag, s, zero),
-                ],
+                seq([
+                    vec![read(a, out, version), load(value, out)],
+                    conflicted(flag).into(),
+                ]),
                 branch(flag, 5, 4),
             ),
             block(
-                vec![
-                    bin(BinOp::Sub, va, va, one),
-                    bin(BinOp::Add, vb, vb, one),
-                    runtime(RuntimeFn::TxWrite, vec![a, list, va, zero], vec![]),
-                    runtime(RuntimeFn::TxWrite, vec![b, list, vb, zero], vec![]),
-                    runtime(RuntimeFn::TxCommit, vec![], vec![s]),
-                    ne(flag, s, zero),
-                ],
-                branch(flag, 5, 6),
+                seq([
+                    vec![
+                        bin(BinOp::Sub, value, value, one),
+                        write(a, version, list, [value, zero], s),
+                        read(b, out, version),
+                        load(value, out),
+                    ],
+                    conflicted(flag).into(),
+                ]),
+                branch(flag, 5, 8),
             ),
             block(
-                vec![
-                    runtime(RuntimeFn::TxRetry, vec![], vec![]),
-                    bin(BinOp::Add, conflicts, conflicts, one),
-                ],
+                seq([
+                    retry().into(),
+                    vec![bin(BinOp::Add, conflicts, conflicts, one)],
+                ]),
                 Term::Jump(BlockId(3)),
             ),
             block(
@@ -164,6 +201,15 @@ fn transfer() -> LirFunction {
                 Term::Jump(BlockId(1)),
             ),
             block(vec![], Term::Return(vec![conflicts])),
+            block(
+                vec![
+                    bin(BinOp::Add, value, value, one),
+                    write(b, version, list, [value, zero], s),
+                    runtime(RuntimeFn::TxCommit, vec![], vec![s]),
+                    ne(flag, s, zero),
+                ],
+                branch(flag, 5, 6),
+            ),
         ],
     )
 }
@@ -193,14 +239,11 @@ fn check() -> LirFunction {
             ),
             block(vec![begin()], Term::Jump(BlockId(3))),
             block(
-                vec![
-                    runtime(RuntimeFn::TxRead, vec![a, out], vec![s]),
-                    load(va, out),
-                    runtime(RuntimeFn::TxRead, vec![b, out], vec![flag]),
-                    load(vb, out),
-                    bin(BinOp::Or, s, s, flag),
-                    ne(flag, s, zero),
-                ],
+                seq([
+                    vec![read(a, out, s), load(va, out), done()],
+                    vec![read(b, out, s), load(vb, out), done()],
+                    conflicted(flag).into(),
+                ]),
                 branch(flag, 5, 4),
             ),
             block(
@@ -212,10 +255,7 @@ fn check() -> LirFunction {
                 ],
                 Term::Jump(BlockId(6)),
             ),
-            block(
-                vec![runtime(RuntimeFn::TxRetry, vec![], vec![])],
-                Term::Jump(BlockId(3)),
-            ),
+            block(retry().into(), Term::Jump(BlockId(3))),
             block(
                 vec![bin(BinOp::Add, i, i, one), Inst::Poll],
                 Term::Jump(BlockId(1)),
@@ -240,57 +280,65 @@ fn swap() -> LirFunction {
     )
 }
 
-/// `read_late(a, out) = status`: begins, yields, then reads `a`.
+/// `read_late(a, out) = conflicted`: begins, yields, then reads `a`.
 fn read_late() -> LirFunction {
     let (a, out, s) = (r(0), r(1), r(2));
     straight(
         2,
         3,
-        vec![
-            begin(),
-            yields(),
-            runtime(RuntimeFn::TxRead, vec![a, out], vec![s]),
-            runtime(RuntimeFn::TxAbort, vec![], vec![]),
-        ],
+        seq([
+            vec![begin(), yields(), read(a, out, s), done()],
+            conflicted(s).into(),
+            vec![runtime(RuntimeFn::TxAbort, vec![], vec![])],
+        ]),
         vec![s],
     )
 }
 
-/// `commit_late(a, b, out) = (read, commit)`: reads `a`, yields, writes
+/// `commit_late(a, b, out) = (conflicted, commit)`: reads `a`, yields, writes
 /// 9 to `b` and commits.
 fn commit_late() -> LirFunction {
-    let (a, b, out, s, c, list, nine, zero) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7));
+    let (a, b, out, s, c, list, nine, zero, version) =
+        (r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(8));
     straight(
         3,
-        8,
-        vec![
-            konst(list, INTS as i64),
-            konst(nine, 9),
-            konst(zero, 0),
-            begin(),
-            runtime(RuntimeFn::TxRead, vec![a, out], vec![s]),
-            yields(),
-            runtime(RuntimeFn::TxWrite, vec![b, list, nine, zero], vec![]),
-            runtime(RuntimeFn::TxCommit, vec![], vec![c]),
-        ],
+        9,
+        seq([
+            vec![
+                konst(list, INTS as i64),
+                konst(nine, 9),
+                konst(zero, 0),
+                begin(),
+                read(a, out, version),
+                done(),
+                yields(),
+                read(b, out, version),
+                write(b, version, list, [nine, zero], c),
+            ],
+            conflicted(s).into(),
+            vec![runtime(RuntimeFn::TxCommit, vec![], vec![c])],
+        ]),
         vec![s, c],
     )
 }
 
-/// `nested(a, b, x, y) = status`: writes `x` to `a`, then in an inner
+/// `nested(a, b, x, y, out) = status`: writes `x` to `a`, then in an inner
 /// block `y` to `b`, which fails, and commits.
 fn nested() -> LirFunction {
-    let (a, b, x, y, s, list, zero) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6));
+    let (a, b, x, y, out) = (r(0), r(1), r(2), r(3), r(4));
+    let (s, list, zero, version) = (r(5), r(6), r(7), r(8));
     straight(
-        4,
-        7,
+        5,
+        9,
         vec![
             konst(list, BOXES as i64),
             konst(zero, 0),
             begin(),
-            runtime(RuntimeFn::TxWrite, vec![a, list, x, zero], vec![]),
+            read(a, out, version),
+            write(a, version, list, [x, zero], s),
             begin(),
-            runtime(RuntimeFn::TxWrite, vec![b, list, y, zero], vec![]),
+            read(b, out, version),
+            write(b, version, list, [y, zero], s),
             runtime(RuntimeFn::TxAbort, vec![], vec![]),
             runtime(RuntimeFn::TxCommit, vec![], vec![s]),
         ],
@@ -309,9 +357,11 @@ fn own_write() -> LirFunction {
             konst(five, 5),
             konst(zero, 0),
             begin(),
-            runtime(RuntimeFn::TxWrite, vec![a, list, five, zero], vec![]),
-            runtime(RuntimeFn::TxRead, vec![a, out], vec![s]),
+            read(a, out, s),
+            write(a, s, list, [five, zero], c),
+            read(a, out, s),
             load(v, out),
+            done(),
             runtime(RuntimeFn::TxCommit, vec![], vec![c]),
         ],
         vec![v, c],
@@ -328,19 +378,19 @@ fn unchanged() -> LirFunction {
             konst(list, INTS as i64),
             konst(zero, 0),
             begin(),
-            runtime(RuntimeFn::TxRead, vec![a, out], vec![s]),
+            read(a, out, s),
             load(v, out),
-            runtime(RuntimeFn::TxWrite, vec![a, list, v, zero], vec![]),
+            write(a, s, list, [v, zero], c),
             runtime(RuntimeFn::TxCommit, vec![], vec![c]),
         ],
         vec![c],
     )
 }
 
-/// `alone(a) = commit`: reruns until it runs alone, yields, writes 1 to
+/// `alone(a, out) = commit`: reruns until it runs alone, yields, writes 1 to
 /// `a` and commits.
 fn alone() -> LirFunction {
-    let (a, c, list, one, zero) = (r(0), r(1), r(2), r(3), r(4));
+    let (a, out, c, list, one, zero, version) = (r(0), r(1), r(2), r(3), r(4), r(5), r(6));
     let mut insts = vec![
         konst(list, INTS as i64),
         konst(one, 1),
@@ -350,20 +400,21 @@ fn alone() -> LirFunction {
     insts.extend(retries(ALONE_AFTER));
     insts.extend([
         yields(),
-        runtime(RuntimeFn::TxWrite, vec![a, list, one, zero], vec![]),
+        read(a, out, version),
+        write(a, version, list, [one, zero], c),
         runtime(RuntimeFn::TxCommit, vec![], vec![c]),
     ]);
-    straight(1, 5, insts, vec![c])
+    straight(2, 7, insts, vec![c])
 }
 
-/// `abandon(a, x)`: runs alone, writes `x` to `a` and returns without
+/// `abandon(a, x, out)`: runs alone, writes `x` to `a` and returns without
 /// ending the block.
 fn abandon() -> LirFunction {
-    let (a, x, list, zero) = (r(0), r(1), r(2), r(3));
+    let (a, x, out, list, zero, s) = (r(0), r(1), r(2), r(3), r(4), r(5));
     let mut insts = vec![konst(list, BOXES as i64), konst(zero, 0), begin()];
     insts.extend(retries(ALONE_AFTER));
-    insts.push(runtime(RuntimeFn::TxWrite, vec![a, list, x, zero], vec![]));
-    straight(2, 4, insts, vec![zero])
+    insts.extend([read(a, out, s), write(a, s, list, [x, zero], s)]);
+    straight(3, 6, insts, vec![zero])
 }
 
 /// `busy_alone(n) = commit`: runs alone, yields, polls `n` times and
@@ -556,7 +607,7 @@ fn a_read_after_another_write_conflicts() {
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Runnable);
     setup.call(SWAP, &[addr(&*a), INTS, 2, 0], 2);
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Finished);
-    assert_eq!(tx.results().unwrap()[0], TX_CONFLICT);
+    assert_ne!(tx.results().unwrap()[0], 0, "the read did not conflict");
 }
 
 #[test]
@@ -570,13 +621,13 @@ fn a_commit_after_another_write_conflicts() {
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Runnable);
     setup.call(SWAP, &[addr(&*a), INTS, 2, 0], 2);
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Finished);
-    assert_eq!(tx.results().unwrap(), [TX_OK, TX_CONFLICT]);
+    assert_eq!(tx.results().unwrap(), [0, TX_CONFLICT]);
     assert_eq!(value(&b), 0);
     // Without the other write it commits.
     let mut tx = setup.fiber(COMMIT_LATE, &args, 2);
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Runnable);
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Finished);
-    assert_eq!(tx.results().unwrap(), [TX_OK, TX_OK]);
+    assert_eq!(tx.results().unwrap(), [0, TX_OK]);
     assert_eq!(value(&b), 9);
 }
 
@@ -586,7 +637,9 @@ fn an_inner_block_that_fails_keeps_the_outer_writes() {
     let [old_a, old_b, x, y] = [(); 4].map(|_| FakeBox::new());
     let mut setup = Setup::new();
     let (a, b) = (cell(addr(&*old_a)), cell(addr(&*old_b)));
-    let args = [addr(&*a), addr(&*b), x.reference(), y.reference()];
+    let mut out = [0u64; 2];
+    let out = out.as_mut_ptr() as u64;
+    let args = [addr(&*a), addr(&*b), x.reference(), y.reference(), out];
     assert_eq!(setup.call(NESTED, &args, 1)[0], TX_OK);
     assert_eq!(value(&a), addr(&*x));
     assert_eq!(value(&b), addr(&*old_b));
@@ -641,7 +694,8 @@ fn a_block_that_runs_alone_holds_other_writes_off() {
     let _serial = serial();
     let mut setup = Setup::new();
     let a = cell(0);
-    let mut tx = setup.fiber(ALONE, &[addr(&*a)], 1);
+    let mut out = [0u64; 2];
+    let mut tx = setup.fiber(ALONE, &[addr(&*a), out.as_mut_ptr() as u64], 1);
     assert_eq!(setup.worker.resume(&mut tx), FiberState::Runnable);
     // A swap on another thread waits for the block.
     let swap = Moved(setup.fiber(SWAP, &[addr(&*a), INTS, 2, 0], 2));
@@ -673,7 +727,9 @@ fn a_task_that_stops_in_a_block_gives_its_writes_up() {
     let x = FakeBox::new();
     let mut setup = Setup::new();
     let a = cell(0);
-    setup.call(ABANDON, &[addr(&*a), x.reference()], 1);
+    let mut out = [0u64; 2];
+    let out = out.as_mut_ptr() as u64;
+    setup.call(ABANDON, &[addr(&*a), x.reference(), out], 1);
     assert_eq!(x.count(), 1_000);
     assert_eq!(value(&a), 0);
     // It runs alone no more: this write would wait forever.

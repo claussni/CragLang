@@ -29,15 +29,17 @@
 
 mod common;
 
-use common::modes::{ALL_MODES, Mode, child};
+use common::modes::{ALL_MODES, Mode, REPEATED, child, since_met};
 
 /// A function `name() -> ()` with what it declares, and what it prints after its name
-/// and a colon: `lines` in this order, and `loose` once each at any place.
+/// and a colon: `lines` in this order, and `loose` once each at any place after the
+/// first `before` of them.
 struct Case {
     name: String,
     code: String,
     lines: Vec<String>,
     loose: Vec<String>,
+    before: usize,
 }
 
 fn case(name: &str, code: &str, lines: &[&str], loose: &[&str]) -> Case {
@@ -47,6 +49,7 @@ fn case(name: &str, code: &str, lines: &[&str], loose: &[&str]) -> Case {
         code: code.into(),
         lines: owned(lines),
         loose: owned(loose),
+        before: 0,
     }
 }
 
@@ -100,19 +103,21 @@ fn wrong_cases(name: &str, shared: &str, cases: &[Case]) -> Vec<String> {
         let (out, err) = child(name, &app, mode)?;
         let mut wrong = Vec::new();
         for case in cases {
-            let start = format!("{}: ", case.name);
-            let (mut loose, found): (Vec<&str>, Vec<&str>) = out
-                .lines()
-                .filter_map(|line| line.strip_prefix(&start))
-                .partition(|line| case.loose.iter().any(|l| l == line));
+            let printed = since_met(&out, &case.name);
+            let is_loose = |line: &&str| case.loose.iter().any(|l| l == line);
+            let early = printed.iter().take(case.before).any(is_loose);
+            let (mut loose, found): (Vec<&str>, Vec<&str>) =
+                printed.into_iter().partition(is_loose);
             loose.sort_unstable();
             let mut expected: Vec<&str> = case.loose.iter().map(String::as_str).collect();
             expected.sort_unstable();
-            if found != case.lines || loose != expected {
+            if found != case.lines || loose != expected || early {
                 wrong.push(format!(
                     "{} ({mode:?})\n  expected {:?}, anywhere {expected:?}\n  \
-                     found    {found:?}, anywhere {loose:?}\n{err}",
-                    case.name, case.lines
+                     found    {found:?}, anywhere {loose:?}{}\n{err}",
+                    case.name,
+                    case.lines,
+                    if early { ", too early" } else { "" }
                 ));
             }
         }
@@ -497,6 +502,7 @@ fn $C() -> () {{
         name,
         lines,
         loose,
+        before: 0,
     }
 }
 
@@ -1350,6 +1356,7 @@ fn $C() -> () {{
         name: name.into(),
         lines,
         loose: Vec::new(),
+        before: 0,
     }
 }
 
@@ -1856,4 +1863,406 @@ fn main() -> () {{
         );
         assert!(err.contains("Lost(n: 41)"), "{mode:?}: {err}");
     }
+}
+
+// ---- The programs of the ninth review ----
+
+#[test]
+fn a_trap_in_a_signal_handler_of_a_block_is_taken_around_the_block() {
+    // §8.3.1: a trap handler "covers the rest of its block, including everything called
+    // from there", and "The handler's value becomes the value of the block". A handler
+    // of a signal that waited "runs in the emitting task at delivery time" (§11.3), at
+    // the end of the block or closure (§11.2, ruling 54), so its trap is covered there.
+    // `outer` has its last use in the block, after the `emit`, so it is disposed of
+    // after the signal; where exactly, against the trap handler, is ruling 35's.
+    let ways = [
+        (
+            "commit",
+            "atomic {\n emit Went(name: \"a\")\n l.name.byteCount()\n }",
+        ),
+        (
+            "closure",
+            "x.update { n ->\n emit Went(name: \"a\")\n n + l.name.byteCount()\n }\n 0",
+        ),
+        (
+            "fails",
+            "let q = atomic {\n emit fail Went(name: \"a\")\n \
+             if l.name.byteCount() > 0 { return Refused }\n 1\n }\n \
+             if q is Refused { 0 } else { q }",
+        ),
+        (
+            "closureFails",
+            "let q = x.update { n ->\n emit fail Went(name: \"a\")\n \
+             if l.name.byteCount() > 0 { return Refused }\n n\n }\n \
+             if q is Refused { 0 } else { 1 }",
+        ),
+        (
+            "retry",
+            "atomic {\n let o = other.use()\n emit retry Went(name: \"a\")\n \
+             let g = gate.value\n x.update { n -> n + g }\n l.name.byteCount() + o\n }",
+        ),
+    ];
+    let cases = ways.map(|(name, block)| {
+        let code = format!(
+            r#"
+fn {name}() -> () {{ repeated("{name}", 50, {{ ms -> {name}In(ms) }}) }}
+
+fn {name}In(ms: Int) -> Bool {{
+  let zero = "".byteCount()
+  ref x = 0
+  ref other = 0
+  ref heard: Bool = False
+  ref begun: Bool = False
+  on Begun {{ s -> begun.update {{ b -> True }} }}
+  on Said {{ s -> other.update {{ n -> n + 1 }} }}
+  on Went {{ s ->
+    heard.update {{ b -> True }}
+    printLine("{name}: heard {{s.name}}")
+    printLine("{name}: never {{1 / zero}}")
+  }}
+  let gate = lazy says("inside", ms)
+  all {{ tasks ->
+    tasks.start {{ -> if gate.value != 7 {{ printLine("{name}: another value") }} }}
+    await(begun)
+    let l = Loud(name: "{name}: outer")
+    let r = {{
+      on Trap {{ t ->
+        printLine("{name}: taken")
+        -1
+      }}
+      {block}
+    }}
+    printLine("{name}: went on {{r}}")
+  }}
+  heard.use()
+}}
+"#
+        );
+        let lines = ["heard a", "taken", "went on -1"];
+        Case {
+            before: 1,
+            ..case(name, &code, &lines, &["outer disposed"])
+        }
+    });
+    assert_right("trap-heard", &format!("{WENT}{REPEATED}"), &cases);
+}
+
+#[test]
+fn a_task_cancelled_in_a_signal_handler_of_a_block_is_heard_around_it_after_that() {
+    // §11.3: a signal handler "covers the rest of its block" and "stays active until
+    // every value created under it is gone", so the one of the block hears the block's
+    // signal and never `late`, a value from around the block that the cancellation
+    // disposes of: "a dispose handler (§13.3) that runs because of a trap or a
+    // cancellation is heard by the same handlers as at the block's normal end." §10.4:
+    // "Cancellation takes effect at every suspension point", so also in the signal
+    // handler, which is no dispose handler and whose signal isn't in the block any more
+    // (ruling 54), and "a cancelled task never runs on".
+    let ways = [
+        ("trap", "atomic {\n$on\nemit fail $slow\n1 / zero\n}"),
+        ("commit", "atomic {\n$on\nemit $slow\n1\n}"),
+        (
+            "fails",
+            "let q = atomic {\n$on\nemit fail $slow\n\
+             if zero == 0 { return Refused }\n1\n}\nif q is Refused { 0 } else { q }",
+        ),
+        (
+            "retry",
+            "atomic {\n$on\nlet o = other.use()\nemit retry $slow\n\
+             let g = gate.value\nx.update { n -> n + g }\no\n}",
+        ),
+    ];
+    // What the handler captures: nothing, or a text on the heap, whose memory torture
+    // gives to others once the handler is dead.
+    let captures = [("plain", "", ""), ("text", TEXT, " {q}")];
+    let mut cases = Vec::new();
+    for (way, block) in ways {
+        for (captured, before, shown) in captures {
+            let name = format!("{way}_{captured}");
+            let on = format!(
+                "{before}on Went {{ s ->\n\
+                 printLine(\"{name}: in the block {{s.name}}{shown}\")\n\
+                 entered.update {{ b -> True }}\n\
+                 if s.name == \"slow\" {{ sleep(seconds(60)) }}\n}}"
+            );
+            let block = block
+                .replace("$on", &on)
+                .replace("$slow", "Went(name: \"slow\")");
+            let code = format!(
+                r#"
+fn {name}() -> () {{ repeated("{name}", 50, {{ ms -> {name}In(ms) }}) }}
+
+fn {name}In(ms: Int) -> Bool {{
+  let zero = "".byteCount()
+  ref x = 0
+  ref other = 0
+  ref entered: Bool = False
+  ref over: Bool = False
+  ref begun: Bool = False
+  on Begun {{ s -> begun.update {{ b -> True }} }}
+  on Said {{ s -> other.update {{ n -> n + 1 }} }}
+  on Went {{ s -> printLine("{name}: around {{s.name}}") }}
+  let gate = lazy says("inside", ms)
+  all {{ tasks ->
+    tasks.start {{ -> if gate.value != 7 {{ printLine("{name}: another value") }} }}
+    await(begun)
+    let won = firstResult[Int] {{ f ->
+      f.start {{ ->
+        let t = Tells(name: "late")
+        let r = {{
+          on Trap {{ e -> 1 }}
+          {block}
+        }}
+        over.update {{ b -> True }}
+        printLine("{name}: ran on {{t.name}} {{r}}")
+        Empty
+      }}
+      f.start {{ ->
+        for i in 1..30000 {{ if not (entered.use() or over.use()) {{ sleep(millis(1)) }} }}
+        7
+      }}
+    }}
+    printLine("{name}: won {{won is Int}}")
+  }}
+  entered.use()
+}}
+"#
+            );
+            let text = if captured == "text" {
+                " a long text on the heap that is counted 0 0 0"
+            } else {
+                ""
+            };
+            let lines = [
+                &format!("in the block slow{text}"),
+                "around late",
+                "won True",
+            ];
+            cases.push(case(&name, &code, &lines, &[]));
+        }
+    }
+    assert_right("heard-around", &format!("{WENT}{REPEATED}"), &cases);
+}
+
+/// A text that the program makes, so that it lies on the heap.
+const TEXT: &str = "let q = \"a long text on the heap that is counted {zero} {zero} {zero}\"\n";
+
+#[test]
+fn a_retry_handler_that_runs_a_block_in_an_ext_access_leaves_the_task_cancellable() {
+    // §10.4: a cancellation "waits while the task is inside an atomic block or update
+    // closure, an `ext` closure, a foreign call, or a dispose handler, and takes effect
+    // when that finishes", and "A cancelled task never runs on". The handler of a
+    // `retry` signal runs before the next attempt, which waits here for another value, outside the transaction (§11.2), so
+    // it may use an `ext` (§9.6, §11.3), and all of these are over when the task is
+    // cancelled: once another task sees what the block committed. After `cancelled`,
+    // which a task tells that is cancelled after this one, it suspends once more.
+    let cases = [case(
+        "leaves",
+        r#"
+fn tells(t: Stopped) -> () { emit Gone }
+
+pub opaque type Stopped(n: Int) is Immediate on Dispose tells
+
+type Gone(..Signal)
+
+fn leaves() -> () { repeated("leaves", 50, { ms -> leavesIn(ms) }) }
+
+fn leavesIn(ms: Int) -> Bool {
+  ref x = 0
+  ref y = 0
+  ref other = 0
+  ref again: Bool = False
+  ref begun: Bool = False
+  ref ready: Bool = False
+  ref cancelled: Bool = False
+  ext e = 0
+  on Begun { s -> begun.update { b -> True } }
+  on Said { s -> other.update { n -> n + 1 } }
+  on Gone { s -> cancelled.update { b -> True } }
+  on Went { s ->
+    let k = e.use { v ->
+      atomic { y.update { n -> n + 1 } }
+      v
+    }
+    again.update { b -> True }
+  }
+  let gate = lazy says("inside", ms)
+  let gate2 = lazy says("inside", ms)
+  all { tasks ->
+    tasks.start { ->
+      if gate.value + gate2.value != 14 { printLine("leaves: another value") }
+    }
+    await(begun)
+    let won = firstResult[Int] { f ->
+      f.start { ->
+        await(ready)
+        atomic {
+          let o = other.use()
+          emit retry Went(name: "again")
+          let g = if o == 0 { gate.value } else { gate2.value }
+          x.update { n -> n + g }
+        }
+        for i in 1..30000 { if not cancelled.use() { sleep(millis(1)) } }
+        sleep(millis(1))
+        printLine("leaves: ran on")
+        Empty
+      }
+      f.start { ->
+        let t = Stopped(n: 1)
+        ready.update { b -> True }
+        sleep(seconds(60))
+        if t.n == 0 { 1 } else { Empty }
+      }
+      f.start { ->
+        for i in 1..30000 { if x.use() == 0 { sleep(millis(1)) } }
+        7
+      }
+    }
+    printLine("leaves: won {won is Int}, x {x.use()}")
+  }
+  again.use()
+}
+"#,
+        &["won True, x 7"],
+        &[],
+    )];
+    assert_right("retry-ext", &format!("{WENT}{REPEATED}"), &cases);
+}
+
+// ---- The programs of the tenth review ----
+
+#[test]
+fn a_value_that_a_later_handler_captures_goes_before_the_handlers_in_front_of_it() {
+    // §13.1: "The bindings of a scope let go of their values in reverse order of
+    // creation, at the scope's normal end as after a trap or a cancellation. A signal or
+    // trap handler of the scope ends at its place in that order (§11.3)." So the later
+    // handler, which captures `v`, ends first, then `v` goes, and only then the first
+    // handler ends, which "stays active until every value created under it is gone,
+    // however the block is left" (§11.3, rulings 34 and 36): it hears `v` in any case,
+    // and the one around never does. In an `atomic` block all of that waits for its end,
+    // in this order (§11.2, ruling 54).
+    let captures: [(&str, &str, &[&str]); 4] = [
+        (
+            "signal",
+            "on Other { o -> printLine(\"$C: other {v.name}\") }\nemit Other",
+            &["other $v"],
+        ),
+        (
+            "part",
+            "let h = Held(t: v, n: 1)\n\
+             on Other { o -> printLine(\"$C: other {h.t.name} {h.n}\") }\nemit Other",
+            &["other $v 1"],
+        ),
+        (
+            "two",
+            "on Other { o -> printLine(\"$C: other {v.name}\") }\n\
+             on Third { o -> printLine(\"$C: third {v.name}\") }\nemit Third\nemit Other",
+            &["third $v", "other $v"],
+        ),
+        // Without a trap, so it only ends.
+        (
+            "trap",
+            "on Trap { t -> printLine(\"$C: trap {v.name}\") }",
+            &[],
+        ),
+    ];
+    // The body of a function that gets 1 in `by`; `@` makes the value and the handlers.
+    let never = "printLine(\"$C: not reached\")";
+    let ways: [(&str, String, &[&str]); 10] = [
+        ("end", "@".into(), &["v"]),
+        (
+            "returns",
+            format!("@\nif by > 0 {{ return () }}\n{never}"),
+            &["v"],
+        ),
+        (
+            "error",
+            format!("@\nif by > 0 {{ return Refused }}\n{never}"),
+            &["v"],
+        ),
+        (
+            "block",
+            "let r = {\n@\nby\n}\nprintLine(\"$C: gave {r}\")".into(),
+            &["v"],
+        ),
+        ("round", "for i in 1..2 {\n@\n}".into(), &["v1", "v2"]),
+        (
+            "returnsInRound",
+            format!("for i in 1..2 {{\n@\nif by > 0 {{ return () }}\n{never}\n}}"),
+            &["v1"],
+        ),
+        ("atomic", "atomic {\n@\n()\n}".into(), &["v"]),
+        (
+            "closure",
+            "ref x = 0\nx.update { n ->\n@\nn + by\n}".into(),
+            &["v"],
+        ),
+        (
+            "task",
+            "all { g ->\ng.start { ->\n@\n()\n}\n}".into(),
+            &["v"],
+        ),
+        (
+            "traps",
+            format!("@\nlet q = 100 / (by - 1)\nif q > 0 {{ {never} }}"),
+            &["v"],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (captured, handler, heard) in captures {
+        for (way, body, values) in &ways {
+            // The value of its handler is no number, it would take the trap, and in an
+            // `atomic` block it could not print (§9.5).
+            let others = ["block", "closure", "traps", "atomic"];
+            if captured == "trap" && others.contains(way) {
+                continue;
+            }
+            let value = if values[0] == "v" { "v" } else { "v{i}" };
+            let made = format!(
+                "on Went {{ s -> printLine(\"$C: inside {{s.name}}\") }}\n\
+                 let v = Tells(name: \"{value}\")\n{handler}"
+            );
+            let name = format!("{captured}_{way}");
+            let result = if *way == "error" {
+                "() | Refused"
+            } else {
+                "()"
+            };
+            let code = format!(
+                r#"
+fn $CIn(by: Int) -> {result} {{
+{body}
+}}
+
+fn $C() -> () {{
+  on Went {{ s -> printLine("$C: around {{s.name}}") }}
+  on Trap {{ t -> printLine("$C: taken") }}
+  let r = $CIn(1)
+  printLine("$C: after")
+}}
+"#
+            )
+            .replace('@', &made)
+            .replace("$C", &name);
+            let mut lines: Vec<String> = Vec::new();
+            for value in *values {
+                lines.extend(heard.iter().map(|line| line.replace("$v", value)));
+                lines.push(format!("inside {value}"));
+            }
+            if *way == "block" {
+                lines.push("gave 1".into());
+            }
+            lines.push(if *way == "traps" { "taken" } else { "after" }.into());
+            cases.push(Case {
+                name,
+                code,
+                lines,
+                loose: Vec::new(),
+                before: 0,
+            });
+        }
+    }
+    let shared = format!(
+        "{WENT}\ntype Other(..Signal)\ntype Third(..Signal)\ntype Held(t: Tells, n: Int)\n"
+    );
+    assert_all_right("captured", &shared, &cases);
 }
