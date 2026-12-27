@@ -1741,3 +1741,13 @@ Format:
   layouts of Crag types and calls no Crag code); 2: only the dispose code's
   own cover (rejected: a full stack would leave the drop).
 - By: implementer, 2026-12-26
+
+## 2026-12-27: An interpolated value must fit `Show` (ruling 50)
+- Context: §19.11, §4.2; tests for the fifth review of steps 2 and 2a of the
+  plan `resource-declaration`. `"{x}"` wrote the structure of any value,
+  also of an `opaque` type of another module, of one that is `not Show`, and
+  of an unbounded `T`.
+- Decision: interpolation follows the rules of every other call of `show`.
+  In a generic function `x: T` needs `T: Show`; without it, it is an error.
+- Alternatives: every value can be interpolated, as before.
+- By: maintainer, 2026-12-27 (recorded by the session; §19.11)
