@@ -34,11 +34,12 @@
 //! A type that holds an `Immediate` value is itself `Immediate` (§13.3),
 //! so a queued structure holds none.
 
+use std::sync::atomic::Ordering;
+
 use crate::die;
 use crate::fiber::{Fiber, FiberConfig, TaskContext, Worker};
 use crate::rc::{free_chain, release_box, start_chain, take_dispose_code, waiting};
 use crate::sched::{Local, Shared, scheduler_of};
-use crate::signals::signals_of;
 use crate::system::worker_of;
 use crate::unwind::Trap;
 
@@ -57,7 +58,7 @@ system_stack_fn!(
         // SAFETY: as the caller promises.
         unsafe {
             let (heap, types) = worker_of(ctx);
-            let shared = match signals_of(&*ctx).in_block() {
+            let shared = match (*(*ctx).fiber.load(Ordering::Relaxed)).dropped.in_block() {
                 // No dispose handler in it may run before the block is over.
                 true => None,
                 false => scheduler_of(&*ctx),

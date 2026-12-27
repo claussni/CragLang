@@ -14,7 +14,9 @@
 // You should have received a copy of the GNU General Public License along with
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
-//! Dispose handlers (Implementation Plan §11.6.11, Specification §13.3).
+//! Dispose handlers, and those of the signals that waited for the end of a
+//! block (`dropped`; Implementation Plan §11.6.11, Specification §11.2,
+//! §13.3).
 //!
 //! Freeing a box of a type with a dispose handler queues it instead (see
 //! `rc`), and the generated code that dropped it asks for the queued boxes
@@ -31,31 +33,34 @@
 //! through with them (§10.4). In an `atomic` block or update closure no
 //! handler runs: its boxes wait until the block is over (`dropped`).
 //!
-//! The handler of a signal that such a block delivers runs among them, and
-//! what is left to do after it is set aside for it in the same way. A
-//! cancellation does not wait for it.
+//! The signals of such a block are delivered among them, by code that is given
+//! out as that of a box is, and what is left to do after one is set aside for
+//! it in the same way. Only a cancellation that came before waits for it. A
+//! trap in it is one of the code that asked: it goes to the trap handlers
+//! there, instead of the trap that this code may be left by.
 //!
 //! What a task still held when its code stopped, because it was cancelled
 //! or trapped, or in the signal handlers it inherited, has no generated
-//! code left to ask for it. The worker then starts the handlers on the same
-//! fiber, one after the other, and the fiber counts as stopped once they are
-//! through. So they start on the thread that dropped the boxes, and end
-//! before the task's scope does (§10.2.1).
+//! code left to ask for it, nor has a block that it stopped in. The worker
+//! then starts the handlers on the same fiber, one after the other, and the
+//! fiber counts as stopped once they are through. So they start on the thread
+//! that dropped the boxes, and end before the task's scope does (§10.2.1).
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
-use crag_abi::Frame;
+use crag_abi::{Frame, TrapKind};
 
 use crate::cancel::{leave_regions, regions, stop_if_due};
+use crate::dropped::boxes;
 use crate::fiber::{Fiber, TaskContext, Worker};
 use crate::heap::Heap;
-use crate::leave::{Floor, Step, join, step};
-use crate::rc::{Disposal, next_disposal, take_dispose_code};
+use crate::leave::{Floor, Step, join, take};
+use crate::rc::{Disposal, Types, next_disposal};
 use crate::sentinel::{StopReason, request};
 use crate::system::worker_of;
 
-/// A dispose handler that runs, or that of a signal a block delivers.
+/// A dispose handler that runs, or the delivery of a signal.
 pub(crate) struct Disposing {
     /// How far below the top of the fiber's stack the call lies that asked
     /// for it, which stays when the stack moves; zero when the worker
@@ -76,16 +81,19 @@ pub(crate) struct Disposing {
     regions: u64,
     /// The reruns of the block between whose attempts it may run.
     attempts: u32,
-    /// Whether a cancellation waits for it, as for a dispose handler.
-    pub(crate) holds: bool,
+    /// Whether it delivers a signal.
+    pub(crate) signal: bool,
+    /// Whether a cancellation waits for it.
+    holds: bool,
 }
 
 /// Records that a handler runs for the call at `depth`: that of a box just
-/// taken from the queue, or of a signal, which no cancellation waits for.
-pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize, holds: bool) {
+/// taken from the queue, or of a `signal`.
+fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize, signal: bool) {
     let floor = Floor::now(fiber);
     let regions = regions(fiber);
     let ctx = &fiber.ctx;
+    let holds = !signal || ctx.cancel.load(Ordering::SeqCst) != 0;
     ctx.disposes.fetch_add(usize::from(holds), Ordering::SeqCst);
     fiber.disposing.push(Disposing {
         depth,
@@ -104,18 +112,18 @@ pub(crate) fn begin(fiber: &mut Fiber, heap: &mut Heap, depth: usize, holds: boo
         ),
         regions,
         attempts: fiber.tx.as_ref().map_or(0, |log| log.attempts),
+        signal,
         holds,
     });
 }
 
 /// Records that the handlers that calls at `depth` or deeper asked for run no
-/// more, and brings back what was set aside for them; whether a cancellation
-/// waited for any. They returned, or a trap ended them that the code which
-/// asked or the worker stopped.
-pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) -> bool {
-    let mut any = false;
+/// more, and brings back what was set aside for them. They returned, or a trap
+/// ended them that the code which asked or the worker stopped.
+pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) {
+    let mut held = false;
     while let Some(done) = fiber.disposing.pop_if(|d| d.depth >= depth) {
-        any |= done.holds;
+        held |= done.holds;
         done.ends(&fiber.ctx);
         join(fiber, heap, done.queue, done.steps, done.side);
         let ctx = &fiber.ctx;
@@ -128,10 +136,46 @@ pub(crate) fn over(fiber: &mut Fiber, heap: &mut Heap, depth: usize) -> bool {
             log.attempts = done.attempts;
         }
     }
-    if any {
+    if held {
         left(fiber);
     }
-    any
+}
+
+/// The next handler to run for the call at `depth`, with what it takes: that
+/// of a box that is due, or the code that delivers a signal. This is the one
+/// place that works off what code that was left and blocks that are over left
+/// to do. In a block, none is due.
+///
+/// # Safety
+///
+/// The heap is that of the worker that has the fiber, and nothing else uses
+/// them. Each box queued is live, with the reference the queue holds.
+pub(crate) unsafe fn next(
+    fiber: &mut Fiber,
+    heap: &mut Heap,
+    types: &Types,
+    depth: usize,
+) -> Disposal {
+    loop {
+        if fiber.dropped.in_block() {
+            boxes(fiber, heap);
+        }
+        // SAFETY: as the caller promises.
+        let next = unsafe { next_disposal(heap, types) };
+        if !next.is_none() {
+            begin(fiber, heap, depth, false);
+            return next;
+        }
+        match fiber.leaving.steps.pop_front() {
+            Some(Step::Signal(_, signal)) => {
+                begin(fiber, heap, depth, true);
+                return Disposal::signal(signal);
+            }
+            // SAFETY: as the caller promises, and no box is queued.
+            Some(step) => unsafe { take(fiber, heap, types, step) },
+            None => return next,
+        }
+    }
 }
 
 impl Disposing {
@@ -142,8 +186,8 @@ impl Disposing {
     }
 }
 
-/// Dispose handlers ended. The stack checks in them did not see a
-/// cancellation, so one that came meanwhile is due at the next.
+/// Code ended for which a cancellation waits. The stack checks in it did not
+/// see one that came meanwhile, so that is due at the next.
 pub(crate) fn left(fiber: &Fiber) {
     let ctx = &fiber.ctx;
     if ctx.disposes.load(Ordering::SeqCst) == 0 && ctx.cancel.load(Ordering::SeqCst) != 0 {
@@ -151,8 +195,8 @@ pub(crate) fn left(fiber: &Fiber) {
     }
 }
 
-/// A trap ended the dispose handler that runs, and the code that called it
-/// goes on: leaves the blocks and regions the handler was in.
+/// A trap ended the handler that runs, and the code that asked for it goes
+/// on: leaves the blocks and regions the handler was in.
 ///
 /// # Safety
 ///
@@ -162,7 +206,7 @@ pub(crate) unsafe fn ended(fiber: *mut Fiber) {
     // transaction's code uses the fiber.
     unsafe {
         let Some(regions) = (*fiber).disposing.last().map(|done| done.regions) else {
-            crate::die("a dispose handler ended that did not run");
+            crate::die("a handler ended that did not run");
         };
         let ctx = std::sync::Arc::as_ptr(&(*fiber).ctx);
         leave_regions(ctx, regions);
@@ -177,43 +221,28 @@ framed_fn!(
         unsafe {
             let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
             let (heap, types) = worker_of(ctx);
-            if fiber.signals.in_block() {
+            if fiber.dropped.in_block() {
                 return Disposal::NONE;
             }
             let depth = fiber.stack.top() - (*ctx).call_sp.load(Ordering::Relaxed);
-            let ran = over(fiber, heap, depth);
-            loop {
-                let next = next_disposal(heap, types);
-                if !next.is_none() {
-                    begin(fiber, heap, depth, true);
-                    return next;
-                }
-                // What a handler left that a trap ended here, or a block. The
-                // code that asks after a block asks for the signals too.
-                let signal = matches!(fiber.leaving.steps.front(), Some(Step::Signal(_)));
-                if signal || !step(fiber, heap, types) {
-                    through(&*ctx, ran);
-                    return next;
-                }
+            over(fiber, heap, depth);
+            let next = next(fiber, heap, types, depth);
+            if next.is_none() {
+                // A cancellation that waited for a handler or a block.
+                stop_if_due(&*ctx);
             }
+            next
         }
     }
 );
 
-/// The code that asked for dispose handlers goes on, unless one ran and a
-/// cancellation that waited for it is due: then the call traps (§10.4).
-pub(crate) fn through(ctx: &TaskContext, ran: bool) {
-    if ran {
-        stop_if_due(ctx);
-    }
-}
-
 /// Readies a fiber that stopped on the worker, whose code ended or a dispose
 /// handler it ran after that, to run the next dispose handler: that of a
 /// box it dropped, of one its frames held, or of one that a signal handler
-/// it inherited held, which it gives up from the innermost on. When none is
-/// left, the fiber is again as its code left it, and this gives false. A
-/// trap ends only the handler it is raised in (§13.3).
+/// it inherited held, which it gives up from the innermost on, or that of a
+/// signal of the block it stopped in. When none is left, the fiber is again
+/// as its code left it, and this gives false. A trap ends only the handler it
+/// is raised in (§13.3), but one in a signal's replaces that of the code.
 ///
 /// # Safety
 ///
@@ -224,31 +253,34 @@ pub(crate) unsafe fn after_stop(worker: *mut Worker, fiber: *mut Fiber) -> bool 
     unsafe {
         let fiber = &mut *fiber;
         let (heap, types) = Worker::heap_and_types(worker);
+        let signal = fiber.disposing.last().is_some_and(|d| d.signal);
         over(fiber, heap, 0);
-        if fiber.ended.is_some()
+        if let Some((_, ended)) = &mut fiber.ended
             && let Some(trap) = fiber.trap.take()
         {
-            crate::teardown::trapped(&trap, "a dispose handler");
+            match ended {
+                Some(ended) if signal && ended.kind != TrapKind::Cancelled => *ended = trap,
+                _ if signal => crate::teardown::trapped(&trap, "a signal handler"),
+                _ => crate::teardown::trapped(&trap, "a dispose handler"),
+            }
         }
-        // An image without stubs runs no tasks; its boxes wait for the next
-        // fiber's code.
         let stub = Worker::code(worker).task_entries().map(|stubs| stubs[0]);
         loop {
-            if let Some(stub) = stub
-                && let Some(ptr) = heap.next_disposal()
-            {
-                if fiber.ended.is_none() {
-                    fiber.ended = Some((fiber.state, fiber.trap.take()));
+            if let Some(stub) = stub {
+                let Disposal { ptr, code } = next(fiber, heap, types, 0);
+                if code != 0 {
+                    if fiber.ended.is_none() {
+                        fiber.ended = Some((fiber.state, fiber.trap.take()));
+                    }
+                    fiber.restart(stub, code as usize, ptr as u64);
+                    return true;
                 }
-                begin(fiber, heap, 0, true);
-                let code = take_dispose_code(types, ptr);
-                fiber.restart(stub, code as usize, ptr as u64);
-                return true;
             }
-            if step(fiber, heap, types) {
-                continue;
+            // An image without stubs runs no tasks; its boxes wait for the
+            // next fiber's code.
+            while let Some(step) = fiber.leaving.steps.pop_front() {
+                take(fiber, heap, types, step);
             }
-            fiber.signals.clear(heap, types);
             fiber.signals.only_inherited();
             if !fiber.signals.give_up_inherited(heap, types) {
                 break;

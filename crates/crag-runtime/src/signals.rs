@@ -14,32 +14,15 @@
 // You should have received a copy of the GNU General Public License along with
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
-//! Signals emitted in `atomic` blocks and update closures (Plan §11.7.10,
-//! Specification §11.2), held until the block's outcome decides which are
-//! delivered.
+//! Signals and their handlers (Plan §11.7.10, §11.7.14, Specification §11.2,
+//! §11.3).
 //!
-//! The runtime never calls Crag code, so it does not run handlers: it
-//! keeps each fiber's emissions, and once an outcome makes some of them
-//! deliverable it queues them, and generated code takes them with
-//! `rt_signal_next` and calls the handlers. Each emission is tagged with
-//! the depth of the block it came from:
+//! The runtime never calls Crag code, so it does not run handlers. Outside
+//! `atomic` blocks and update closures generated code delivers a signal where
+//! it is emitted; an emission in one waits for the end of the outermost
+//! (`dropped`).
 //!
-//! - an inner block that commits hands its emissions to the block around
-//!   it, and the outermost one that commits delivers the unqualified and
-//!   `ok` ones;
-//! - a block that fails delivers its `fail` ones, also an inner one whose
-//!   attempt is later rerun, and keeps its `retry` ones for the attempt;
-//! - a conflict delivers the attempt's `retry` ones.
-//!
-//! Nothing is delivered before the outermost block is over, since a handler
-//! may do what a block may not: `dropped` keeps what an inner one that failed
-//! delivers for the handlers it had around it.
-//!
-//! What an outcome does not deliver is given up. A task that stops inside
-//! a block, or before it took what was queued, gives everything up.
-//!
-//! Each fiber also keeps the handlers that `on` statements registered
-//! (Plan §11.7.14): the handler's function value, the type indices of the
+//! Each fiber keeps the handlers that `on` statements registered: the handler's function value, the type indices of the
 //! signal types it takes and how specific its own type is, and the block
 //! it belongs to, by the number of handlers below it. Generated code looks
 //! up the handler of a signal with `rt_signal_find`, which hides the
@@ -55,25 +38,18 @@
 //! registered it, as does a range that is hidden while a handler runs, and
 //! `leave` ends each at its place.
 
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
-use crag_abi::{
-    SIGNAL_DELIVER, SIGNAL_FAIL, SIGNAL_HELD, SIGNAL_NONE, SIGNAL_OK, SIGNAL_PLAIN, SIGNAL_RETRY,
-    Shapes,
-};
+use crag_abi::{SIGNAL_DELIVER, SIGNAL_HELD, SIGNAL_NONE, Shapes};
 
 use crate::die;
-use crate::dispose::{begin, over};
-use crate::fiber::{Fiber, TaskContext};
+use crate::dropped::{Signal, boxes, emitted};
+use crate::fiber::TaskContext;
 use crate::heap::Heap;
-use crate::leave::Step;
-use crate::rc::{Types, drop_box, release_value, retain};
+use crate::leave::{Step, take};
+use crate::rc::{Types, drop_box, retain};
 use crate::system::worker_of;
 use crate::values::show;
-
-/// An emission to deliver.
-pub(crate) type Ready = (u64, [u64; 2], u64);
 
 /// Handlers that are set aside, with the notes about them (`outlive`).
 pub(crate) struct Aside {
@@ -81,20 +57,9 @@ pub(crate) struct Aside {
     outlive: Vec<(usize, *mut u8)>,
 }
 
-/// A fiber's signals.
+/// A fiber's signal handlers.
 #[derive(Default)]
 pub(crate) struct Signals {
-    /// The blocks open around the code that runs: `atomic` blocks and
-    /// update closures.
-    depth: u32,
-    /// Emissions whose outcome is still open.
-    held: Vec<Held>,
-    /// Emissions to deliver, oldest first, with their list types and
-    /// type information.
-    ready: VecDeque<Ready>,
-    /// The emission `rt_signal_next` gave last, which generated code
-    /// borrows until the next call.
-    taken: Option<(u64, [u64; 2])>,
     /// The handlers registered, innermost last.
     handlers: Vec<Handler>,
     /// How many of `handlers`, the first ones, the task inherited: it owns
@@ -117,16 +82,6 @@ struct Hidden {
     from: usize,
     to: usize,
     depth: usize,
-}
-
-struct Held {
-    depth: u32,
-    qualifier: u64,
-    list: u64,
-    words: [u64; 2],
-    /// What generated code knows of the signal's type (see
-    /// `crag_abi::RuntimeFn::SignalEmit`).
-    info: u64,
 }
 
 /// A handler an `on` statement registered.
@@ -158,127 +113,7 @@ impl Handler {
     }
 }
 
-/// Gives up an emission's value.
-fn release(heap: &mut Heap, types: &Types, list: u64, mut words: [u64; 2]) {
-    // SAFETY: the emission owns the value's references.
-    unsafe { release_value(heap, types, words.as_mut_ptr().cast(), types.cell_of(list)) };
-}
-
 impl Signals {
-    /// A block opens.
-    pub(crate) fn open(&mut self) {
-        self.depth += 1;
-    }
-
-    /// How many blocks are open around the code that runs.
-    pub(crate) fn blocks(&self) -> u32 {
-        self.depth
-    }
-
-    /// Whether the code that runs is in an `atomic` block or an update
-    /// closure, where cancellation waits (Specification §10.4).
-    pub(crate) fn in_block(&self) -> bool {
-        self.depth != 0
-    }
-
-    /// Keeps the emissions for which `keep` gives a depth, queues those
-    /// for which `deliver` holds, and gives up the rest.
-    fn settle(
-        &mut self,
-        from: usize,
-        heap: &mut Heap,
-        types: &Types,
-        deliver: impl Fn(&Held) -> bool,
-        keep: impl Fn(&Held) -> Option<u32>,
-    ) {
-        let mut kept = Vec::new();
-        for mut held in self.held.drain(from..) {
-            if deliver(&held) {
-                self.ready.push_back((held.list, held.words, held.info));
-            } else if let Some(depth) = keep(&held) {
-                held.depth = depth;
-                kept.push(held);
-            } else {
-                release(heap, types, held.list, held.words);
-            }
-        }
-        self.held.extend(kept);
-    }
-
-    /// Where the emissions of the innermost block start.
-    fn innermost(&self) -> usize {
-        self.held.partition_point(|h| h.depth < self.depth)
-    }
-
-    /// The innermost block commits.
-    pub(crate) fn commit(&mut self, heap: &mut Heap, types: &Types) {
-        let depth = self.depth;
-        let from = self.innermost();
-        if depth > 1 {
-            self.settle(from, heap, types, |_| false, |_| Some(depth - 1));
-        } else {
-            self.settle(
-                0,
-                heap,
-                types,
-                |h| matches!(h.qualifier, SIGNAL_PLAIN | SIGNAL_OK),
-                |_| None,
-            );
-        }
-        self.depth = self.depth.saturating_sub(1);
-    }
-
-    /// The innermost block fails.
-    pub(crate) fn fail(&mut self, heap: &mut Heap, types: &Types) {
-        let depth = self.depth;
-        let from = self.innermost();
-        self.settle(
-            from,
-            heap,
-            types,
-            |h| h.qualifier == SIGNAL_FAIL,
-            |h| (h.qualifier == SIGNAL_RETRY && depth > 1).then_some(depth - 1),
-        );
-        self.depth = self.depth.saturating_sub(1);
-    }
-
-    /// An attempt is discarded, a transaction's or an update's, that has the
-    /// first `around` blocks around it.
-    pub(crate) fn conflict(&mut self, around: u32, heap: &mut Heap, types: &Types) {
-        let from = self.held.partition_point(|h| h.depth <= around);
-        self.settle(from, heap, types, |h| h.qualifier == SIGNAL_RETRY, |_| None);
-        self.depth = around;
-    }
-
-    /// Gives up everything but the handlers, as a task that stops does: the
-    /// dispose handlers it has yet to run may emit, and what they emit goes
-    /// to the handlers that `leave` has not ended yet.
-    pub(crate) fn clear(&mut self, heap: &mut Heap, types: &Types) {
-        self.settle(0, heap, types, |_| false, |_| None);
-        for (list, words, _) in self.ready.drain(..) {
-            release(heap, types, list, words);
-        }
-        if let Some((list, words)) = self.taken.take() {
-            release(heap, types, list, words);
-        }
-        self.depth = 0;
-    }
-
-    /// Whether there are emissions to deliver.
-    pub(crate) fn delivers(&self) -> bool {
-        !self.ready.is_empty()
-    }
-
-    /// The emissions to deliver.
-    pub(crate) fn take_ready(&mut self) -> VecDeque<Ready> {
-        std::mem::take(&mut self.ready)
-    }
-
-    /// An emission is to deliver.
-    pub(crate) fn deliver(&mut self, signal: Ready) {
-        self.ready.push_back(signal);
-    }
-
     /// The handler at `k`, with a reference to its environment.
     pub(crate) fn keep(&self, k: usize) -> Handler {
         let handler = self.handlers[k];
@@ -453,44 +288,37 @@ pub(crate) unsafe fn call_depth(ctx: &TaskContext) -> usize {
     top - ctx.call_sp.load(Ordering::Relaxed)
 }
 
-/// Gives up the signals of a task that stopped, but not its handlers.
-pub(crate) fn stopped(fiber: &mut Fiber, heap: &mut Heap, types: &Types) {
-    fiber.signals.clear(heap, types);
-}
-
 system_stack_fn!(
-    /// `rt_signal_emit(ctx, qualifier, list, w0, w1, info) -> status`: see
+    /// `rt_signal_emit(ctx, qualifier, list, w0, w1, code) -> status`: see
     /// `crag_abi::RuntimeFn::SignalEmit`.
     ///
     /// # Safety
     ///
-    /// The caller is in a block, and the signal is laid out as the elements of list
-    /// type `list`, whose references the caller owns.
+    /// The signal is laid out as the elements of list type `list`, whose
+    /// references the caller owns.
     fn rt_signal_emit(
         ctx: *const TaskContext,
         qualifier: u64,
         list: u64,
         w0: u64,
         w1: u64,
-        info: u64,
+        code: u64,
     ) -> u64 {
         // SAFETY: as the caller promises.
-        let signals = unsafe { signals_of(&*ctx) };
-        if signals.depth == 0 {
+        let (fiber, heap) = unsafe {
+            let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
+            (fiber, worker_of(ctx).0)
+        };
+        if !fiber.dropped.in_block() {
             return SIGNAL_DELIVER;
         }
-        signals.held.push(Held {
-            depth: signals.depth,
-            qualifier,
-            list,
-            words: [w0, w1],
-            info,
-        });
+        let words = [w0, w1];
+        emitted(fiber, heap, qualifier, Signal { list, words, code });
         SIGNAL_HELD
     }
 );
 
-framed_fn!(
+system_stack_fn!(
     /// `rt_signal_next(ctx, out) -> list`: see
     /// `crag_abi::RuntimeFn::SignalNext`.
     ///
@@ -499,36 +327,20 @@ framed_fn!(
     /// There is room for two words at `out`.
     fn rt_signal_next(ctx: *const TaskContext, out: *mut u64) -> u64 {
         // SAFETY: as the caller promises.
-        let (fiber, (heap, types), depth) = unsafe {
-            let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
-            (fiber, worker_of(ctx), call_depth(&*ctx))
-        };
-        over(fiber, heap, depth);
-        if let Some((list, words)) = fiber.signals.taken.take() {
-            release(heap, types, list, words);
-        }
-        if fiber.signals.in_block() {
-            // A handler may do what a block may not (Specification §9.5).
-            return SIGNAL_NONE;
-        }
-        let steps = &mut fiber.leaving.steps;
-        let next = match steps.pop_front_if(|s| matches!(s, Step::Signal(_))) {
-            Some(Step::Signal(signal)) => Some(signal),
-            _ => fiber.signals.ready.pop_front(),
-        };
-        match next {
-            Some((list, words, info)) => {
+        let (fiber, (heap, types)) =
+            unsafe { (&mut *(*ctx).fiber.load(Ordering::Relaxed), worker_of(ctx)) };
+        while let Some(step) = fiber.leaving.steps.pop_front() {
+            if let Step::Signal(_, signal) = step {
                 // SAFETY: as the caller promises.
-                unsafe {
-                    out.cast::<[u64; 3]>()
-                        .write_unaligned([words[0], words[1], info])
-                };
-                fiber.signals.taken = Some((list, words));
-                begin(fiber, heap, depth, false);
-                list
+                unsafe { out.cast::<[u64; 2]>().write_unaligned(signal.words) };
+                let list = signal.list;
+                signal.give_up(heap, types);
+                return list;
             }
-            None => SIGNAL_NONE,
+            // SAFETY: a worker runs the fiber, whose heap it is.
+            unsafe { take(fiber, heap, types, step) };
         }
+        SIGNAL_NONE
     }
 );
 
@@ -573,15 +385,17 @@ framed_fn!(
         base: u64,
     ) {
         // SAFETY: as the caller promises.
-        let (signals, depth) = unsafe { (signals_of(&*ctx), call_depth(&*ctx)) };
-        if signals.in_block() {
+        let (fiber, depth) = unsafe {
+            (
+                &mut *(*ctx).fiber.load(Ordering::Relaxed),
+                call_depth(&*ctx),
+            )
+        };
+        if fiber.dropped.in_block() {
             // SAFETY: as the caller promises.
-            unsafe {
-                let fiber = &mut *(*ctx).fiber.load(Ordering::Relaxed);
-                crate::dropped::note(fiber, worker_of(ctx).0);
-            }
+            boxes(fiber, unsafe { worker_of(ctx) }.0);
         }
-        signals.handlers.push(Handler {
+        fiber.signals.handlers.push(Handler {
             code,
             env,
             types: types as usize,
@@ -651,13 +465,13 @@ system_stack_fn!(
     ///
     /// # Safety
     ///
-    /// `info` is that of a signal's type, and `w0` the word of a live signal
-    /// of it.
+    /// `info` is static data of the kind that `SignalDefault` describes, for
+    /// the type of a live signal with the word `w0`.
     fn rt_signal_default(ctx: *const TaskContext, info: *const u8, w0: u64) {
-        // SAFETY: as the caller promises, laid out as `SignalEmit` says.
+        // SAFETY: as the caller promises, laid out as `SignalDefault` says.
         let (bytes, root) = unsafe {
-            let sizes = info.add(16).cast::<[u32; 2]>().read_unaligned();
-            let bytes = std::slice::from_raw_parts(info.add(24), sizes[0] as usize);
+            let sizes = info.cast::<[u32; 2]>().read_unaligned();
+            let bytes = std::slice::from_raw_parts(info.add(8), sizes[0] as usize);
             (bytes, sizes[1])
         };
         let shapes = Shapes::decode(bytes).unwrap_or_else(|e| die(&format!("signal shapes: {e}")));

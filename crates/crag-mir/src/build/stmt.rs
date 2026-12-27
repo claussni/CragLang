@@ -221,9 +221,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     Some(EmitKind::Fail) => qualifier::FAIL,
                     Some(EmitKind::Retry) => qualifier::RETRY,
                 };
+                let ty = self.ty(*value);
                 let op = self.expr(*value);
-                let op = self.typed(op, self.ty(*value));
-                self.deliver(Intrinsic::SignalEmit { qualifier }, vec![op]);
+                let op = self.typed(op, ty);
+                self.emit(qualifier, op, ty);
             }
             Stmt::On { handler, .. } => {
                 let f = self.expr(*handler);
