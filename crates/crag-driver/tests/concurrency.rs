@@ -3002,12 +3002,17 @@ fn latter(a: Str, b: Str) -> Str { if a == "" { a } else { b } }
 fn orGone(t: Two, by: Int) -> Two | Gone { if by > 0 { Gone } else { t } }
 
 fn number(n: Int) -> Str { "{n}" }
+
+fn named(name: Str, traps: Bool) -> Str {
+  let l = Loud(name: name, traps: traps)
+  l.name
+}
 "#;
 
-/// What traps between the reads. The first only reads a value whose dispose
-/// handler traps when the function drops it.
+/// What traps between the reads. The first only calls a function that drops a value
+/// at its end, whose dispose handler traps.
 const BETWEEN: [(&str, &str); 4] = [
-    ("Dispose", "x.name"),
+    ("Dispose", "named(\"x of $name\", by == 0)"),
     ("Call", "number(check(by))"),
     ("Signal", "rung(by)"),
     ("Divide", "number(100 / by)"),
@@ -3066,14 +3071,11 @@ fn place(name: Str, f: (Loud, Str, List[Int], Int) -> Str, by: Int) -> () {
         for (between, trap) in BETWEEN {
             let name = format!("{shape}{between}");
             let disposes = between == "Dispose";
-            let x = match disposes {
-                true => format!("  let x = Loud(name: \"x of {name}\", traps: by == 0)\n"),
-                false => String::new(),
-            };
+            let trap = trap.replace("$name", &name);
             app += &format!(
                 "\nfn {name}(p: Loud, t: Str, xs: List[Int], by: Int) -> Str {{\n  \
-                 let own = Loud(name: \"own of {name}\", traps: by > 0)\n{x}  {}\n}}\n",
-                code.replace("$trap", trap)
+                 let own = Loud(name: \"own of {name}\", traps: by > 0)\n  {}\n}}\n",
+                code.replace("$trap", &trap)
             );
             calls += &format!("  place(\"{name}\", {name}, 0)\n");
             match disposes {
@@ -3142,15 +3144,15 @@ fn a_trap_of_an_inlined_function_leaves_what_the_caller_holds() {
     // §8.3.1, §13.1 and §13.3 as above, where the function is small enough to be
     // copied into the one with the trap handler. The trap in the dispose handler
     // of `x` reaches neither: "The code that dropped the value goes on as if the
-    // handler had ended" (§13.3 rule 5). That `shared` is disposed of only after
-    // its last use here is ruling 35, which has tests of its own.
+    // handler had ended" (§13.3 rule 5). `main` holds `shared` "until the end of its
+    // binding's scope" (§13.1), past its last use.
     let mut expected: Vec<String> = Vec::new();
     for n in 1..=3 {
         expected.push(format!("dispose x {n}"));
         expected.push(format!("result {n} 1"));
     }
-    expected.push("dispose shared".into());
     expected.push("still here: shared".into());
+    expected.push("dispose shared".into());
     in_children(
         "kept-inlined",
         r#"pub opaque type Loud(name: Str, traps: Bool) is Immediate on Dispose loud
@@ -3185,7 +3187,7 @@ fn main() {
 }
 "#,
         &ALL_MODES,
-        |out, run| same_lines(out, &expected, run),
+        |out, run| assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{run}"),
     );
 }
 
@@ -4064,25 +4066,24 @@ fn result(seen: Ref[Int]) -> Int {
 }"#,
         &["slow disposed", "gave 7, seen 0"],
     ),
-    // The block still holds `b`, or `c` where its values are dropped from the
-    // first to the last. Their order has tests of its own.
+    // The block goes on to give up `b`, which was there before `slow` (§13.1).
     (
         "several",
         r#"fn several(seen: Ref[Int]) -> Int {
   let a = Loud(name: "several: a")
   if a.name != "" {
-    let b = Loud(name: "several: part b")
-    let s = Slow(name: "several: part slow")
-    let c = Loud(name: "several: part c")
+    let b = Loud(name: "several: b")
+    let s = Slow(name: "several: slow")
+    let c = Loud(name: "several: c")
     if "{b.name}{s.name}{c.name}" == "" { return 0 }
   }
   seen.update { n -> n + 1 }
   a.name.byteCount()
 }"#,
         &[
-            "part b disposed",
-            "part c disposed",
-            "part slow disposed",
+            "c disposed",
+            "slow disposed",
+            "b disposed",
             "a disposed",
             "gave 7, seen 0",
         ],
@@ -4225,7 +4226,7 @@ fn a_task_cancelled_in_a_dispose_handler_stops_at_the_drop() {
         };
         for (name, _, expected) in &STOPPED {
             let start = format!("{name}: ");
-            let found = parts_sorted(out.lines().filter_map(|l| l.strip_prefix(&start)));
+            let found: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix(&start)).collect();
             if found != *expected {
                 wrong.push(format!(
                     "{name} ({mode:?})\n  expected {expected:?}\n  found    {found:?}\n{err}"
@@ -6921,7 +6922,7 @@ fn main() {
 
 /// Updates that replace a value with a dispose handler. Each prints when the old
 /// value goes and when the code after the update runs. The value the ref has in the
-/// end is called `new`: when it goes is another rule, and not looked at.
+/// end is called `new` and goes with the ref, at the end of its scope (§13.1).
 const REPLACED: [Lived; 5] = [
     (
         "update",
@@ -6932,7 +6933,7 @@ fn update() -> () {
   printLine("update: 2 after")
 }
 "#,
-        &["1 old", "2 after"],
+        &["1 old", "2 after", "new"],
     ),
     // Each round gives up the value of the one before.
     (
@@ -6946,7 +6947,9 @@ fn rounds() -> () {
   }
 }
 "#,
-        &["0 old", "1 after", "2 old", "3 after", "4 old", "5 after"],
+        &[
+            "0 old", "1 after", "2 old", "3 after", "4 old", "5 after", "new",
+        ],
     ),
     // The value is a part of another.
     (
@@ -6960,7 +6963,7 @@ fn part() -> () {
   printLine("part: 2 after")
 }
 "#,
-        &["1 old", "2 after"],
+        &["1 old", "2 after", "new"],
     ),
     // The closure reads the old value, whose name goes into the new one.
     (
@@ -6972,7 +6975,7 @@ fn read() -> () {
   printLine("read: 2 after")
 }
 "#,
-        &["1 old", "2 after"],
+        &["1 old", "2 after", "new"],
     ),
     // The ref is one that a function was given.
     (
@@ -6989,7 +6992,7 @@ fn given() -> () {
   printLine("given: 3 returned")
 }
 "#,
-        &["1 old", "2 after", "3 returned"],
+        &["1 old", "2 after", "3 returned", "new"],
     ),
 ];
 
@@ -7010,8 +7013,6 @@ fn an_update_disposes_of_the_value_it_replaces_before_the_code_after_it() {
         .flat_map(|(name, _, lines)| lines.iter().map(move |line| format!("{name}: {line}")))
         .collect();
     in_children("replaced", &app, &ALL_MODES, |out, run| {
-        let (new, found): (Vec<_>, Vec<_>) = out.lines().partition(|l| l.ends_with(": new"));
-        assert_eq!(found, expected, "{run}");
-        assert_eq!(new.len(), REPLACED.len(), "{run}");
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{run}");
     });
 }

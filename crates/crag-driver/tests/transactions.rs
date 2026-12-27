@@ -23,35 +23,13 @@
 //! which it happened inside" (§11.2, ruling 54), before a cancellation that waited
 //! (§10.4, ruling 55).
 //!
-//! Every program runs in both tiers, each with torture and without. One thing is open
-//! and in no test: in which order the bindings of one scope go where one of them is not
-//! used up to its end, a known gap against ruling 35.
+//! Every program runs in both tiers, each with torture and without. In which order the
+//! bindings of a scope go has its tests in `dispose_order.rs`.
 
 mod common;
 
-use common::modes::{ALL_MODES, Mode, REPEATED, child, since_met};
-
-/// A function `name() -> ()` with what it declares, and what it prints after its name
-/// and a colon: `lines` in this order, and `loose` once each at any place after the
-/// first `before` of them.
-struct Case {
-    name: String,
-    code: String,
-    lines: Vec<String>,
-    loose: Vec<String>,
-    before: usize,
-}
-
-fn case(name: &str, code: &str, lines: &[&str], loose: &[&str]) -> Case {
-    let owned = |lines: &[&str]| lines.iter().map(|line| line.to_string()).collect();
-    Case {
-        name: name.into(),
-        code: code.into(),
-        lines: owned(lines),
-        loose: owned(loose),
-        before: 0,
-    }
-}
+use common::cases::{self, Case, assert_none, case};
+use common::modes::{ALL_MODES, REPEATED, child};
 
 /// `Loud` prints that it is disposed of. A `Says` tells that it is gone by the signal
 /// `Begun`, prints its text after `ms` milliseconds, and ends with `Said`.
@@ -90,65 +68,14 @@ fn await(begun: Ref[Bool]) -> () {
 }
 "#;
 
-/// Runs the cases, which use `shared`, one after the other in one program, in every
-/// mode: which are wrong.
-/// If the program breaks off, each runs in one of its own instead of in the other
-/// modes, to tell which it was.
+/// As `cases::wrong_cases`, for cases that also use `SHARED`.
 fn wrong_cases(name: &str, shared: &str, cases: &[Case]) -> Vec<String> {
-    common::watchdog(900, "the tests of transactions hung");
-    let run = |cases: &[Case], mode: Mode| -> Result<Vec<String>, String> {
-        let codes: String = cases.iter().map(|case| case.code.as_str()).collect();
-        let calls: String = cases.iter().map(|c| format!("  {}()\n", c.name)).collect();
-        let app = format!("{SHARED}{shared}{codes}\nfn main() {{\n{calls}}}\n");
-        let (out, err) = child(name, &app, mode)?;
-        let mut wrong = Vec::new();
-        for case in cases {
-            let printed = since_met(&out, &case.name);
-            let is_loose = |line: &&str| case.loose.iter().any(|l| l == line);
-            let early = printed.iter().take(case.before).any(is_loose);
-            let (mut loose, found): (Vec<&str>, Vec<&str>) =
-                printed.into_iter().partition(is_loose);
-            loose.sort_unstable();
-            let mut expected: Vec<&str> = case.loose.iter().map(String::as_str).collect();
-            expected.sort_unstable();
-            if found != case.lines || loose != expected || early {
-                wrong.push(format!(
-                    "{} ({mode:?})\n  expected {:?}, anywhere {expected:?}\n  \
-                     found    {found:?}, anywhere {loose:?}{}\n{err}",
-                    case.name,
-                    case.lines,
-                    if early { ", too early" } else { "" }
-                ));
-            }
-        }
-        Ok(wrong)
-    };
-    let mut wrong = Vec::new();
-    for mode in ALL_MODES {
-        match run(cases, mode) {
-            Ok(found) => wrong.extend(found),
-            Err(message) => {
-                wrong.push(message.lines().take(12).collect::<Vec<_>>().join("\n"));
-                for case in cases {
-                    let found = run(std::slice::from_ref(case), mode);
-                    wrong
-                        .extend(found.unwrap_or_else(|m| vec![format!("only {}: {m}", case.name)]));
-                }
-                break;
-            }
-        }
-    }
-    wrong
+    cases::wrong_cases(name, &format!("{SHARED}{shared}"), cases)
 }
 
 fn assert_right(name: &str, shared: &str, cases: &[Case]) {
     let wrong = wrong_cases(name, shared, cases);
-    assert!(
-        wrong.is_empty(),
-        "{} wrong:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert_none(&wrong);
 }
 
 // ---- The ways out of a transaction, against what holds the value ----
@@ -448,13 +375,13 @@ fn crossed(way: &Way, holder: &Holder) -> Case {
     let name = format!("{}_{}", way.name, holder.name);
     let conflict = way.attempts.len() > 1;
     let mut lines = vec!["inside".to_string()];
-    let mut loose = Vec::new();
+    // What the ref has in the end goes with it, at the end of its scope (§13.1).
+    let mut last = Vec::new();
     for (at, o) in way.attempts.iter().enumerate() {
         if holder.name == "outside" {
-            // What the ref has in the end goes with it, after the block.
             if way.commits && at + 1 == way.attempts.len() {
                 lines.push("old disposed".into());
-                loose.push(format!("new {o} disposed"));
+                last.push(format!("new {o} disposed"));
             } else {
                 lines.push(format!("new {o} disposed"));
             }
@@ -462,9 +389,10 @@ fn crossed(way: &Way, holder: &Holder) -> Case {
         lines.extend(holder.order.iter().map(|v| format!("{v} {o} disposed")));
     }
     if holder.name == "outside" && !way.commits {
-        loose.push("old disposed".into());
+        last.push("old disposed".into());
     }
     lines.extend(way.after.iter().map(|line| line.to_string()));
+    lines.extend(last);
     let out = match holder.name {
         "outside" => "ref out = Loud(name: \"$C: old\")",
         _ => "",
@@ -501,8 +429,7 @@ fn $C() -> () {{
             .replace("$C", &name),
         name,
         lines,
-        loose,
-        before: 0,
+        loose: Vec::new(),
     }
 }
 
@@ -524,12 +451,7 @@ fn what_a_transaction_drops_is_disposed_of_when_the_outermost_is_over() {
         .chunks(12)
         .flat_map(|cases| wrong_cases("ways", "", cases))
         .collect();
-    assert!(
-        wrong.is_empty(),
-        "{} wrong:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert_none(&wrong);
 }
 
 #[test]
@@ -557,8 +479,8 @@ fn several() -> () {
   printLine("several: after {x.use()}")
 }
 "#,
-            // The old value of `out` goes when the outermost block commits, and what a
-            // later update of the block replaces before that.
+            // The old value of `out` goes when the outermost block commits, what a later
+            // update of the block replaces before that, and the last with the ref.
             &[
                 "1 disposed",
                 "2 disposed",
@@ -568,8 +490,9 @@ fn several() -> () {
                 "9 disposed",
                 "10 disposed",
                 "after 10",
+                "5 disposed",
             ],
-            &["3 disposed", "4 disposed", "5 disposed"],
+            &["3 disposed", "4 disposed"],
         ),
         case(
             "trapped",
@@ -1043,8 +966,9 @@ fn nearest() -> () {
 fn a_replaced_value_is_disposed_of_at_the_update_where_no_transaction_is() {
     // §13.3: "At the drop". The update of a dispose handler is in no transaction, as
     // that "is over" (§9.5), and that of a task beside a block never was in it. So
-    // `old` goes before the code after the update. When `new` goes is not looked at.
-    // These are the review's `replaced_in_handler` and `replaced_beside_block`.
+    // `old` goes before the code after the update, and `new` with the ref, at the end of
+    // its scope (§13.1). These are the review's `replaced_in_handler` and
+    // `replaced_beside_block`.
     let cases = [
         case(
             "within",
@@ -1067,8 +991,8 @@ fn within() -> () {
   printLine("within: seen {seen.use()}")
 }
 "#,
-            &["old disposed", "after the update", "seen 1"],
-            &["new disposed"],
+            &["old disposed", "after the update", "new disposed", "seen 1"],
+            &[],
         ),
         // `slow` tells by `begun` that its handler runs, and takes 400 milliseconds.
         case(
@@ -1100,8 +1024,14 @@ fn beside() -> () {
   printLine("beside: seen {seen.use()}")
 }
 "#,
-            &["old disposed", "after the update", "slow", "seen 1"],
-            &["new disposed"],
+            &[
+                "old disposed",
+                "after the update",
+                "new disposed",
+                "slow",
+                "seen 1",
+            ],
+            &[],
         ),
     ];
     assert_right("replaced", "", &cases);
@@ -1356,7 +1286,6 @@ fn $C() -> () {{
         name: name.into(),
         lines,
         loose: Vec::new(),
-        before: 0,
     }
 }
 
@@ -1366,12 +1295,7 @@ fn assert_all_right(name: &str, shared: &str, cases: &[Case]) {
         .chunks(6)
         .flat_map(|cases| wrong_cases(name, shared, cases))
         .collect();
-    assert!(
-        wrong.is_empty(),
-        "{} wrong:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert_none(&wrong);
 }
 
 #[test]
@@ -1873,8 +1797,9 @@ fn a_trap_in_a_signal_handler_of_a_block_is_taken_around_the_block() {
     // from there", and "The handler's value becomes the value of the block". A handler
     // of a signal that waited "runs in the emitting task at delivery time" (§11.3), at
     // the end of the block or closure (§11.2, ruling 54), so its trap is covered there.
-    // `outer` has its last use in the block, after the `emit`, so it is disposed of
-    // after the signal; where exactly, against the trap handler, is ruling 35's.
+    // `outer` belongs to the block around that of the trap handler, so it is held until
+    // the end of that one: "Optimization never changes when a dispose handler (§13.3)
+    // runs" (§13.1), also not for its last use, which is in the inner block.
     let ways = [
         (
             "commit",
@@ -1938,11 +1863,8 @@ fn {name}In(ms: Int) -> Bool {{
 }}
 "#
         );
-        let lines = ["heard a", "taken", "went on -1"];
-        Case {
-            before: 1,
-            ..case(name, &code, &lines, &["outer disposed"])
-        }
+        let lines = ["heard a", "taken", "went on -1", "outer disposed"];
+        case(name, &code, &lines, &[])
     });
     assert_right("trap-heard", &format!("{WENT}{REPEATED}"), &cases);
 }
@@ -2257,7 +2179,6 @@ fn $C() -> () {{
                 code,
                 lines,
                 loose: Vec::new(),
-                before: 0,
             });
         }
     }
