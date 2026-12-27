@@ -720,10 +720,11 @@ impl<'a, 'db> Infer<'a, 'db> {
     }
 
     /// Where the body is written, for the slot fillings of its calls.
-    pub(super) fn call_site(&self) -> CallSite<'db> {
+    pub(super) fn call_site(&self) -> CallSite<'a, 'db> {
         CallSite {
             module: self.module,
             caller: self.generic,
+            solving: self.solving,
         }
     }
 

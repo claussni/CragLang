@@ -2128,3 +2128,72 @@ Format:
 - Alternatives: stopping right after the commit, which loses the signals.
 - By: maintainer, 2026-12-27 (recorded by the session; §10.4 of the live
   specification, revision 1227)
+
+## 2026-12-27: Corrects what E0526 reports (resource-declaration, steps 2 and 2a, round 7)
+- Context: §4 item 3, §23.2; the entries "An unstated error that the form
+  allows fits", "Diagnostic code of ruling 52" and "Functions of a form are
+  chosen once, and checked afterwards".
+- Decision: replaces point 2 of the last of these, and the part of point 1 of
+  the second that calls every error not stated E0526.
+  `Infer::check_forms` reports a function only for errors that neither its
+  signature states nor the form allows, and the message names only those. What
+  the form allows is the result of the slot, its type arguments in place; for
+  the derived forms, an interpolation and `for` over a range or a map, what
+  their function gives there. Which function is chosen does not change. A call
+  through the form gets the function's whole result, converted to the form's.
+- Alternatives: reporting every error that is not stated, as before.
+- By: implementer, 2026-12-27
+
+## 2026-12-27: How recursive groups, effects and the uses of forms are solved (resource-declaration, steps 2 and 2a, round 8)
+- Context: §3.13.1, §3.13.2, §3.14, §4 item 3, §4.7, §7.4, §11.4; Plan
+  §11.5.2, §11.5.7; ruling 52; seventh review of steps 2 and 2a of the plan
+  `resource-declaration`.
+- Decision:
+  1. A group is found on a graph of everything the inference of a body may ask
+     for (`group::reaches`): the functions and module-level values it names,
+     and every function by a name that an interpolation, a range, a loop, a
+     bound or a derived function may look up. It has more edges than the
+     program has calls, so no query waits for one that is being answered. The
+     calls really made, which the solution records (`GroupMember::uses`), say
+     whether a function is recursive (E0472) or a value depends on itself
+     (E0473).
+  2. A group is solved in rounds. Errors, effects and escapes start empty, a
+     success type that is not written starts unknown, and all bodies of a
+     round see what the round before found. So neither the order of
+     declaration nor that of the queries matters. Lookups inside a group read
+     the solution so far (`CallSite::solving`). What does not settle by itself
+     after a number of rounds only grows from then on.
+  3. A module-level value is a member of a group like a function.
+  4. E0472 at a link through a form is reported at the expression that uses
+     the form.
+  5. An instance has the effects of what fills its slots and writes its parts;
+     an interpolation and a loop have those of the functions they call. A
+     generic or lifted function used as a value is Pure when it has none.
+  6. A union of forms is an error at the use only if each form that fits has a
+     function with an error that is neither stated nor allowed. The first of
+     them is named.
+  7. A range expression is a use of `next` and `compare`. Both are looked up as
+     for any form, so a derived `compare` is enough for `Discrete`, whose form
+     asks for `Ordered`.
+  8. The errors that follow from E0526 are found by inferring the body again
+     with the results of the refused calls left open: an error that is gone
+     then is left out. No others are.
+  9. A lifecycle handler is chosen by its signature; of several that fit one
+     member of the form, the most specific one (§5.6.1). E0526 is reported at
+     the clause.
+- Corrects: in the entry "Functions of a form are chosen once, and checked
+  afterwards" the last paragraph of point 1: the errors left to inference are
+  read also while a body is inferred, for that one rule (§23.1 item 2), but
+  from the solution of the group, never from an unfinished one; and point 3,
+  which left out every error at the use and at the call around it.
+- Open: a circle through the condition of a type, whose body has its own query,
+  is still refused (E0471, at the calls of the function), also where every
+  function states its result: `type P(n: Int) where good(n)` with a `good` that
+  asks whether `P` is `Solid`. Nothing is taken from it: its functions have no
+  type and any effect.
+- Alternatives: 1: adding edges only for the calls found, which needs types and
+  so the solution itself (rejected: circular), or Salsa's cycle iteration
+  (rejected: every query in between, such as `result_type`, would have to
+  join, and the outcome would depend on where the cycle is entered); 8:
+  dropping errors by their place, as before.
+- By: implementer, 2026-12-27

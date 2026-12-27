@@ -31,6 +31,11 @@ impl<'a, 'db> Infer<'a, 'db> {
         let Some(expected) = expected else {
             return bytes;
         };
+        // The handler may depend on what is being solved, and changes only
+        // the errors.
+        if self.solving.is_some() {
+            return expected;
+        }
         let handler = crate::handler::lifecycle_handler(db, self.program, expected, "Embed");
         let text = match expected.as_builtin(db) {
             _ if expected.is_error(db) => false,
@@ -207,7 +212,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         match item {
             Some(Resolution::Value {
                 value: Some(value), ..
-            }) => match value_type(self.db, self.program, *value) {
+            }) => match value_in(self.db, self.program, self.solving, *value) {
                 Some(ty) => ty,
                 None => {
                     self.error(Site::Expr(id), ErrorKind::ValueCycle { value: *value });
@@ -327,6 +332,12 @@ impl<'a, 'db> Infer<'a, 'db> {
         )
     }
 
+    /// Whether a declared function used as a value has no effects, with what
+    /// fills its forms (§3.14).
+    fn names_pure(&self, callee: &Callee<'db>) -> bool {
+        named_effects(callee, &|f| self.effects_of(f)).is_empty()
+    }
+
     /// A closure's type, Pure when its body has no effects and it captures
     /// only Solid values.
     pub(super) fn pure_if_effectless(
@@ -372,7 +383,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// A call of a function whose success type is unknown. One of a
     /// recursive group is reported once for the group (§11.5.6).
     pub(super) fn missing_success(&mut self, id: ExprId, function: ItemId<'db>) {
-        if !group_of(self.db, self.program, function).recursive {
+        if self.solving.is_none() && !reported_for_group(self.db, self.program, function) {
             self.error(Site::Expr(id), ErrorKind::RecursiveSuccess { function });
         }
     }
@@ -504,10 +515,13 @@ impl<'a, 'db> Infer<'a, 'db> {
                             self.missing_success(id, function);
                             return self.err_ty();
                         }
+                        let mut pure = false;
                         match instantiate(db, program, function, args, self.call_site()) {
                             Ok(instance) => {
                                 self.inferred_result(id, &instance);
-                                self.callees.push((id, Callee::Instance(instance)));
+                                let callee = Callee::Instance(instance);
+                                pure = self.names_pure(&callee);
+                                self.callees.push((id, callee));
                             }
                             Err(fit) => self.unfit(id, function, fit),
                         }
@@ -515,7 +529,6 @@ impl<'a, 'db> Infer<'a, 'db> {
                         let result = self.success(id, function);
                         let result = crate::relate::subst(db, program, result, function, args);
                         let params = ty.as_fn(db).expect("a function").0.to_vec();
-                        let pure = false;
                         let kind = TyKind::Fn {
                             params,
                             result,
@@ -627,13 +640,15 @@ impl<'a, 'db> Infer<'a, 'db> {
             members,
             arms,
         };
-        self.callees.push((id, Callee::Dispatch(dispatch)));
+        let callee = Callee::Dispatch(dispatch);
+        let pure = self.names_pure(&callee);
+        self.callees.push((id, callee));
         Some(Ty::new(
             db,
             TyKind::Fn {
                 params,
                 result,
-                pure: false,
+                pure,
             },
         ))
     }

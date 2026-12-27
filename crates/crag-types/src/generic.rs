@@ -38,7 +38,7 @@ use crag_hir::{
 
 use crate::def::{SigParam, TypeLowerer, own_type_params, signature, type_header};
 use crate::derive::{Asked, Derived, derive, derived_function, derived_op};
-use crate::group::{result_type, stated_result, unstated_errors};
+use crate::group::{Solving, result_in, stated_in, success_type, unstated_errors};
 use crate::marker::{NotSolid, NotStorable, Why, carries, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
@@ -204,51 +204,170 @@ pub fn part_of<'a, 'db, F>(
     find(of).or_else(|| find(None)).map(|(_, by)| by)
 }
 
-/// A function chosen for a form that can also give an error its signature
-/// does not state (§4 item 3).
+/// A function chosen for a form that can also give an error neither its
+/// signature states nor the form allows (§4 item 3).
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct Unstated<'db> {
     pub function: ItemId<'db>,
     /// The function's type, by its signature.
     pub ty: Ty<'db>,
+    /// Those errors alone.
     pub errors: Ty<'db>,
 }
 
 impl<'db> Filling<'db> {
     /// The first function here or among what fills its slots and writes its
-    /// parts that gives an error its signature does not state.
-    pub fn unstated(&self, db: &'db dyn Db, program: Program) -> Option<Unstated<'db>> {
+    /// parts that gives an error neither its signature states nor its form
+    /// allows. `allowed` is what the form gives here, and `at` is where the
+    /// functions were looked up.
+    pub fn unstated(
+        &self,
+        db: &'db dyn Db,
+        program: Program,
+        allowed: Ty<'db>,
+        at: CallSite<'_, 'db>,
+    ) -> Option<Unstated<'db>> {
+        self.unstated_within(db, program, allowed, at, 0)
+    }
+
+    fn unstated_within(
+        &self,
+        db: &'db dyn Db,
+        program: Program,
+        allowed: Ty<'db>,
+        at: CallSite<'_, 'db>,
+        depth: u32,
+    ) -> Option<Unstated<'db>> {
         let Filling::Function(instance) = self else {
             return None;
         };
         let function = instance.function;
         let at_args = |t: Ty<'db>| subst(db, program, t, function, &instance.args);
-        let errors = unstated_errors(db, program, function);
+        let errors = at_args(unstated_errors(db, program, function)).members(db);
+        let beyond = errors.into_iter();
+        let beyond = beyond.filter(|&e| !is_subtype(db, program, e, allowed));
+        let errors = normalize(db, program, beyond.collect()).0;
         if errors.is_never(db) {
-            return instance.unstated(db, program);
+            return instance.unstated_within(db, program, at, depth);
         }
         let params = &signature(db, program, function).params;
         let kind = TyKind::Fn {
             params: params.iter().map(|p| at_args(p.ty)).collect(),
-            result: at_args(stated_result(db, program, function)?),
+            result: at_args(success_type(db, program, function)?),
             pure: false,
         };
         Some(Unstated {
             function,
             ty: Ty::new(db, kind),
-            errors: at_args(errors),
+            errors,
         })
+    }
+}
+
+impl<'db> Filling<'db> {
+    /// The declared functions here and among what fills its slots and
+    /// writes its parts.
+    pub(crate) fn functions(&self) -> Vec<ItemId<'db>> {
+        let Filling::Function(instance) = self else {
+            return Vec::new();
+        };
+        let parts = instance.parts.iter().map(|(_, by)| by);
+        let inside = instance.fillings.iter().chain(parts);
+        let mut functions = vec![instance.function];
+        functions.extend(inside.flat_map(Filling::functions));
+        functions
     }
 }
 
 impl<'db> Instance<'db> {
     /// As `Filling::unstated`, for a call of the instance: its own result is
     /// the caller's to handle.
-    pub fn unstated(&self, db: &'db dyn Db, program: Program) -> Option<Unstated<'db>> {
-        let parts = self.parts.iter().map(|(_, by)| by);
-        let mut functions = self.fillings.iter().chain(parts);
-        functions.find_map(|f| f.unstated(db, program))
+    pub fn unstated(
+        &self,
+        db: &'db dyn Db,
+        program: Program,
+        at: CallSite<'_, 'db>,
+    ) -> Option<Unstated<'db>> {
+        self.unstated_within(db, program, at, 0)
     }
+
+    fn unstated_within(
+        &self,
+        db: &'db dyn Db,
+        program: Program,
+        at: CallSite<'_, 'db>,
+        depth: u32,
+    ) -> Option<Unstated<'db>> {
+        let mut slots = slots(db, program, self.function).iter().zip(&self.fillings);
+        let filled = slots.find_map(|(slot, by)| {
+            let allowed = subst(db, program, slot.result, self.function, &self.args);
+            by.unstated_within(db, program, allowed, at, depth)
+        });
+        let of_parts = || {
+            let allowed = signature(db, program, self.function).result?;
+            let mut parts = self.parts.iter();
+            parts.find_map(|(_, by)| by.unstated_within(db, program, allowed, at, depth))
+        };
+        // A union of forms fills no slots, so what would is asked again. As
+        // deep as this, no function was found for it either.
+        let of_unions = || {
+            let mut unions = bounds(db, program, self.function).any_of.iter();
+            let at_args = |f: &FormBound<'db>| f.subst(db, program, self.function, &self.args);
+            unions.find_map(|union| {
+                let union: Vec<FormBound<'db>> = union.iter().map(at_args).collect();
+                unstated_union(db, program, &union, at, depth + 1)
+            })
+        };
+        let unions = || (depth < MAX_DEPTH).then(of_unions).flatten();
+        filled.or_else(of_parts).or_else(unions)
+    }
+}
+
+/// What `Filling::unstated` finds for a union of forms that holds: nothing
+/// if one of its forms fits without, which is enough (§4.7), or what the
+/// first that fits has.
+fn unstated_union<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    union: &[FormBound<'db>],
+    at: CallSite<'_, 'db>,
+    depth: u32,
+) -> Option<Unstated<'db>> {
+    let within = Within::default();
+    let fitting = union
+        .iter()
+        .filter(|f| fits(db, program, f, at, within).is_ok());
+    let mut found = None;
+    for form in fitting {
+        let unstated = unstated_form(db, program, form, at, depth)?;
+        found.get_or_insert(unstated);
+    }
+    found
+}
+
+/// As `unstated_union`, for a form that fits, with those it requires.
+fn unstated_form<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    bound: &FormBound<'db>,
+    at: CallSite<'_, 'db>,
+    depth: u32,
+) -> Option<Unstated<'db>> {
+    let (mut forms, mut any_of) = (Vec::new(), Vec::new());
+    expand(db, program, bound.clone(), &mut forms, &mut any_of);
+    let mut own = forms.iter().filter_map(|form| {
+        let fillings = fit_slots(db, program, form, at, Within::default()).ok()??;
+        let mut slots = form_def(db, program, form.form).slots.iter().zip(fillings);
+        slots.find_map(|(&slot, by)| {
+            let result = signature(db, program, slot).result?;
+            let allowed = subst(db, program, result, form.form, &form.args);
+            by.unstated_within(db, program, allowed, at, depth)
+        })
+    });
+    own.next().or_else(|| {
+        let mut unions = any_of.iter();
+        unions.find_map(|union| unstated_union(db, program, union, at, depth))
+    })
 }
 
 /// The function that fills a slot.
@@ -1036,9 +1155,22 @@ pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<S
 /// Where a call is written: the module whose functions fill slots, and the
 /// generic function, if any, whose own slots may.
 #[derive(Clone, Copy, Debug)]
-pub struct CallSite<'db> {
+pub struct CallSite<'a, 'db> {
     pub module: ModuleId,
     pub caller: Option<ItemId<'db>>,
+    /// While the group of the function around the call is solved, what is
+    /// known of its members, which no query answers then (`group_errors`).
+    pub(crate) solving: Option<&'a Solving<'db>>,
+}
+
+impl<'db> CallSite<'db, 'db> {
+    pub fn new(module: ModuleId, caller: Option<ItemId<'db>>) -> Self {
+        CallSite {
+            module,
+            caller,
+            solving: None,
+        }
+    }
 }
 
 /// How deep generic functions may fill each other's slots.
@@ -1080,7 +1212,7 @@ pub fn instantiate<'db>(
     program: Program,
     function: ItemId<'db>,
     args: &[Ty<'db>],
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
 ) -> Result<Instance<'db>, FitError<'db>> {
     instantiate_at(db, program, function, args, at, Within::default())
 }
@@ -1092,7 +1224,7 @@ pub(crate) fn instantiate_handler<'db>(
     program: Program,
     function: ItemId<'db>,
     args: &[Ty<'db>],
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
 ) -> Result<Instance<'db>, FitError<'db>> {
     let within = Within {
         dying: true,
@@ -1119,7 +1251,7 @@ fn instantiate_at<'db>(
     program: Program,
     function: ItemId<'db>,
     args: &[Ty<'db>],
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
     within: Within<'_, 'db>,
 ) -> Result<Instance<'db>, FitError<'db>> {
     let (mut parts, mut module) = (Vec::new(), None);
@@ -1198,11 +1330,13 @@ pub(crate) fn bounds_follow<'db>(
     function: ItemId<'db>,
     args: &[Ty<'db>],
     owner: ItemId<'db>,
+    solving: Option<&Solving<'db>>,
 ) -> bool {
     let (asked, given) = (bounds(db, program, function), bounds(db, program, owner));
     let at = CallSite {
         module: *owner.module(db),
         caller: Some(owner),
+        solving,
     };
     let within = Within {
         declared: true,
@@ -1232,7 +1366,7 @@ pub(crate) fn bounds_follow<'db>(
             .collect();
         given.any_of.contains(&union) || union.iter().any(|f| given.forms.contains(f) || fixed(f))
     }) && check_value_parameters(db, program, function, &known).is_ok()
-        && result_type(db, program, function)
+        && result_in(db, program, solving, function)
             .is_none_or(|given| refused_by_result(db, program, function, args, given).is_none())
 }
 
@@ -1243,7 +1377,7 @@ fn fits<'db>(
     db: &'db dyn Db,
     program: Program,
     bound: &FormBound<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
     within: Within<'_, 'db>,
 ) -> Result<(), FitError<'db>> {
     let mut forms = Vec::new();
@@ -1370,7 +1504,7 @@ fn fit_slots<'db>(
     db: &'db dyn Db,
     program: Program,
     bound: &FormBound<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
     within: Within<'_, 'db>,
 ) -> Result<Option<Vec<Filling<'db>>>, FitError<'db>> {
     let holds = |ty: Ty<'db>| contains_resource(db, program, ty);
@@ -1410,7 +1544,7 @@ fn fit_slots<'db>(
             wanted,
         };
         let filled = fill(db, program, name, &params, result, at, within, lookup(slot));
-        if filled.is_err() && lacks_function(db, program, bound, slot) {
+        if filled.is_err() && lacks_function(db, program, bound, slot, at.solving) {
             lacks = true;
             continue;
         }
@@ -1453,7 +1587,7 @@ pub fn function_at<'db>(
     name: &str,
     params: &[Ty<'db>],
     result: Ty<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
 ) -> Option<Filling<'db>> {
     let name = Name::new(db, name.to_string());
     let within = Within::default();
@@ -1472,12 +1606,12 @@ pub enum Written<'db> {
 }
 
 /// How a value of a type is written where `at` is. The function chosen may
-/// give an error that it does not state (`Filling::unstated`).
+/// give an error that is no `Str` (`Filling::unstated`).
 pub fn written_show<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
 ) -> Written<'db> {
     let text = Ty::new(db, TyKind::Builtin(Builtin::Str, Vec::new()));
     let within = Within::default();
@@ -1509,7 +1643,7 @@ pub(crate) fn own_filling<'db>(
     name: &str,
     params: &[Ty<'db>],
     result: Ty<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
     within: Within<'_, 'db>,
 ) -> Option<Filling<'db>> {
     let name = Name::new(db, name.to_string());
@@ -1527,7 +1661,7 @@ fn fill<'db>(
     name: Name<'db>,
     params: &[Ty<'db>],
     result: Ty<'db>,
-    at: CallSite<'db>,
+    at: CallSite<'_, 'db>,
     within: Within<'_, 'db>,
     lookup: Lookup<'_, 'db>,
 ) -> Result<Filling<'db>, Vec<ItemId<'db>>> {
@@ -1569,7 +1703,8 @@ fn fill<'db>(
         if sig.type_params == 0 {
             if params.iter().zip(&sig.params).all(|(&p, q)| fits(p, q.ty))
                 && (answered
-                    || stated_result(db, program, f).is_some_and(|given| fits(given, result)))
+                    || stated_in(db, program, at.solving, f)
+                        .is_some_and(|given| fits(given, result)))
             {
                 let instance = Instance {
                     function: f,
@@ -1602,7 +1737,7 @@ fn fill<'db>(
             .all(|(&p, q)| fits(p, at_args(q.ty)));
         if accepts
             && (answered
-                || stated_result(db, program, f).is_some_and(|given| {
+                || stated_in(db, program, at.solving, f).is_some_and(|given| {
                     fits(at_args(given), result)
                         && refused_by_result(db, program, f, &args, given).is_none()
                 }))

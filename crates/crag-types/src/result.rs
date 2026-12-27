@@ -41,6 +41,15 @@ pub enum Iteration<'db> {
     },
 }
 
+impl<'db> Iteration<'db> {
+    pub(crate) fn functions(&self) -> Vec<&Filling<'db>> {
+        match self {
+            Iteration::Listed(list) => vec![list],
+            Iteration::Stepped { next, compare } => vec![next, compare],
+        }
+    }
+}
+
 /// A `?.` access on a value that can be `Empty` (§6.8).
 #[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
 pub struct Optional<'db> {
@@ -409,8 +418,8 @@ pub enum ErrorKind<'db> {
     SpecificRequirement {
         ty: Ty<'db>,
     },
-    /// A use of a form whose function can also give an error that its
-    /// signature does not state (§4 item 3).
+    /// A use of a form whose function can also give an error that
+    /// neither its signature states nor the form allows (§4 item 3).
     Unstated(crate::generic::Unstated<'db>),
     /// A `where` entry that names no form (§4.4).
     NotAForm {
@@ -1059,8 +1068,8 @@ impl<'db> ErrorKind<'db> {
                 ty.display(db)
             ),
             ErrorKind::Unstated(u) => format!(
-                "`{}` fills a form here with the type {}, but it can also give {}, which its \
-                 signature does not state",
+                "`{}` fills a form here with the type {}, but it can also give {}, which neither \
+                 its signature states nor the form allows",
                 u.function.name(db).text(db),
                 u.ty.display(db),
                 u.errors.display(db)

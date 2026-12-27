@@ -414,6 +414,10 @@ impl<'a, 'db> Infer<'a, 'db> {
             self.error(Site::Expr(id), ErrorKind::NotDiscrete { ty: element });
             return self.err_ty();
         }
+        if !self.is_stepped(element) {
+            let steps = self.steps(element);
+            self.ranges.extend(steps.map(|steps| (id, steps)));
+        }
         let scale = fixed_scale(db, element);
         if let Some(end) = end
             && let (Some(lo), Some(hi)) = (
@@ -475,48 +479,42 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
     }
 
-    /// Whether `ty` fits `Discrete` (§7.4): the built-in integers and
-    /// `CodePoint`, `Fixed`, and types with a `compare` and a `next` in
-    /// scope.
-    /// Type parameters pass; their bounds are checked with M2.
-    pub(super) fn is_discrete(&self, ty: Ty<'db>) -> bool {
-        let db = self.db;
-        match ty.kind(db) {
+    /// Whether the runtime steps through the values of a discrete type
+    /// (§7.4): the built-in integers, `CodePoint` and `Fixed`. Type
+    /// parameters pass, whose ranges the instance walks.
+    fn is_stepped(&self, ty: Ty<'db>) -> bool {
+        match ty.kind(self.db) {
             TyKind::Error | TyKind::Param(..) => true,
             TyKind::Builtin(b, _) => {
                 b.int_range().is_some() || matches!(b, Builtin::CodePoint | Builtin::Fixed(_))
-            }
-            TyKind::Named(..) => {
-                let ordering = prelude_type(db, self.program, "Ordering");
-                self.has_function("compare", &[ty, ty], ordering)
-                    && self.has_function("next", &[ty], ty)
             }
             _ => false,
         }
     }
 
-    /// Whether a function `name` in the body's scope that is not generic
-    /// takes `params` and by its signature returns a `result`.
-    fn has_function(&self, name: &str, params: &[Ty<'db>], result: Ty<'db>) -> bool {
-        let db = self.db;
-        let scope = module_scope(db, self.program, self.module);
-        let Some(Resolution::Value { functions, .. }) =
-            scope.resolve(Name::new(db, name.to_string()))
-        else {
-            return false;
+    /// The `next` and `compare` with which any other type fits `Discrete`
+    /// here (§7.4), whose form requires `Ordered`.
+    fn steps(&self, ty: Ty<'db>) -> Option<Iteration<'db>> {
+        let ordering = prelude_type(self.db, self.program, "Ordering");
+        let find = |name, params: &[Ty<'db>], result| {
+            function_at(
+                self.db,
+                self.program,
+                name,
+                params,
+                result,
+                self.call_site(),
+            )
         };
-        functions.iter().any(|&function| {
-            let sig = signature(db, self.program, function);
-            sig.type_params == 0
-                && sig.params.len() == params.len()
-                && params
-                    .iter()
-                    .zip(&sig.params)
-                    .all(|(&p, s)| self.fits(p, s.ty))
-                && self
-                    .success_of(function)
-                    .is_some_and(|r| self.fits(r, result))
+        Some(Iteration::Stepped {
+            next: find("next", &[ty], ty)?,
+            compare: find("compare", &[ty, ty], ordering)?,
         })
+    }
+
+    pub(super) fn is_discrete(&self, ty: Ty<'db>) -> bool {
+        self.is_stepped(ty)
+            || matches!(ty.kind(self.db), TyKind::Named(..)) && self.steps(ty).is_some()
     }
 
     /// The value of a range end written as a literal, possibly negated,
@@ -539,33 +537,15 @@ impl<'a, 'db> Infer<'a, 'db> {
     fn iterable(&mut self, iterable: ExprId) -> Ty<'db> {
         let db = self.db;
         let ty = self.synth(iterable);
+        if let Some(solving) = self.solving {
+            solving.asks_for(Some(iterable));
+        }
         if let Some(element) = self.range_element(ty) {
-            let known = match element.kind(db) {
-                TyKind::Builtin(b, _) => {
-                    b.int_range().is_some() || matches!(b, Builtin::CodePoint | Builtin::Fixed(_))
-                }
-                // A type parameter's range is walked by the instance.
-                TyKind::Param(..) => true,
-                _ => element.is_error(db),
-            };
-            if !known {
+            if !self.is_stepped(element) {
                 // The range steps with the type's own `next` (§7.4).
-                let ordering = prelude_type(db, self.program, "Ordering");
-                let at = self.call_site();
-                let next = function_at(db, self.program, "next", &[element], element, at);
-                let compare = function_at(
-                    db,
-                    self.program,
-                    "compare",
-                    &[element, element],
-                    ordering,
-                    at,
-                );
-                match (next, compare) {
-                    (Some(next), Some(compare)) => self
-                        .iterations
-                        .push((iterable, Iteration::Stepped { next, compare })),
-                    _ => self.error(Site::Expr(iterable), ErrorKind::NotIterable { ty }),
+                match self.steps(element) {
+                    Some(steps) => self.iterations.push((iterable, steps)),
+                    None => self.error(Site::Expr(iterable), ErrorKind::NotIterable { ty }),
                 }
             }
             return element;

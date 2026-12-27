@@ -29,11 +29,11 @@ use crag_hir::{
     TypeRefId, hir_body,
 };
 
-use crate::def::{is_public, signature, type_def, value_type};
+use crate::def::{is_public, signature, type_def};
 use crate::marker::{holds_secret, solid};
 use crate::result::{Callee, ErrorKind, InferenceResult, Site, TypeError};
 use crate::ty::{Ty, TyKind};
-use crate::{body_types, result_type};
+use crate::{body_types, result_type, value_type};
 
 /// A form that code sent as an `Expr` may not hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]

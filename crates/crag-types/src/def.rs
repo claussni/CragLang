@@ -24,7 +24,6 @@ use crag_hir::{
     TypeTarget, hir_body, item_tree, type_identity,
 };
 
-use crate::infer::infer;
 use crate::relate::{self, subst};
 use crate::result::{ErrorKind, Site, TypeError};
 use crate::ty::{Builtin, Ty, TyKind};
@@ -497,57 +496,6 @@ pub(crate) fn own_type_params(db: &dyn Db, item: ItemId) -> usize {
         return 0;
     };
     crag_hir::type_param_count(&item.signature)
-}
-
-/// A function's success type: written, or inferred from its body. None
-/// when it is inferred and depends on itself (§3.13.1).
-#[crag_db::tracked(returns(copy), cycle_result = success_cycle)]
-pub fn success_type<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Option<Ty<'db>> {
-    if let Some(result) = signature(db, program, item).result {
-        return Some(result);
-    }
-    // Inference runs here apart from `body_types`, so that `body_types` of
-    // the function that started a cycle is never part of it.
-    infer(db, program, Owner::Item(item)).result
-}
-
-fn success_cycle<'db>(
-    _db: &'db dyn Db,
-    _id: crag_db::Id,
-    _program: Program,
-    _item: ItemId<'db>,
-) -> Option<Ty<'db>> {
-    None
-}
-
-/// The type of a value a module-level `let` binds. None when it depends
-/// on itself.
-#[crag_db::tracked(returns(copy), cycle_result = value_cycle)]
-pub fn value_type<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Option<Ty<'db>> {
-    let tree = item_tree(db, *item.module(db));
-    let decl = tree.items.iter().find(|i| i.id == item)?.decl;
-    // The `let` is the owner through the first value it binds.
-    let owner = tree
-        .items
-        .iter()
-        .find(|i| i.decl == decl && i.id.kind(db).is_value())?
-        .id;
-    let body = hir_body(db, program, Owner::Item(owner));
-    let result = infer(db, program, Owner::Item(owner));
-    let binding = body
-        .bindings
-        .iter()
-        .position(|b| b.name == Some(*item.name(db)) && b.kind == crag_hir::BindingKind::Module)?;
-    Some(result.bindings[binding].unwrap_or_else(|| Ty::error(db)))
-}
-
-fn value_cycle<'db>(
-    _db: &'db dyn Db,
-    _id: crag_db::Id,
-    _program: Program,
-    _item: ItemId<'db>,
-) -> Option<Ty<'db>> {
-    None
 }
 
 /// A type the compiler refers to by name, declared in the prelude (§19.1).
