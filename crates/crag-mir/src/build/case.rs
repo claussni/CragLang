@@ -45,6 +45,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 continue;
             };
             self.switch_to(block);
+            let start = self.scope.len();
+            self.hold_pattern(arm.pat);
             if let Expr::Pass = self.body.expr(arm.body) {
                 // The values no earlier arm handled go to the caller
                 // (§8.2).
@@ -54,9 +56,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     false => Operand::Local(local),
                 };
                 self.finish_dest(op, passed, Dest::Return);
+                self.end_scope(start, Dest::Return);
                 continue;
             }
             self.eval(arm.body, dest);
+            self.end_scope(start, dest);
             self.join(dest, join);
         }
         self.switch_to(join);
@@ -82,8 +86,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let target = self.arm_block(m, *arm);
                 let next = self.new_block();
                 let guard = m.guards[*arm].expect("a guarded arm has a guard");
+                let start = self.scope.len();
+                self.hold_all(bindings.iter().map(|(binding, _)| *binding).collect());
                 self.branch_on(guard, target, next);
                 self.switch_to(next);
+                self.end_scope(start, Dest::Discard);
                 self.lower_decision_tree(otherwise, m);
             }
             DecisionTree::Switch {

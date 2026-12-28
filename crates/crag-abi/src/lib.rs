@@ -129,6 +129,12 @@ pub const TX_CONFLICT_OFFSET: i32 = 40;
 /// attempt's own (Specification §9.5.1).
 pub const REF_VERSION_OFFSET: i32 = 48;
 
+/// Offset of a word in the task context that is nonzero while something waits
+/// for the end of an `atomic` block or update closure that may hold a value
+/// which the code of the block gives up: that has to wait in its turn then
+/// (`RuntimeFn::ReleaseWaiting`, Specification §9.5, §13.3).
+pub const WAITS_OFFSET: i32 = 56;
+
 /// Added to the list type that a ref function takes when values of the ref's
 /// type may have dispose handlers to run: a read then takes references
 /// (`RuntimeFn::RefTake`), and a write gives up the value it replaces at
@@ -278,8 +284,16 @@ pub const COUNT_OFFSET: i32 = 0;
 
 /// Offset of the type index in a box. The word's upper half is zero in
 /// every box generated code sees; the nodes of a collection, which only the
-/// runtime sees, carry their kind there.
+/// runtime sees, carry their kind there, and a closure's environment has
+/// [`ENV_DISPOSES`] there.
 pub const TYPE_INDEX_OFFSET: i32 = 8;
+
+/// Set in the type index word of a closure's environment on the heap when
+/// giving it up may run a dispose handler: one that captures a value of a type
+/// that may have one, or a function value whose environment has this set. So
+/// generated code can ask a function value, whose type does not say
+/// (Specification §5.6.3, §13.1).
+pub const ENV_DISPOSES: u64 = 1 << 63;
 
 // Reference counts are atomic, because boxes are shared across threads. A
 // count with its top bit set, [`STATIC_COUNT`], belongs to a value that is

@@ -16,6 +16,11 @@
 
 //! Reference counts from liveness.
 //!
+//! What a scope holds until its end, a binding whose value may have a dispose
+//! handler to run (Specification §13.1), is used there by a `Statement::End`,
+//! so that every other use of it duplicates the reference. Any other value
+//! goes with its last use:
+//!
 //! A counted local owns one reference while it is live. A use either
 //! consumes that reference (an operand: the value moves into a call, a
 //! record, another local, the result) or borrows it (a place, a test, an
@@ -65,8 +70,7 @@ pub struct Liveness<'db> {
     pub live_out: Vec<LocalSet>,
     /// The locals each local's value borrows: the captures of a closure on
     /// the side stack, for it, its copies and the lazy value it computes. Those
-    /// of a signal handler count too, and of what those registered after it
-    /// hold, what was there before it: it is given up after it (§13.1).
+    /// of a signal handler count too.
     pub holds: Vec<LocalSet>,
     /// The function values of the signal handlers registered at the end of
     /// each block.
@@ -125,14 +129,6 @@ pub(crate) fn holds(body: &MirBody<'_>) -> Vec<LocalSet> {
             break;
         }
     }
-    // Locals are numbered in the order of creation (`Statement::Leave`).
-    Handlers::of(body).each_registered(body, |handler, before| {
-        for earlier in before {
-            let there = holds[handler.index()].range(..earlier).copied();
-            let there: Vec<Local> = there.collect();
-            holds[earlier.index()].extend(there);
-        }
-    });
     holds
 }
 
@@ -243,9 +239,10 @@ pub(crate) fn statement_uses(
                 }
             }
         }
-        Statement::Retain(l) | Statement::Outlive(l) | Statement::Outlived(l) => {
-            uses.borrowed.push(*l)
-        }
+        Statement::Retain(l)
+        | Statement::End(l)
+        | Statement::Outlive(l)
+        | Statement::Outlived(l) => uses.borrowed.push(*l),
         Statement::Release(l) | Statement::Leave(l) => uses.consumed.push(*l),
         // What it keeps already lives on with references of its own.
         Statement::Reclaim { local, token, .. } => {
@@ -458,6 +455,7 @@ impl Leaving {
             Statement::Assign(..)
             | Statement::Retain(_)
             | Statement::Leave(_)
+            | Statement::End(_)
             | Statement::Outlive(_)
             | Statement::Outlived(_)
             | Statement::Step { .. } => after,
@@ -630,6 +628,7 @@ fn insert_rc_ops<'db>(
                         .filter(|l| !body.locals[l.index()].counted || set.contains(l))
                         .collect(),
                 }),
+                Statement::End(_) => {}
                 _ => reversed.push(statement.clone()),
             }
             if throws(statement) {

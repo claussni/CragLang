@@ -435,13 +435,18 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         if let (Some(fields), Some(&record)) = (fields, params.get(args.len())) {
             ops.push(self.record_value(expr, record, &[], fields));
         }
-        if tail && result == self.result {
-            self.terminate(Terminator::TailCallValue {
-                callee,
-                args: ops,
+        if tail
+            && result == self.result
+            && let Some(held) = self.held_on(Some(&callee), &ops)
+        {
+            let tail_call = Terminator::TailCallValue {
+                callee: callee.clone(),
+                args: ops.clone(),
                 site: expr,
-            });
-            return self.unit();
+            };
+            if self.leave_by(tail_call, held) {
+                return self.unit();
+            }
         }
         let dst = self.temp(result);
         let target = self.new_block();
@@ -729,13 +734,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             return self.trap(TrapKind::Error, Some(expr));
         };
         let ty = self.ty(expr);
-        if tail && ty == self.result {
-            self.terminate(Terminator::TailCall {
-                func,
-                args,
-                site: expr,
-            });
-            return self.unit();
+        if tail
+            && ty == self.result
+            && let Some(held) = self.held_on(None, &args)
+        {
+            let args = args.clone();
+            let site = expr;
+            if self.leave_by(Terminator::TailCall { func, args, site }, held) {
+                return self.unit();
+            }
         }
         let dst = self.temp(ty);
         let target = self.new_block();

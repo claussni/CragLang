@@ -361,9 +361,7 @@ pub(crate) unsafe fn free_chain(
             }
             match types.of(ptr) {
                 // Its handler has yet to run, and takes the reference.
-                TypeDescriptor::Record {
-                    dispose: Some(at), ..
-                } if ptr.add(*at as usize).cast::<u64>().read() != 0 => {
+                TypeDescriptor::Record { .. } if disposes(types, ptr) => {
                     count(ptr).store(1, Ordering::Relaxed);
                     dispose(heap, ptr);
                     continue;
@@ -486,6 +484,27 @@ pub unsafe fn next_disposal(heap: &mut Heap, types: &Types) -> Disposal {
     // SAFETY: as the caller promises.
     let code = unsafe { take_dispose_code(types, ptr) };
     Disposal { ptr, code }
+}
+
+/// Whether a box has a dispose handler of its own that has yet to run.
+///
+/// # Safety
+///
+/// The box at `ptr` is live.
+pub(crate) unsafe fn disposes(types: &Types, ptr: *mut u8) -> bool {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let header = header(ptr);
+        if header == BUFFER_HEADER || member_box_field(header).is_some() {
+            return false;
+        }
+        match types.of(ptr) {
+            TypeDescriptor::Record {
+                dispose: Some(at), ..
+            } => ptr.add(*at as usize).cast::<u64>().read() != 0,
+            _ => false,
+        }
+    }
 }
 
 /// The dispose code of a box whose handler is about to run, with the box's

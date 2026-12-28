@@ -99,6 +99,11 @@ impl<'a, 'db> Lower<'a, 'db> {
             return self.release_fields(&holder, &regs, &moved);
         }
         let b = b.expect("a box form");
+        let disposes = may_dispose(self.db, self.program, ty);
+        let release = |this: &mut Self, ptr| match disposes {
+            true => this.release_in_turn(ptr, Self::release),
+            false => this.release(ptr),
+        };
         let ptr = word(&self.locals[local.index()])?;
         // Fields the runtime closes when it frees the box stay with it.
         let plain = match type_descriptor(self.db, self.program, ty) {
@@ -117,7 +122,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         };
         if !plain || b.dispose.is_some() {
             retain_moved(self)?;
-            self.release(ptr);
+            release(self, ptr);
             return Ok(());
         }
         // A token takes only a box of its record's size class.
@@ -137,7 +142,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             .any(|(name, _, f)| !moved.contains(name) && counted_form(f));
         if token.is_none() && (left || moved.is_empty()) {
             retain_moved(self)?;
-            self.release(ptr);
+            release(self, ptr);
             return Ok(());
         }
         let (check, claim, shared, done) = (
@@ -188,7 +193,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
         self.end(Term::Jump(done), Some(shared));
         retain_moved(self)?;
-        self.release(ptr);
+        release(self, ptr);
         self.end(Term::Jump(done), Some(done));
         Ok(())
     }
@@ -249,7 +254,18 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let op = match how {
                     Count::Retain => Self::retain,
                     // A long chain of boxes is freed between fibers (§13.5).
-                    Count::Release if deferred(self.db, self.program, ty) => Self::release_deferred,
+                    Count::Release if deferred(self.db, self.program, ty) => {
+                        match may_dispose(self.db, self.program, ty) {
+                            true => |this: &mut Self, ptr| {
+                                this.release_in_turn(ptr, Self::release_deferred)
+                            },
+                            false => Self::release_deferred,
+                        }
+                    }
+                    Count::Release if ty.is_fn(self.db) => Self::release_env,
+                    Count::Release if may_dispose(self.db, self.program, ty) => {
+                        |this: &mut Self, ptr| this.release_in_turn(ptr, Self::release)
+                    }
                     Count::Release => Self::release,
                     Count::Quiet => Self::release_quiet,
                     Count::Leave => Self::leave,
@@ -390,6 +406,61 @@ impl<'a, 'db> Lower<'a, 'db> {
     /// once and the rest between fibers (Plan §11.7.12).
     fn release_deferred(&mut self, ptr: VReg) {
         self.release_by(ptr, RuntimeFn::ReleaseDeferred);
+    }
+
+    /// Gives up a reference to a box that may hold a value with a dispose
+    /// handler: by `release`, or in a block that something waits for the end of
+    /// in its turn (`RuntimeFn::ReleaseWaiting`).
+    fn release_in_turn(&mut self, ptr: VReg, release: fn(&mut Self, VReg)) {
+        let waits = self.waits();
+        self.release_by_turn(ptr, waits, release);
+    }
+
+    /// Gives up a reference to a function value's environment, in its turn if
+    /// that may run a dispose handler (`ENV_DISPOSES`).
+    fn release_env(&mut self, env: VReg) {
+        let waits = self.waits();
+        let (asks, asked) = (self.new_block(), self.new_block());
+        let turn = self.reg();
+        self.push(Inst::Move {
+            dst: turn,
+            src: waits,
+        });
+        let term = Term::Branch {
+            cond: waits,
+            then: asks,
+            otherwise: asked,
+        };
+        self.end(term, Some(asks));
+        let flag = self.env_disposes(env);
+        self.push(Inst::Move {
+            dst: turn,
+            src: flag,
+        });
+        self.end(Term::Jump(asked), Some(asked));
+        self.release_by_turn(env, turn, Self::release);
+    }
+
+    /// The word that says whether something waits for the end of a block.
+    fn waits(&mut self) -> VReg {
+        let ctx = self.reg();
+        self.push(Inst::Context { dst: ctx });
+        self.load(ctx, WAITS_OFFSET)
+    }
+
+    /// Gives up a reference to a box, in its turn where `waits` is not zero.
+    fn release_by_turn(&mut self, ptr: VReg, waits: VReg, release: fn(&mut Self, VReg)) {
+        let (wait, now, done) = (self.new_block(), self.new_block(), self.new_block());
+        let term = Term::Branch {
+            cond: waits,
+            then: wait,
+            otherwise: now,
+        };
+        self.end(term, Some(wait));
+        self.tell(RuntimeFn::ReleaseWaiting, ptr);
+        self.end(Term::Jump(done), Some(now));
+        release(self, ptr);
+        self.end(Term::Jump(done), Some(done));
     }
 
     /// Hands a reference to a box over to be given up in its turn, once a
@@ -633,6 +704,48 @@ impl<'a, 'db> Lower<'a, 'db> {
         call(self);
         self.end(Term::Jump(done), Some(done));
         ptr
+    }
+
+    /// Whether giving up an environment may run a dispose handler, nonzero if so:
+    /// what its box says, if there is one (`ENV_DISPOSES`).
+    pub(super) fn env_disposes(&mut self, env: VReg) -> VReg {
+        let zero = self.constant(0);
+        let out = self.reg();
+        self.push(Inst::Move {
+            dst: out,
+            src: zero,
+        });
+        let (some, done) = (self.new_block(), self.new_block());
+        let term = Term::Branch {
+            cond: env,
+            then: some,
+            otherwise: done,
+        };
+        self.end(term, Some(some));
+        let header = self.load(env, TYPE_INDEX_OFFSET);
+        let flag = self.constant(ENV_DISPOSES as i64);
+        let set = self.bin(LirBin::And, header, flag);
+        self.push(Inst::Move { dst: out, src: set });
+        self.end(Term::Jump(done), Some(done));
+        out
+    }
+
+    /// Flags a new environment, a box of the type with the index, as those
+    /// flagged that it takes over.
+    pub(super) fn flag_env(&mut self, ptr: VReg, index: i64, taken: &[VReg]) {
+        if taken.is_empty() {
+            return;
+        }
+        let mut header = self.constant(index);
+        for &env in taken {
+            let flag = self.env_disposes(env);
+            header = self.bin(LirBin::Or, header, flag);
+        }
+        self.push(Inst::Store {
+            src: header,
+            addr: ptr,
+            offset: TYPE_INDEX_OFFSET,
+        });
     }
 
     pub(super) fn load(&mut self, addr: VReg, offset: i32) -> VReg {

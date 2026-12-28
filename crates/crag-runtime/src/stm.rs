@@ -508,54 +508,6 @@ system_stack_fn!(
 );
 
 system_stack_fn!(
-    /// `rt_tx_read(ctx, cell, out) -> status`: see
-    /// `crag_abi::RuntimeFn::TxRead`.
-    ///
-    /// # Safety
-    ///
-    /// The caller is in a block, the cell is live, and there is room for two words
-    /// at `out`.
-    fn rt_tx_read(ctx: *const TaskContext, cell: *const Cell, out: *mut u64) -> u64 {
-        // SAFETY: as the caller promises.
-        let log = unsafe { log_of(&*ctx) };
-        // SAFETY: as the caller promises.
-        match unsafe { log.read(cell) } {
-            Some(words) => {
-                // SAFETY: as the caller promises.
-                unsafe { out.cast::<[u64; 2]>().write_unaligned(words) };
-                TX_OK
-            }
-            None => {
-                // SAFETY: as the caller promises.
-                conflicted(unsafe { &*ctx });
-                TX_CONFLICT
-            }
-        }
-    }
-);
-
-system_stack_fn!(
-    /// `rt_tx_write(ctx, cell, list, w0, w1)`: see
-    /// `crag_abi::RuntimeFn::TxWrite`.
-    ///
-    /// # Safety
-    ///
-    /// The caller is in a block, the cell is live, and the value is of the elements
-    /// of list type `list`, whose references the caller owns.
-    fn rt_tx_write(ctx: *const TaskContext, cell: *const Cell, list: u64, w0: u64, w1: u64) {
-        // SAFETY: as the caller promises.
-        let (log, (heap, types)) = unsafe { (log_of(&*ctx), parts(&*ctx)) };
-        let words = [w0, w1];
-        // SAFETY: as the caller promises.
-        if !unsafe { log.put((heap, types), cell, words, list) } {
-            // SAFETY: the cell or the log holds a reference besides the
-            // caller's, and the pin keeps the cell's.
-            unsafe { give_up(heap, types, words, list) };
-        }
-    }
-);
-
-system_stack_fn!(
     /// `rt_tx_commit(ctx) -> status`: see `crag_abi::RuntimeFn::TxCommit`.
     ///
     /// # Safety
@@ -1090,35 +1042,20 @@ system_stack_fn!(
     /// The caller is in a block.
     fn rt_tx_discard(ctx: *const TaskContext) {
         // SAFETY: as the caller promises.
-        unsafe { discard(&*ctx) };
+        let (ctx, log, (heap, types)) = unsafe { (&*ctx, log_of(&*ctx), parts(&*ctx)) };
+        log.finish(ctx, heap, types);
+        log.attempts += 1;
+        // SAFETY: as the caller promises, a worker runs the fiber.
+        let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
+        close(fiber, heap, types, log.around, Outcome::Discard);
     }
 );
-
-/// Ends the attempt of the outermost block, which is to rerun.
-///
-/// # Safety
-///
-/// Called by the body of a runtime function for the fiber of `ctx`, which is in a
-/// block.
-unsafe fn discard(ctx: &TaskContext) {
-    // SAFETY: as the caller promises.
-    let (log, (heap, types)) = unsafe { (log_of(ctx), parts(ctx)) };
-    log.finish(ctx, heap, types);
-    log.attempts += 1;
-    // SAFETY: as the caller promises, a worker runs the fiber.
-    let fiber = unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) };
-    close(fiber, heap, types, log.around, Outcome::Discard);
-}
 
 system_stack_fn!(
     /// `rt_tx_retry(ctx)`: see `crag_abi::RuntimeFn::TxRetry`.
     fn rt_tx_retry(ctx: *const TaskContext) {
         // SAFETY: as the caller promises.
         let (ctx, log) = unsafe { (&*ctx, log_of(&*ctx)) };
-        if log.depth > 0 {
-            // SAFETY: as the caller promises.
-            unsafe { discard(ctx) };
-        }
         // SAFETY: as the caller promises, a worker runs the fiber.
         dropped::open(unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) });
         if log.attempts >= ALONE_AFTER {

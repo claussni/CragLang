@@ -76,6 +76,7 @@ impl Points {
             Statement::Assign(..) => self.drops(statement),
             Statement::Retain(_)
             | Statement::Leave(_)
+            | Statement::End(_)
             | Statement::Outlive(_)
             | Statement::Outlived(_)
             | Statement::Step { .. } => false,

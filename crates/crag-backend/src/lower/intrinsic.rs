@@ -1022,6 +1022,15 @@ impl<'a, 'db> Lower<'a, 'db> {
                 });
                 Ok(Vec::new())
             }
+            // A function value is its code and its environment.
+            (Intrinsic::Disposes, [value]) => {
+                let value_ty = self.operand_ty(value, ty);
+                let env = *self
+                    .operand(value, value_ty)?
+                    .last()
+                    .ok_or("values of this type")?;
+                Ok(vec![self.env_disposes(env)])
+            }
             (Intrinsic::TxConflicted | Intrinsic::SidePtr | Intrinsic::SideEnd, []) => {
                 let offset = match intrinsic {
                     Intrinsic::TxConflicted => TX_CONFLICT_OFFSET,
