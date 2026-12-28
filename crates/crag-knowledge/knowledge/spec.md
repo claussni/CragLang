@@ -830,7 +830,7 @@ fn sum(xs: List[Int], i: Int, acc: Int) -> Int {
 }
 ```
 
-1. The caller's bindings are released before the jump, in reverse order of creation, so `Immediate` handlers of its values run before the callee starts. A value passed to the call goes along with it. A value that has or contains a dispose handler and that the call only reads to compute what it passes stays until the call returns, and such a call is an ordinary one. In a tail recursion, where a function calls itself directly or through others, the frame is reused all the same, and such a value is released once the arguments are computed.
+1. The caller's bindings are released before the jump, in reverse order of creation, so `Immediate` handlers of its values run before the callee starts. A value passed to the call goes along with it. A value that has or contains a dispose handler and that the call only reads to compute what it passes stays until the call returns, and such a call is an ordinary one. In a tail recursion, where a function calls itself directly, the frame is reused all the same, and such a value is released once the arguments are computed.
 2. A stack-allocated closure that a tail call passes, or calls, is moved out of the caller's frame first, so the callee can use it.
 3. A foreign call in tail position is an ordinary call.
 

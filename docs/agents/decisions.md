@@ -2463,3 +2463,13 @@ Format:
 - Alternatives: every held value stays during the last call; none does.
 - By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 and §13.1 of the
   live specification, revision 1246)
+
+## 2026-12-28: Tail recursion means the same function (corrects ruling 58)
+- Context: §5.6.3 rule 1. The entry on ruling 58 read "tail recursion" as a
+  function that calls itself directly or through others.
+- Decision: only a function that calls itself directly. Where functions call
+  each other in a circle, a call in tail position that only reads a value with a
+  dispose handler is an ordinary one, and the value stays until it returns.
+- Alternatives: the whole recursive group.
+- By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 of the live
+  specification, revision 1247)

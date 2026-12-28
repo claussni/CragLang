@@ -1,8 +1,29 @@
-# Handoff: the type system rework
+# Status: the type system rework
 
-State of 2026-12-28, for whoever continues with fresh context. Read
-`.claude/CLAUDE.md` and `docs/agents/README.md` first. Delete this file and
-`docs/agents/handoff/` when the "Now" list is done.
+State of 2026-12-28. Keep this file current: change it with every merged round
+and every ruling.
+
+## Resume here
+
+When the maintainer says "resume" or "continue", go on from here:
+
+1. Read `.claude/CLAUDE.md`, `docs/agents/README.md` and this file. Of the
+   plans, read only the steps named under "Now".
+2. Check out and pull `typesystem-rework`. If `git log` shows work newer than
+   this file describes, trust the log. Set the maintainer as author in the
+   clone, and enable the pre-commit hook.
+3. Start items 1 to 3 of "Now" side by side: implementer and test-author, each
+   in a worktree of its own, and architect-reviewer. The items are their briefs.
+4. Merge each result, run the suites it touches and every program a review names
+   yourself, then go on with item 4. After a rejecting review comes another
+   round: tests first, then the fix, then a new review.
+5. Push to `typesystem-rework` only, never to `main`; no pull request unless
+   asked. The maintainer merges.
+
+Decided by the maintainer already: finishing both fixes, then the move by its
+plan, and the rulings in `decisions.md` up to 58. Ask only what the
+specification leaves open, one question at a time, with a short example and the
+recommended answer first. Report in plain words, without internal labels.
 
 ## Where things stand
 
@@ -53,9 +74,10 @@ Texts: `decisions.md` (2026-12-28), §5.6.3 rule 1, §8.3.1, §13.1. Code:
   values go first, then the handler runs, then the values it uses.
 - **58:** a call in tail position ends the scope before it starts, in reverse
   order. What is passed goes along. What the call names but only reads stays
-  until it returns (an ordinary call). In a tail recursion, directly or through
-  others, the frame is reused: such a value goes once the arguments are
-  computed. This replaces point 3 of that entry, where an unrelated held value
+  until it returns (an ordinary call). In a tail recursion, where a function
+  calls itself directly, the frame is reused: such a value goes once the
+  arguments are computed. Functions that call each other in a circle are not
+  meant: there such a call is an ordinary one. This replaces point 3 of that entry, where an unrelated held value
   made the call an ordinary one.
 
 | Program (`Tells` has a dispose handler that prints) | Output |
@@ -178,11 +200,6 @@ Today's behaviour stays until answered.
 - A circle that only a marker, an effect or a default needs is accepted without
   written results (§3.13.1). Right?
 
-*Set by the session, to confirm*
-
-- Ruling 58 says "tail recursion"; this was read as a function that calls
-  itself directly or through others.
-
 ## Known gaps, each a task of its own
 
 - Ruling 51 (generic code never sees the fields of an `opaque` type), with the
@@ -220,7 +237,7 @@ Today's behaviour stays until answered.
 - `forms`, `transactions`, `dispose_order` and `concurrency` take 2 to 8 minutes
   each. Build once with `--no-run` and start the binaries side by side, two at a
   time on 4 cores.
-- `docs/agents/handoff/` holds random program generators with a reference model.
+- `docs/agents/generators/` holds random program generators with a reference model.
   Copy them out of the repository before running, for they write beside
   themselves, and run one at a time:
   - `gen_dispose_order.py SEED DIR BINARY`: signals, disposal and cancellation,

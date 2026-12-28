@@ -2,6 +2,9 @@
 
 `CLAUDE.md` holds the rules. This file holds the details they point to.
 
+**Resuming work? Read [`status.md`](status.md) first.** It says where the work
+stands, what comes next and how to go on.
+
 ## Sources of truth
 
 - **The Crag Language Specification (Working Draft)**:
@@ -27,6 +30,8 @@
 | Path | What | Who writes it |
 | --- | --- | --- |
 | `docs/agents/codebase-map.md` | Crates, what each owns, dependencies, entry points | maintainer (janitor proposes) |
+| `docs/agents/status.md` | Where the work stands and what comes next | the session, after each merge and ruling |
+| `docs/agents/generators/` | Random program generators with reference models | implementer |
 | `docs/agents/plans/<task>.md` | One plan per task | planner |
 | `docs/agents/decisions.md` | Append-only log of structural choices the spec leaves open | any agent, append only |
 | `docs/agents/mcp-gaps.md` | Missing or failing `crag` MCP tools, input to M9 | any agent, append only |
