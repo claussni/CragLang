@@ -1,0 +1,229 @@
+# Handoff: the type system rework
+
+State of 2026-12-28, for whoever continues with fresh context. Read
+`.claude/CLAUDE.md` and `docs/agents/README.md` first. Delete this file and
+`docs/agents/handoff/` when the "Now" list is done.
+
+## Where things stand
+
+Branch `typesystem-rework` (until today `claude/hopeful-ptolemy-qfltdw`). Not
+merged to `main`, no pull request; the maintainer merges.
+
+| Work | Plan | State |
+| --- | --- | --- |
+| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58 are not built |
+| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) built and merged, not reviewed |
+| The move to the new type declarations | `plans/declarations.md` | Approved (ruling 49: no fallbacks). Not started; begins when both fixes have passed review |
+| Resource declarations, the rest | `plans/resource-declaration.md`, steps 3 to 10 | After the move |
+| `std.store` | `plans/std-store.md` | After that |
+
+Units of measure come from another chat; not part of this.
+
+### Tests
+
+`cargo xtask check --fast` passes. The full check is **red**: three tests
+contradict the specification as it reads now, and are to be corrected by
+test-author, not worked around (item 2 below):
+
+- `crag-driver`, `concurrency.rs`:
+  `a_consumer_reads_abandoned_when_the_producer_goes_without_closing`. **It
+  waits forever**; skip it by name until corrected.
+- `crag-mir`, `mir.rs`: `closures_capture_into_environments`.
+- `crag-types`, `infer.rs`: `recursive_groups_are_reported_once`.
+
+On `e2c516d` everything else passed in these suites: `forms`, `opaque`,
+`resources`, `projects`, `diagnostic_codes`, `transactions`, `dispose_order`,
+`concurrency` and `trap_fuzz` of `crag-driver`, and all of `crag-types`, `-mir`,
+`-runtime`, `-backend` and `-abi`. The remaining suites were last run by the
+implementers on their own branches, not on the merge. After ruling 58 some
+cases of `dispose_order.rs` will be wrong too.
+
+## Now, in this order
+
+Items 1 to 3 can run side by side.
+
+### 1. Implementer: rulings 56 to 58
+
+Texts: `decisions.md` (2026-12-28), §5.6.3 rule 1, §8.3.1, §13.1. Code:
+`crag-mir/src/build/scope.rs`, `liveness.rs`, `Statement::End`; the entry in
+`decisions.md` on rulings 35 and 36 on the normal path describes it.
+
+- **56:** the old value of a reassigned `var` goes at the assignment.
+- **57:** a trap handler that takes a trap of its own block: the block's other
+  values go first, then the handler runs, then the values it uses.
+- **58:** a call in tail position ends the scope before it starts, in reverse
+  order. What is passed goes along. What the call names but only reads stays
+  until it returns (an ordinary call). In a tail recursion, directly or through
+  others, the frame is reused: such a value goes once the arguments are
+  computed. This replaces point 3 of that entry, where an unrelated held value
+  made the call an ordinary one.
+
+| Program (`Tells` has a dispose handler that prints) | Output |
+| --- | --- |
+| `let v = Tells("v")`, then `printLine("working")` last | `v disposed`, `working` |
+| the same, last `printLine("had {v.name}")` | `had v`, `v disposed` |
+| `let v = Tells("v{n}")`, last `step(n - 1)`, from 2 | `v2`, `v1`, `v0`, constant stack |
+
+- A call with a signal or trap handler of the function still active, or inside
+  `atomic`, an update closure or an `ext` access, is not in tail position.
+- The run-time question `ENV_DISPOSES` may no longer be needed for tail calls.
+- Measure 10,000 appends of a disposing element to a list, with a `var` and
+  with an accumulator in a tail recursion, against `cbf615f`: the held old list
+  may now be copied each time. If it is quadratic, report and propose.
+
+### 2. Test-author
+
+- Failing tests for rulings 56 to 58, including deep tail recursion with a held
+  value that is unused, passed, and only read. Extend
+  `crag-driver/tests/dispose_order.rs`.
+- In `dispose_order.rs`, correct the cases that end in a last call and expect
+  the old reading (for example `tail`). Where the last call was an accident,
+  put a statement after it.
+- The stream test: `main` binds the sink outside the group, so by §13.1 it
+  lives until `main` ends, and §10.5.2 gives `Abandoned` when an end is
+  disposed of. Make the stream inside the group's body; checked, the source
+  then reads `Abandoned`.
+- `mir.rs`: decide by §13.1 what a test may demand of `f = adder(k)`, whose type
+  does not say whether it captures something that disposes.
+- `infer.rs`: `size(1)` cannot mean `size(x: Str)`, so it makes nothing
+  recursive (§5.6, §3.13.1; the newer test
+  `an_overload_that_cannot_take_the_argument_makes_no_function_recursive`).
+
+### 3. Architect-reviewer: round ten of the marker
+
+Diff `4358a65`, tests `7ba403e`. The programs of the four reviews before behave
+as ruled. Ask above all: can a user's program still reach a Salsa cycle, a
+stage assertion or E0901, also through the REPL and the language server; do
+growing groups end, and give the same result in every order and after an edit;
+is E0472 still certain when an argument's type is unknown while solving; is
+every circle of values that really runs reported (E0473)?
+
+### 4. Then
+
+1. Review of ruling 35 on the normal path together with 56 to 58 (`0ce89e4`,
+   `8935cdf` and what follows them).
+2. The whole `cargo xtask check`, on a quiet machine.
+3. Ruling 51 with the unbounded calls of §4.2, tests first (see the gaps).
+4. Step 1 of `plans/declarations.md`: open records and anonymous parents go.
+   Needs no answer.
+5. Before commit E of step 2: ask the maintainer Q12, Q11, Q15; before step 3:
+   Q16, Q10, Q9, Q8. The plan has examples and recommendations.
+6. At the start of step 2, give the maintainer the lines for `xtask` and the
+   hook ("The maintainer's part" in that plan).
+
+## New in the specification, not planned
+
+The live specification has gained rules that no plan covers (found at revision
+1246):
+
+- §9.4.1: conflicts are tracked by field and map entry; a change to a part the
+  closure did not read does not make it rerun. A block that keeps losing always
+  finishes in the end (today reruns are unbounded).
+- §9.5, §9.6, §21: an update closure may not name a ref, dur or resource from
+  outside it, an `ext` closure no other `ext`.
+- §23.5.3: no nested borrow from one pool or registry; trap `NestedBorrow`.
+- §23.5.4: `Ref` and `Dur` as fields of resource types.
+
+The bundled `spec.md` stays on the older declaration syntax, with the rulings
+added, until the move (`decisions.md`, 2026-12-26).
+
+## Questions for the maintainer
+
+Ask one at a time, with a short example and the recommended answer first.
+Today's behaviour stays until answered.
+
+*Transactions and signals*
+
+- `emit fail` of an inner block that commits while the outer one aborts:
+  delivered today; §11.2 suggests not. The same for an inner block that failed
+  in a discarded attempt.
+- After one signal's handler has trapped: are the block's later signals still
+  delivered? (Today yes.)
+- A cancelled task whose signal handler traps: does its trap handler run?
+  (Today no.)
+- A cancellation that waits at a discarded attempt: rerun first, or stop?
+  (Today: stop.)
+- A value written to an outer ref in `atomic` and undone by the abort: which
+  signal handler hears its disposal, the inner or the outer?
+- A trapped task cancelled while the handler of an `emit fail` runs: the
+  cancellation replaces the trap today.
+- A lazy value computed in a discarded attempt keeps its result (§6.10).
+- A trap in the signal handler that hears a `TrapSignal`.
+- Unheard signals show opaque contents on stderr (§11.3, §3.9).
+
+*Disposal*
+
+- When do values go that no binding holds, and what `_` ignores; the order among
+  parameters.
+
+*Types and forms*
+
+- May an `is Pure` function build a type whose condition does I/O? The same for
+  releasing a value whose handler has effects.
+- `P(n: 4)` with a condition function that is false for 4: a compile error by
+  §3.10.1? Today it traps at run time.
+- A type's condition that chooses between `T is Solid` and `T is not Solid` of
+  its own type.
+- Which `show` applies when a value fits two type parameters filled with
+  overlapping unions.
+- Does an opaque type with only its own `compare` fit `Ordered`?
+- `on Dispose end` with a concrete and a generic overload (E0305 today; §5.6.1
+  suggests it is correct).
+- A closure as handler with an unstated error: E0656 or E0301?
+- May an `is Never` function fill a slot that has a result? May a form's
+  function take the resource in a later position, or as `Two | Int`?
+- What a value prints that is returned as its parent type.
+- Which reads of a circular module value are errors besides the one in the
+  circle.
+- A circle that only a marker, an effect or a default needs is accepted without
+  written results (§3.13.1). Right?
+
+*Set by the session, to confirm*
+
+- Ruling 58 says "tail recursion"; this was read as a function that calls
+  itself directly or through others.
+
+## Known gaps, each a task of its own
+
+- Ruling 51 (generic code never sees the fields of an `opaque` type), with the
+  unbounded calls of §4.2 (`==`, `<`, `.hash()`, `.sort()`, `x.show()`).
+- A type's own bound in its `Dispose` handler or condition
+  (`opaque type Box[T: Show] … on Dispose drop`): after the move, by the
+  maintainer's decision.
+- `break` and `continue` (§7) are unknown to the compiler (E0201).
+- A function that starts tasks, called from `atomic`, is accepted (§9.5).
+- `emit` of a union-typed value is not supported.
+- Types and form aliases that grow without end, and polymorphic recursion,
+  overflow the compiler's stack. `fn f[T: U, U: T]` is accepted.
+- Records as map keys trap; `Set` literals; nested `ext` access through a slot;
+  ranges of own discrete types as `(a..b).toList()`.
+- A signal handler is lost for `Keep[Res]`; Chapter 23's walk may not visit
+  closures as `on` handlers.
+- Inside `atomic`, containers of function values wait for the block's end after
+  a signal even if nothing in them disposes (memory).
+- `IoError` and `UnknownHost` in `std` differ from §15.7.
+- Proposed gate: MIR never opens a foreign opaque type.
+- Offered, unanswered: `opt-level = 1` for the dev profile.
+
+## Practical
+
+- The pre-commit hook has to be enabled in each new clone; `README.md` in this
+  folder says how. It was not enabled in the clone this was written in, so
+  commits there were not checked automatically.
+- Commits carry the maintainer as author and committer, and no attribution
+  lines. Set name and address in the clone.
+- Implementers and test-authors each work in their own worktree. Merges mostly
+  conflict only in `decisions.md`, where both sides are kept.
+- Reviewers may not run programs. They put complete programs in their report,
+  and the session runs each in four modes: with and without `CRAG_OPT=1` and
+  `CRAG_TORTURE=1`.
+- `forms`, `transactions`, `dispose_order` and `concurrency` take 2 to 8 minutes
+  each. Build once with `--no-run` and start the binaries side by side, two at a
+  time on 4 cores.
+- `docs/agents/handoff/` holds random program generators with a reference model.
+  Copy them out of the repository before running, for they write beside
+  themselves, and run one at a time:
+  - `gen_dispose_order.py SEED DIR BINARY`: signals, disposal and cancellation,
+    exact order in four modes. Its model does not know rulings 56 to 58 yet.
+  - `gen_shapes.py` and `gen_circles.py BINARY FIRST COUNT`: circles through
+    forms, conditions, defaults and conversions, in several orders each.
