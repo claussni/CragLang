@@ -822,7 +822,7 @@ Calling a function whose single parameter is a record with named arguments const
 
 #### 5.6.3 Tail calls
 
-Every call in tail position is guaranteed not to grow the stack, including calls between different functions. Tail recursion is how a loop carries a value, since `for` carries none (§7.3).
+Every call in tail position is guaranteed not to grow the stack, including calls between different functions, with the one exception of rule 1. Tail recursion is how a loop carries a value, since `for` carries none (§7.3).
 
 ```
 fn sum(xs: List[Int], i: Int, acc: Int) -> Int {
@@ -830,7 +830,7 @@ fn sum(xs: List[Int], i: Int, acc: Int) -> Int {
 }
 ```
 
-1. The caller's bindings are released before the jump, so `Immediate` handlers of its values run before the callee starts.
+1. The caller's bindings are released before the jump, in reverse order of creation, so `Immediate` handlers of its values run before the callee starts. A value passed to the call goes along with it. A value that has or contains a dispose handler and that the call only reads to compute what it passes stays until the call returns, and such a call is an ordinary one. In a tail recursion, where a function calls itself directly or through others, the frame is reused all the same, and such a value is released once the arguments are computed.
 2. A stack-allocated closure that a tail call passes, or calls, is moved out of the caller's frame first, so the callee can use it.
 3. A foreign call in tail position is an ordinary call.
 
@@ -1386,7 +1386,7 @@ fn render(r: Report) -> Str {
 }
 ```
 
-- When a covered trap occurs, unwinding stops at the handler's block. Dispose handlers run for the values created in it and `ext` locks are released (§9.6); then the handler runs.
+- When a covered trap occurs, unwinding stops at the handler's block. Dispose handlers run for the values created in it and `ext` locks are released (§9.6); then the handler runs. A value of the block that the handler uses stays until the handler is done, so a handler never sees a value that is already disposed of.
 - The handler's value becomes the value of the block and must fit the block's type, so no signature changes.
 - Inside a handler, `emit t` passes the trap on to the next outer handler.
 - A parent trap type catches its subtypes. When several handlers of one block match, the most specific wins.
@@ -2011,7 +2011,7 @@ Memory is managed automatically by reference counting. Programs never free memor
 
 Reference counting is sufficient for Crag because values are immutable (so ordinary values cannot form cycles), refs cannot be stored in data structures, and typical programs are not pointer-heavy.
 
-Counting is scope-based: a binding holds its reference until the end of its scope, and the optimizer removes redundant count operations. Counts are always atomic, so a value crosses tasks without conversion. Optimization never changes when a dispose handler (§13.3) runs: a value that has one, or contains a value that has one, is held until the end of its binding's scope, unless it is handed on. The bindings of a scope let go of their values in reverse order of creation, at the scope's normal end as after a trap or a cancellation. A signal or trap handler of the scope ends at its place in that order (§11.3). The order in which the parts of one value are disposed of, such as the elements of a list or the fields of a record, is not fixed.
+Counting is scope-based: a binding holds its reference until the end of its scope, and the optimizer removes redundant count operations. Counts are always atomic, so a value crosses tasks without conversion. Optimization never changes when a dispose handler (§13.3) runs: a value that has one, or contains a value that has one, is held until the end of its binding's scope, unless it is handed on. The old value of a variable goes when it is assigned a new one. A call in tail position ends the scope before it starts (§5.6.3). The bindings of a scope let go of their values in reverse order of creation, at the scope's normal end as after a trap or a cancellation. A signal or trap handler of the scope ends at its place in that order (§11.3). The order in which the parts of one value are disposed of, such as the elements of a list or the fields of a record, is not fixed.
 
 A closure the compiler infers does not escape lives on the stack, and is inlined into known higher-order calls such as collection functions. Escaping closures are heap-allocated and counted.
 

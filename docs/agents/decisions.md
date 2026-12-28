@@ -2429,3 +2429,37 @@ Format:
   `var`, a trap handler's own captures, the order among parameters and among the
   parts of one value.
 - By: implementer, 2026-12-27
+
+## 2026-12-28: The old value of a variable goes at the assignment (ruling 56)
+- Context: §13.1, §13.3. A `var` whose value has a dispose handler is assigned
+  a new one.
+- Decision: the old value is let go at the assignment, not at the end of the
+  scope.
+- Alternatives: every value the variable held stays until the scope ends.
+- By: maintainer, 2026-12-28 (recorded by the session; §13.1 of the live
+  specification, revision 1246)
+
+## 2026-12-28: What a trap handler uses stays until it is done (ruling 57)
+- Context: §8.3.1, §13.1. A trap handler captures a value of its own block and
+  takes a trap of that block.
+- Decision: the block's other values are disposed of first, then the handler
+  runs, then the values it uses go.
+- Alternatives: the values go first, as all others; a compile error.
+- By: maintainer, 2026-12-28 (recorded by the session; §8.3.1 of the live
+  specification, revision 1246)
+
+## 2026-12-28: What a call in tail position leaves behind (ruling 58)
+- Context: §5.6.3 rule 1 released the caller's bindings before the jump; §13.1
+  (ruling 35) holds them to the end of the scope.
+- Decision: a call in tail position ends the scope before it starts, in reverse
+  order. A value passed to the call goes along. A value the call names but only
+  reads to compute what it passes, such as `f` in `readAll(f.handle)`, stays
+  until the call returns, so that call is an ordinary one and the stack may
+  grow. In a tail recursion the frame is reused: such a value goes once the
+  arguments are computed. The session reads "tail recursion" as a function that
+  calls itself directly or through others.
+- Replaces: point 3 of the entry on rulings 35 and 36 on the normal path, where
+  a call with a held value left behind was an ordinary one.
+- Alternatives: every held value stays during the last call; none does.
+- By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 and §13.1 of the
+  live specification, revision 1246)
