@@ -69,9 +69,9 @@ pub use generic::{
     type_param_names, written_show,
 };
 pub use group::{
-    Group, GroupMember, callees, error_members, error_type, function_effects, group_errors,
-    group_of, param_escapes, reaches, recursion_errors, recursive_group, result_type,
-    success_members, success_type, value_type,
+    Group, GroupMember, error_members, error_type, function_effects, group_errors, group_of,
+    param_escapes, reaches, recursion_errors, recursive_group, result_type, success_members,
+    success_type, value_type,
 };
 pub use handler::{
     Handler, HandlerCode, Handlers, dispose_handler, lifecycle_handler, type_handlers,
@@ -96,8 +96,17 @@ pub use ty::{Builtin, Ty, TyKind};
 
 /// The types of a body: a function, a module-level `let`, a test, or the
 /// field defaults of a type declaration.
-#[crag_db::tracked(returns(ref), cycle_result = body_types_cycle)]
 pub fn body_types<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    owner: Owner<'db>,
+) -> &'db InferenceResult<'db> {
+    group::Stage::Free.asserts("body_types");
+    checked_types(db, program, owner)
+}
+
+#[crag_db::tracked(returns(ref), cycle_result = body_types_cycle)]
+fn checked_types<'db>(
     db: &'db dyn Db,
     program: Program,
     owner: Owner<'db>,
@@ -105,11 +114,10 @@ pub fn body_types<'db>(
     infer::infer_checked(db, program, owner)
 }
 
-/// What inference needs of another body is in the solution of a group
-/// (`group::group_errors`). Only the checks of an `embed` and of a `Dispose`
-/// handler ask for the types of a body, that of a type, which asks for no
-/// other. Should there be a circle all the same, Salsa gives this result to every body of the circle, the one
-/// asked first included, whatever they computed; so it carries an error.
+/// What inference needs of another body is in a solution (`group`). Only the
+/// check of an `embed` asks for the types of a body, that of a type, which asks
+/// for no other. Should there be a circle all the same, Salsa gives this result
+/// to every body in it, whatever they computed, so it carries an error.
 fn body_types_cycle<'db>(
     _db: &'db dyn Db,
     _id: crag_db::Id,
@@ -132,7 +140,6 @@ pub fn module_type_errors<'db>(
     let mut errors: Vec<(Owner<'db>, TypeError<'db>)> = overload_errors(db, program, module)
         .iter()
         .chain(recursion_errors(db, program, module))
-        .chain(&group::unresolved_errors(db, program, module))
         .chain(&derive::ban_errors(db, program, module))
         .chain(&c::c_errors(db, program, module))
         .chain(&marker::marker_errors(db, program, module))

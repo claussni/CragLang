@@ -35,7 +35,7 @@
 //! later (§11.5); what needs it is reported as not supported yet rather
 //! than guessed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
 
 use crag_db::Db;
@@ -58,13 +58,13 @@ use crate::generic::{
     instantiate, mentions, slots, type_param_names, written_show,
 };
 use crate::group::{
-    Solving, error_type, function_effects, is_unresolved, param_escapes, reported_for_group,
+    Solving, Stage, effects_in, error_type, escapes_in, is_unresolved, reported_for_group,
     result_in, stated_in, unresolved, value_in,
 };
-use crate::handler::clause_functions;
+use crate::handler::{Clause, handler_clause, has_dispose_handler};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{declared_fields, fields_of, is_subtype, join, normalize};
-use crate::resource::resource_cell;
+use crate::resource::{resource_cell, resource_type};
 use crate::result::{
     Callee, Dispatch, DispatchArm, ErrorKind, InferenceResult, Iteration, Optional, Site, TypeError,
 };
@@ -88,6 +88,12 @@ pub fn infer_checked<'db>(
     program: Program,
     owner: Owner<'db>,
 ) -> InferenceResult<'db> {
+    // An `embed` asks for the handlers of its type, whose closures are checked
+    // in the body of that type.
+    let _stage = match owner {
+        Owner::Item(item) if *item.kind(db) == ItemKind::Embed => None,
+        _ => Some(Stage::Checking.enter()),
+    };
     let (mut result, _) = infer_body(db, program, owner, None, &[]);
     let of_form = |e: &TypeError<'db>| matches!(e.kind, ErrorKind::Unstated(_));
     let refused: Vec<ExprId> = result
@@ -121,13 +127,55 @@ pub(crate) fn infer_in_group<'db>(
     program: Program,
     owner: Owner<'db>,
     solving: &Solving<'db>,
-) -> (InferenceResult<'db>, Uses<'db>) {
+) -> (InferenceResult<'db>, Vec<Use<'db>>) {
     infer_body(db, program, owner, Some(solving), &[])
 }
 
-/// Functions, module-level values and types, each with the expression that
-/// uses it, where one does.
-pub type Uses<'db> = Vec<(ItemId<'db>, Option<ExprId>)>;
+/// One use in a body: a function whose result inference asks for, a
+/// module-level value the body names, or what building a value of a type runs
+/// of its declaration.
+#[derive(Clone, Debug, PartialEq, Eq, crag_db::SalsaValue)]
+pub struct Use<'db> {
+    /// In the body of a type, the part that the use is in.
+    pub within: Option<Part<'db>>,
+    pub item: ItemId<'db>,
+    /// Of a type, the part that runs. Of a function, the clause that names it
+    /// as a handler, where only that runs it.
+    pub part: Option<Part<'db>>,
+    /// The expression that uses it.
+    pub at: Option<ExprId>,
+}
+
+/// A part of the declaration of a type, which runs by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
+pub enum Part<'db> {
+    /// The conditions, for every value that is built (§3.10.1).
+    Conditions,
+    /// The default of a field, for a value built without the field.
+    Default(Name<'db>),
+    /// The closure of an `on` clause (§11.4).
+    Handler(ExprId),
+}
+
+/// The part of a type's declaration that each expression in it belongs to.
+fn parts<'db>(body: &Body<'db>) -> HashMap<ExprId, Part<'db>> {
+    let Some(decl) = &body.type_decl else {
+        return HashMap::new();
+    };
+    let conditions = decl.conditions.iter();
+    let conditions = conditions.map(|c| (c.value, Part::Conditions));
+    let defaults = decl.fields.iter();
+    let defaults = defaults.filter_map(|f| Some((f.default?, Part::Default(f.name))));
+    let handlers = decl.handlers.iter();
+    let handlers = handlers.map(|c| (c.handler, Part::Handler(c.handler)));
+    let mut pending: Vec<_> = conditions.chain(defaults).chain(handlers).collect();
+    let mut out = HashMap::new();
+    while let Some((expr, part)) = pending.pop() {
+        out.insert(expr, part);
+        pending.extend(body.children(expr).into_iter().map(|e| (e, part)));
+    }
+    out
+}
 
 fn infer_body<'db>(
     db: &'db dyn Db,
@@ -135,7 +183,7 @@ fn infer_body<'db>(
     owner: Owner<'db>,
     solving: Option<&Solving<'db>>,
     refused: &[ExprId],
-) -> (InferenceResult<'db>, Uses<'db>) {
+) -> (InferenceResult<'db>, Vec<Use<'db>>) {
     let body = hir_body(db, program, owner);
     let generic_owner = match owner {
         Owner::Item(item) => Some(item),
@@ -156,6 +204,7 @@ fn infer_body<'db>(
         iterations: Vec::new(),
         shows: Vec::new(),
         built: Vec::new(),
+        records: Vec::new(),
         ranges: Vec::new(),
         sent: Vec::new(),
         consumes: Vec::new(),
@@ -346,6 +395,9 @@ struct Infer<'a, 'db> {
     /// The generic types that values are built of, with what fills their
     /// bounds.
     built: Vec<(ExprId, Instance<'db>)>,
+    /// The records that are built or changed, with the fields that are left
+    /// to their defaults.
+    records: Vec<(ExprId, Ty<'db>, Vec<Name<'db>>)>,
     /// The ranges of types that have a `next` and a `compare` of their own,
     /// by the range.
     ranges: Vec<(ExprId, Iteration<'db>)>,
@@ -515,14 +567,11 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
     }
 
-    /// The functions and module-level values that the body uses, itself or
-    /// through a form, the types it builds, and those whose types it waited for in vain.
-    fn uses(&self, solving: &Solving<'db>) -> Uses<'db> {
-        let mut uses = Vec::new();
-        let add = |uses: &mut Uses<'db>, id: ExprId, by: &Filling<'db>| {
-            let functions = by.functions().into_iter();
-            uses.extend(functions.map(|f| (f, Some(id))));
-        };
+    /// What the body uses, itself or through a form, with the functions whose
+    /// results it asked for to choose among them.
+    fn uses(&self, solving: &Solving<'db>) -> Vec<Use<'db>> {
+        let db = self.db;
+        let mut uses = solving.asked_results();
         for (i, expr) in self.body.exprs.iter().enumerate() {
             if let Expr::Name {
                 local: None,
@@ -530,53 +579,165 @@ impl<'a, 'db> Infer<'a, 'db> {
                 ..
             } = expr
             {
-                uses.push((*v, Some(ExprId(i as u32))));
+                uses.push((*v, None, Some(ExprId(i as u32))));
             }
         }
         for (id, callee) in &self.callees {
-            if let Callee::Function(f) = callee {
-                uses.push((*f, Some(*id)));
+            let at = Some(*id);
+            match callee {
+                Callee::Function(f) => uses.push((*f, None, at)),
+                Callee::Dispatch(dispatch) => {
+                    uses.extend(dispatch.arms.iter().filter_map(|arm| match &arm.callee {
+                        Callee::Function(f) => Some((*f, None, at)),
+                        _ => None,
+                    }));
+                }
+                Callee::Construct(ty) | Callee::Refine(ty) | Callee::Update(ty) => {
+                    uses.extend(self.conditions_run(*ty).map(|(t, part)| (t, part, at)));
+                }
+                _ => {}
             }
-            if let Callee::Dispatch(dispatch) = callee {
-                let plain = dispatch.arms.iter().filter_map(|arm| match &arm.callee {
-                    Callee::Function(f) => Some((*f, Some(*id))),
-                    _ => None,
-                });
-                uses.extend(plain);
-            }
-            if let Callee::Construct(ty) | Callee::Refine(ty) | Callee::Update(ty) = callee {
-                // The conditions of the parents are checked too (§3.10.1).
-                let chain = std::iter::successors(Some(*ty), |&t| {
-                    crate::relate::parent(self.db, self.program, t)
-                });
-                uses.extend(chain.filter_map(|t| match t.kind(self.db) {
-                    TyKind::Named(item, _) => Some((*item, Some(*id))),
-                    _ => None,
-                }));
-            }
-            for instance in instances(callee) {
-                add(&mut uses, *id, &Filling::Function(instance.clone()));
-            }
+            let functions = instances(callee).into_iter().flat_map(Instance::functions);
+            uses.extend(functions.map(|f| (f, None, at)));
         }
         for (id, instance) in &self.built {
-            add(&mut uses, *id, &Filling::Function(instance.clone()));
+            uses.extend(
+                instance
+                    .functions()
+                    .into_iter()
+                    .map(|f| (f, None, Some(*id))),
+            );
         }
-        for (id, show) in &self.shows {
-            add(&mut uses, *id, show);
+        let given = self.body.root.and_then(|root| self.exprs[root.index()]);
+        let keeps = self.generic.is_none()
+            && given.is_some_and(|ty| has_dispose_handler(db, self.program, ty));
+        for (id, ty, omitted) in &self.records {
+            let runs = omitted
+                .iter()
+                .filter_map(|&name| self.default_run(*ty, name));
+            let runs = self.conditions_run(*ty).chain(runs);
+            uses.extend(runs.map(|(t, part)| (t, part, Some(*id))));
+            // One that keeps its value is refused for that (E0608).
+            let handlers = match keeps {
+                true => Vec::new(),
+                false => self.disposers(*ty),
+            };
+            let handlers = handlers.into_iter();
+            uses.extend(handlers.map(|(by, part)| (by, Some(part), Some(*id))));
         }
-        for (id, iteration) in self.ranges.iter().chain(&self.iterations) {
-            for by in iteration.functions() {
-                add(&mut uses, *id, by);
-            }
+        let by_forms = self.shows.iter().map(|(id, show)| (id, show));
+        let iterations = self.ranges.iter().chain(&self.iterations);
+        let by_forms = by_forms.chain(
+            iterations.flat_map(|(id, i)| i.functions().into_iter().map(move |by| (id, by))),
+        );
+        for (id, by) in by_forms {
+            uses.extend(by.functions().into_iter().map(|f| (f, None, Some(*id))));
         }
         if let (Some(_), Some(root)) = (self.embed, self.body.root)
             && let Some(ty) = self.exprs[root.index()]
         {
-            let handlers = clause_functions(self.db, self.program, ty, "Embed");
-            uses.extend(handlers.iter().map(|&f| (f, Some(root))));
+            match handler_clause(db, self.program, ty, "Embed") {
+                Some((Clause::Functions(functions), _)) => {
+                    let functions = functions.iter().filter(|&&f| self.may_embed(f, ty));
+                    uses.extend(functions.map(|&f| (f, None, Some(root))));
+                }
+                Some((Clause::Closure(item), handler)) => {
+                    uses.push((item, Some(Part::Handler(handler)), Some(root)));
+                }
+                Some((Clause::Other, _)) | None => {}
+            }
         }
-        uses.extend(solving.unknown());
-        uses
+        let parts = match self.in_type {
+            true => parts(self.body),
+            false => HashMap::new(),
+        };
+        let mut seen = HashSet::new();
+        uses.retain(|u| seen.insert(*u));
+        let uses = uses.into_iter().map(|(item, part, at)| Use {
+            within: at.and_then(|at| parts.get(&at).copied()),
+            item,
+            part,
+            at,
+        });
+        uses.collect()
+    }
+
+    /// Whether `function`, one of those that an `on Embed` clause names, may be
+    /// the one it means: it takes the content and gives a value of `ty`
+    /// (§18.4.1).
+    fn may_embed(&self, function: ItemId<'db>, ty: Ty<'db>) -> bool {
+        let sig = signature(self.db, self.program, function);
+        let content = |t: Ty<'db>| {
+            let builtin = t.as_builtin(self.db).map(|(b, _)| b);
+            matches!(builtin, Some(Builtin::Str | Builtin::Bytes))
+        };
+        sig.type_params > 0
+            || matches!(sig.params.as_slice(), [p] if content(p.ty))
+                && self
+                    .success_of(function)
+                    .is_none_or(|given| self.fits(self.successes_of(given), ty))
+    }
+
+    /// The conditions checked when a value of `ty` is built: its own and
+    /// those of its parents (§3.10.1).
+    fn conditions_run(
+        &self,
+        ty: Ty<'db>,
+    ) -> impl Iterator<Item = (ItemId<'db>, Option<Part<'db>>)> {
+        self.with_parents(ty)
+            .map(|item| (item, Some(Part::Conditions)))
+    }
+
+    /// The default that a value of `ty` built without the field `name` gets:
+    /// of the type itself or of the nearest parent that declares one.
+    fn default_run(
+        &self,
+        ty: Ty<'db>,
+        name: Name<'db>,
+    ) -> Option<(ItemId<'db>, Option<Part<'db>>)> {
+        let declares = |item: &ItemId<'db>| {
+            let decl = &hir_body(self.db, self.program, Owner::Item(*item)).type_decl;
+            let mut fields = decl.iter().flat_map(|d| &d.fields);
+            fields.any(|f| f.name == name && f.default.is_some())
+        };
+        let item = self.with_parents(ty).find(declares)?;
+        Some((item, Some(Part::Default(name))))
+    }
+
+    /// What runs when a value of `ty` is dropped (§11.5). A module-level value
+    /// holds none that has a handler (§3.11, §5.5), so one that is built on the
+    /// way to it is dropped on the way too. A resource is released instead, and
+    /// its handler does not run (§23.2 rule 5).
+    fn disposers(&self, ty: Ty<'db>) -> Vec<(ItemId<'db>, Part<'db>)> {
+        let (db, program) = (self.db, self.program);
+        if resource_type(db, program, ty) {
+            return Vec::new();
+        }
+        let mut chain = std::iter::successors(Some(ty), |&t| crate::relate::parent(db, program, t));
+        match chain.find_map(|t| handler_clause(db, program, t, "Dispose")) {
+            Some((Clause::Functions(functions), clause)) => {
+                let takes = |f: &&ItemId<'db>| {
+                    let sig = signature(db, program, **f);
+                    sig.type_params > 0
+                        || matches!(sig.params.as_slice(), [p] if self.fits(ty, p.ty))
+                };
+                let functions = functions.iter().filter(takes);
+                functions.map(|&f| (f, Part::Handler(clause))).collect()
+            }
+            Some((Clause::Closure(item), clause)) => vec![(item, Part::Handler(clause))],
+            Some((Clause::Other, _)) | None => Vec::new(),
+        }
+    }
+
+    /// The declarations of `ty` and of its parents, the nearest first.
+    fn with_parents(&self, ty: Ty<'db>) -> impl Iterator<Item = ItemId<'db>> {
+        let (db, program) = (self.db, self.program);
+        let chain =
+            std::iter::successors(Some(ty), move |&t| crate::relate::parent(db, program, t));
+        chain.filter_map(move |t| match t.kind(db) {
+            TyKind::Named(item, _) => Some(*item),
+            _ => None,
+        })
     }
 
     fn builtin(&self, builtin: Builtin) -> Ty<'db> {
@@ -752,19 +913,13 @@ impl<'a, 'db> Infer<'a, 'db> {
     /// The levels of `function`'s parameters: of its group's solution so
     /// far while that is solved.
     fn escapes_of(&self, function: ItemId<'db>) -> Vec<EscapeLevel> {
-        match self.solving.and_then(|s| s.member(function)) {
-            Some(member) => member.escapes.clone(),
-            None => param_escapes(self.db, self.program, function).clone(),
-        }
+        escapes_in(self.db, self.program, self.solving, function)
     }
 
     /// The effects of `function`: of its group's solution so far while
     /// that is solved.
     fn effects_of(&self, function: ItemId<'db>) -> EffectSet {
-        match self.solving.and_then(|s| s.member(function)) {
-            Some(member) => member.effects,
-            None => function_effects(self.db, self.program, function),
-        }
+        effects_in(self.db, self.program, self.solving, function)
     }
 
     /// The success type of `function`, which a type-qualified call and
@@ -1120,14 +1275,17 @@ impl<'a, 'db> Infer<'a, 'db> {
                         self.builtin_of(Builtin::Expr, vec![f])
                     }
                     Some(_) => {
-                        let errors = crate::transport::literal_errors(
-                            db,
-                            self.program,
-                            self.body,
-                            &self.bindings,
-                            id,
-                        );
-                        self.lower.errors.extend(errors);
+                        // Only errors follow, so this waits for the solution.
+                        if self.solving.is_none() {
+                            let errors = crate::transport::literal_errors(
+                                db,
+                                self.program,
+                                self.body,
+                                &self.bindings,
+                                id,
+                            );
+                            self.lower.errors.extend(errors);
+                        }
                         self.sent.push(id);
                         self.builtin_of(Builtin::Expr, vec![ty])
                     }

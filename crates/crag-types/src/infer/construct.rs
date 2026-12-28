@@ -516,11 +516,17 @@ impl<'a, 'db> Infer<'a, 'db> {
                 }
             }
         }
+        let mut omitted = Vec::new();
         for (i, (name, _, default)) in declared.iter().enumerate() {
-            if !given[i] && !default {
-                self.error(Site::Expr(site), ErrorKind::MissingField { name: *name });
+            match (given[i], default) {
+                (true, _) => {}
+                (false, true) => omitted.push(*name),
+                (false, false) => {
+                    self.error(Site::Expr(site), ErrorKind::MissingField { name: *name });
+                }
             }
         }
+        self.records.push((site, ty, omitted));
     }
 
     /// The type of the field `name` the last spread of the list that has
@@ -590,6 +596,7 @@ impl<'a, 'db> Infer<'a, 'db> {
     fn path_value(&mut self, path: &[Name<'db>], value: ExprId, ty: Ty<'db>) {
         let db = self.db;
         let name = path[0];
+        self.records.push((value, ty, Vec::new()));
         let field =
             fields_of(db, self.program, ty).and_then(|fs| fs.into_iter().find(|(n, _)| *n == name));
         let Some((_, field_ty)) = field else {

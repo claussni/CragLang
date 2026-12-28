@@ -48,7 +48,7 @@ use crate::body_types;
 use crate::def::{TypeDefKind, TypeLowerer, prelude_item, signature, type_def, type_header};
 use crate::effect::filling_effects;
 use crate::generic::{CallSite, Filling, Instance, bind, instantiate_handler};
-use crate::group::{function_effects, result_type, success_type};
+use crate::group::{Stage, function_effects, result_type, success_type};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, parent, subst};
 use crate::resource::type_parts;
@@ -106,8 +106,17 @@ pub struct Handlers<'db> {
 }
 
 /// The lifecycle handlers a type declares.
+pub fn type_handlers<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+) -> &'db Handlers<'db> {
+    Stage::Free.asserts("type_handlers");
+    checked_handlers(db, program, item)
+}
+
 #[crag_db::tracked(returns(ref), cycle_result = type_handlers_cycle)]
-pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Handlers<'db> {
+fn checked_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Handlers<'db> {
     let mut out = Handlers::default();
     if *item.kind(db) != ItemKind::Type {
         return out;
@@ -209,29 +218,7 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
         };
         let name = *functions[0].name(db);
         let at_type = CallSite::new(*item.module(db), Some(item));
-        let mut fits = Vec::new();
-        for &function in &functions {
-            for &member in &form.members {
-                if let Some(fitted) = fit(db, program, function, member, at_type) {
-                    fits.push((fitted, member));
-                }
-            }
-        }
-        // Of several that fit one member, the most specific one, as for any
-        // form (§5.6.1).
-        if fits.iter().all(|(_, member)| *member == fits[0].1) {
-            let ranked = |function: ItemId<'db>| Ranked {
-                function,
-                module: *function.module(db),
-                params: {
-                    let params = signature(db, program, function).params.iter();
-                    params.map(|p| Some(p.ty)).collect()
-                },
-            };
-            let ranks: Vec<Ranked<'db>> = fits.iter().map(|(i, _)| ranked(i.function)).collect();
-            let best = most_specific(db, program, &ranks);
-            fits = best.into_iter().map(|i| fits[i].clone()).collect();
-        }
+        let fits = fitting(db, program, &functions, &form, at_type);
         match &fits[..] {
             [(function, member)] => {
                 let (function, member) = (Filling::Function(function.clone()), *member);
@@ -283,8 +270,42 @@ pub fn type_handlers<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) 
     out
 }
 
-/// As for `body_types`: no circle leads here, and one that did would be an
-/// error.
+/// Which of the functions that a clause names fit which member of the form of
+/// its kind. Of several that fit one member, the most specific one, as for
+/// any form (§5.6.1).
+fn fitting<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    functions: &[ItemId<'db>],
+    form: &Form<'db>,
+    at_type: CallSite<'_, 'db>,
+) -> Vec<(Instance<'db>, Ty<'db>)> {
+    let mut fits = Vec::new();
+    for &function in functions {
+        for &member in &form.members {
+            if let Some(fitted) = fit(db, program, function, member, at_type) {
+                fits.push((fitted, member));
+            }
+        }
+    }
+    if !fits.iter().all(|(_, member)| *member == fits[0].1) {
+        return fits;
+    }
+    let ranked = |function: ItemId<'db>| Ranked {
+        function,
+        module: *function.module(db),
+        params: {
+            let params = signature(db, program, function).params.iter();
+            params.map(|p| Some(p.ty)).collect()
+        },
+    };
+    let ranks: Vec<Ranked<'db>> = fits.iter().map(|(i, _)| ranked(i.function)).collect();
+    let best = most_specific(db, program, &ranks);
+    best.into_iter().map(|i| fits[i].clone()).collect()
+}
+
+/// Which only `body_types` and what comes after it asks for, and no check of a
+/// type's body (`is_dispose_handler`). A circle would be an error, as there.
 fn type_handlers_cycle<'db>(
     _db: &'db dyn Db,
     _id: crag_db::Id,
@@ -376,6 +397,35 @@ pub fn dispose_handler<'db>(
     None
 }
 
+/// Whether `function` is the `Dispose` handler of `ty`, or of the nearest type
+/// it spreads that declares one. This asks nothing of the bodies of types, on
+/// which `type_handlers` depends, since the check of such a body asks it.
+pub(crate) fn is_dispose_handler<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    ty: Ty<'db>,
+    function: ItemId<'db>,
+) -> bool {
+    let mut chain = std::iter::successors(Some(ty), |&t| parent(db, program, t));
+    let declared = chain.find_map(|t| Some((t, handler_clause(db, program, t, "Dispose")?)));
+    let Some((declares, (Clause::Functions(functions), _))) = declared else {
+        return false;
+    };
+    let TyKind::Named(item, _) = declares.kind(db) else {
+        return false;
+    };
+    if !functions.contains(&function) {
+        return false;
+    }
+    let form = prelude_item(db, program, "Dispose")
+        .and_then(|kind| handler_form(db, program, kind, declaring(db, program, *item)));
+    let at_type = CallSite::new(*item.module(db), Some(*item));
+    form.is_some_and(|form| {
+        let fits = fitting(db, program, functions, &form, at_type);
+        matches!(fits.as_slice(), [(handler, _)] if handler.function == function)
+    })
+}
+
 /// Whether a type's declaration has an `on` clause for a kind of the prelude,
 /// by its name. The clause alone says so, whatever is wrong with its handler,
 /// so this may be asked while the body of the handler is inferred, on which
@@ -386,41 +436,43 @@ pub(crate) fn declares_handler<'db>(
     ty: Ty<'db>,
     kind: &str,
 ) -> bool {
-    let TyKind::Named(item, _) = ty.kind(db) else {
-        return false;
-    };
-    let kind = prelude_item(db, program, kind);
-    let body = hir_body(db, program, Owner::Item(*item));
-    kind.is_some()
-        && body
-            .type_decl
-            .iter()
-            .flat_map(|decl| &decl.handlers)
-            .any(|clause| clause_kind(body, clause) == kind)
+    handler_clause(db, program, ty, kind).is_some()
 }
 
-/// The functions that the clause for a kind of the prelude names in the
-/// declaration of a type, whichever of them it means.
-pub(crate) fn clause_functions<'db>(
+/// What an `on` clause of a type declaration says its handler is.
+pub(crate) enum Clause<'db> {
+    /// One of these functions, of one name.
+    Functions(&'db [ItemId<'db>]),
+    /// A closure in the declaration of a type.
+    Closure(ItemId<'db>),
+    /// Nothing that can be one.
+    Other,
+}
+
+/// The clause for a kind of the prelude, by its name, in the declaration of a
+/// type, read as it is written, with its handler there.
+pub(crate) fn handler_clause<'db>(
     db: &'db dyn Db,
     program: Program,
     ty: Ty<'db>,
     kind: &str,
-) -> &'db [ItemId<'db>] {
+) -> Option<(Clause<'db>, ExprId)> {
     let TyKind::Named(item, _) = ty.kind(db) else {
-        return &[];
+        return None;
     };
-    let kind = prelude_item(db, program, kind);
+    let kind = prelude_item(db, program, kind)?;
     let body = hir_body(db, program, Owner::Item(*item));
     let mut clauses = body.type_decl.iter().flat_map(|decl| &decl.handlers);
-    let clause = clauses.find(|clause| kind.is_some() && clause_kind(body, clause) == kind);
-    match clause.map(|clause| body.expr(clause.handler)) {
-        Some(Expr::Name {
+    let clause = clauses.find(|clause| clause_kind(body, clause) == Some(kind))?;
+    let code = match body.expr(clause.handler) {
+        Expr::Name {
             item: Some(Resolution::Value { functions, .. }),
             ..
-        }) => functions,
-        _ => &[],
-    }
+        } => Clause::Functions(functions),
+        Expr::Closure { .. } => Clause::Closure(*item),
+        _ => Clause::Other,
+    };
+    Some((code, clause.handler))
 }
 
 /// Whether a type has a `Dispose` handler, its own or that of a type it

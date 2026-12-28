@@ -60,10 +60,13 @@ impl<'a, 'db> Infer<'a, 'db> {
                     .iter()
                     .filter(|c| !matches!(c.kind, CandidateKind::Slot(_)))
                     .map(|c| c.function);
-                let waits = functions.find(|&f| self.success_of(f).is_none());
-                match (waits, success) {
-                    (Some(function), Some(_)) => self.missing_success(id, function),
-                    _ => self.error(Site::Expr(id), kind),
+                let waits = match (success, self.solving) {
+                    (Some(_), None) => functions.find(|&f| self.success_of(f).is_none()),
+                    _ => None,
+                };
+                match waits {
+                    Some(function) => self.missing_success(id, function),
+                    None => self.error(Site::Expr(id), kind),
                 }
                 self.unresolved(positional, fields);
                 return Some(self.err_ty());

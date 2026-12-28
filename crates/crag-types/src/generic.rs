@@ -268,18 +268,24 @@ impl<'db> Filling<'db> {
     /// The declared functions here and among what fills its slots and
     /// writes its parts.
     pub(crate) fn functions(&self) -> Vec<ItemId<'db>> {
-        let Filling::Function(instance) = self else {
-            return Vec::new();
-        };
-        let parts = instance.parts.iter().map(|(_, by)| by);
-        let inside = instance.fillings.iter().chain(parts);
-        let mut functions = vec![instance.function];
-        functions.extend(inside.flat_map(Filling::functions));
-        functions
+        match self {
+            Filling::Function(instance) => instance.functions(),
+            _ => Vec::new(),
+        }
     }
 }
 
 impl<'db> Instance<'db> {
+    /// The declared functions here and among what fills its slots and writes
+    /// its parts.
+    pub(crate) fn functions(&self) -> Vec<ItemId<'db>> {
+        let parts = self.parts.iter().map(|(_, by)| by);
+        let inside = self.fillings.iter().chain(parts);
+        let mut functions = vec![self.function];
+        functions.extend(inside.flat_map(Filling::functions));
+        functions
+    }
+
     /// As `Filling::unstated`, for a call of the instance: its own result is
     /// the caller's to handle.
     pub fn unstated(
@@ -1162,7 +1168,7 @@ pub fn slots<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<S
 
 /// Where a call is written: the module whose functions fill slots, and the
 /// generic function, if any, whose own slots may.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CallSite<'a, 'db> {
     pub module: ModuleId,
     pub caller: Option<ItemId<'db>>,

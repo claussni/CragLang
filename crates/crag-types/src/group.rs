@@ -24,8 +24,7 @@
 //! the effects of its conditions (§3.11), so the body of a type gives and does
 //! something too. Bodies whose inference may need each other form a group: a
 //! strongly connected component of the graph `reaches`, found by Tarjan's
-//! algorithm. The graph counts everything that inference may ask for, so
-//! nothing outside a group waits for it.
+//! algorithm.
 //!
 //! A group is solved in rounds. Errors and effects start empty, a success
 //! type that is not written starts unknown, and each round infers the bodies
@@ -33,10 +32,19 @@
 //! member sees the same round, so the outcome is the same in whatever order
 //! the program declares them and whoever asks first.
 //!
-//! What a body then really names and calls says whether it depends on itself:
-//! `recursive_group` for the rule on written success types (§3.13.1), which
-//! counts every overload of a call, because inference compares them all, and
-//! `GroupMember::circular` for values.
+//! The graph keeps groups small, and no answer depends on it being complete.
+//! While bodies are solved, they ask for one another only through `Solving`.
+//! It gives what is known of a member, and the solution of any other group.
+//! If that group waits for this one, both stay open, and `open_solution`
+//! solves them together: it starts with the open declarations of a module and
+//! takes in each open one that they ask for, until none is missing. The
+//! queries for final answers are for the checks that come after, which
+//! `Stage` watches.
+//!
+//! What a body then really uses says whether it depends on itself, not the
+//! graph: `recursive_group` for the rule on written success types (§3.13.1),
+//! which counts every overload whose result a call compares, and `circle` for
+//! module-level values.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -53,29 +61,11 @@ use crate::derive::derived_op;
 use crate::effect::{EffectSet, intrinsic_effects};
 use crate::escape::{EscapeLevel, intrinsic_escapes};
 use crate::generic::{bounds, form_def};
-use crate::infer::{Uses, infer_in_group};
+use crate::infer::{Part, Use, infer_in_group};
 use crate::relate::{is_subtype, join, normalize};
 use crate::resource::resource_forms;
 use crate::result::{Callee, ErrorKind, InferenceResult, Site, TypeError};
 use crate::ty::{Ty, TyKind};
-
-/// The functions a function's body names: in calls, as values and as the
-/// candidates of method calls and fields. `T(x)` names those that `T.convert(x)`
-/// would (§5.6).
-#[crag_db::tracked(returns(ref))]
-pub fn callees<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> Vec<ItemId<'db>> {
-    let mut callees = Vec::new();
-    let body = hir_body(db, program, Owner::Item(function));
-    for expr in &body.exprs {
-        let converts = converts(db, program, *function.module(db), body, expr);
-        for &f in named(expr).iter().chain(converts) {
-            if *f.kind(db) == ItemKind::Function && !callees.contains(&f) {
-                callees.push(f);
-            }
-        }
-    }
-    callees
-}
 
 /// The functions an expression names.
 fn named<'a, 'db>(expr: &'a Expr<'db>) -> &'a [ItemId<'db>] {
@@ -307,7 +297,8 @@ fn functions_named<'db>(
 /// effects the inference of a body may ask for: those it names, every
 /// function by a name that the language or a bound may look up there, and the
 /// types that a value there may hold. Which of them it does ask for depends on
-/// types, which this can't.
+/// types, which this can't. One that is missing here costs time and nothing
+/// else (`open_solution`).
 #[crag_db::tracked(returns(ref))]
 pub fn reaches<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> Vec<ItemId<'db>> {
     let mut out: Vec<ItemId<'db>> = Vec::new();
@@ -500,54 +491,120 @@ pub struct GroupMember<'db> {
     /// The level of each parameter (§11.5.8).
     pub escapes: Vec<EscapeLevel>,
     /// The functions and values that the body uses, itself or through a
-    /// form, and the types it builds, each with where it does.
-    pub uses: Uses<'db>,
+    /// form, and what the types it builds run.
+    pub uses: Vec<Use<'db>>,
     /// The functions that the body of a type calls, by the call.
     pub calls: Vec<(ExprId, ItemId<'db>)>,
 }
 
-/// A group while it is solved: what the last round found, and what the
-/// inference of a body asks of it.
-#[derive(Debug)]
+/// Declarations while they are solved together: what the last round found, and
+/// the one way for the inference of a body to ask for others.
 pub struct Solving<'db> {
+    db: &'db dyn Db,
+    program: Program,
     members: Vec<GroupMember<'db>>,
     index: HashMap<ItemId<'db>, usize>,
     asked: RefCell<Vec<usize>>,
-    /// The members asked for a type that is not known, each with the
+    /// Whether a member was asked for a type that is not known.
+    unknown: Cell<bool>,
+    /// Those asked for that are no members, though their groups are open.
+    outside: RefCell<Vec<ItemId<'db>>>,
+    /// The functions and values whose types were asked for, each with the
     /// expression that needs it.
-    unknown: RefCell<Uses<'db>>,
+    results: RefCell<Vec<(ItemId<'db>, Option<ExprId>)>>,
     /// The expression being inferred.
     at: Cell<Option<ExprId>>,
 }
 
+/// What a body uses, with the part of a type that runs, and where.
+pub(crate) type AskedAt<'db> = (ItemId<'db>, Option<Part<'db>>, Option<ExprId>);
+
 impl<'db> Solving<'db> {
-    pub(crate) fn member(&self, item: ItemId<'db>) -> Option<&GroupMember<'db>> {
-        let i = *self.index.get(&item)?;
-        let mut asked = self.asked.borrow_mut();
-        if !asked.contains(&i) {
-            asked.push(i);
+    /// What is known of a declaration: so far of a member, and all of
+    /// another. None for one whose group is open, which must become a member.
+    fn known(&self, item: ItemId<'db>) -> Option<&GroupMember<'db>> {
+        if let Some(&i) = self.index.get(&item) {
+            let mut asked = self.asked.borrow_mut();
+            if !asked.contains(&i) {
+                asked.push(i);
+            }
+            return Some(&self.members[i]);
         }
-        Some(&self.members[i])
+        let found = own_solution(self.db, self.program, item);
+        let found = found.iter().find(|m| m.function == item);
+        if found.is_none() {
+            self.outside.borrow_mut().push(item);
+        }
+        found
     }
 
-    /// The type of a member, if it is known.
-    fn success(&self, member: &GroupMember<'db>) -> Option<Ty<'db>> {
-        if member.success.is_none() {
-            self.unknown
-                .borrow_mut()
-                .push((member.function, self.at.get()));
+    /// The type of a function's success or of a value, if it is known.
+    fn success(&self, item: ItemId<'db>) -> Option<Ty<'db>> {
+        self.compares(item);
+        let success = self.known(item)?.success;
+        if success.is_none() && self.index.contains_key(&item) {
+            self.unknown.set(true);
         }
-        member.success
+        success
     }
 
-    pub(crate) fn unknown(&self) -> Uses<'db> {
-        self.unknown.borrow().clone()
+    /// Notes that inference needs the result of `item`, written or not.
+    fn compares(&self, item: ItemId<'db>) {
+        self.results.borrow_mut().push((item, self.at.get()));
+    }
+
+    /// What was asked for its result, for the uses of the body.
+    pub(crate) fn asked_results(&self) -> Vec<AskedAt<'db>> {
+        let results = self.results.borrow();
+        results.iter().map(|&(item, at)| (item, None, at)).collect()
     }
 
     /// Says which expression what is asked from here on is for, and gives
     /// the one before.
     pub(crate) fn asks_for(&self, at: Option<ExprId>) -> Option<ExprId> {
         self.at.replace(at)
+    }
+}
+
+/// What this thread computes. While bodies are solved, a query for a final
+/// answer would wait for the solution it is needed for, so in a debug build
+/// it panics, whether or not the answer is there already.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    /// Anything may be asked.
+    Free,
+    /// The checks of a body, which use solutions. They may not ask for the
+    /// checks of another body.
+    Checking,
+    /// The inference of a body whose group is solved, which asks through
+    /// `Solving`.
+    Solving,
+}
+
+thread_local! {
+    static STAGE: Cell<Stage> = const { Cell::new(Stage::Free) };
+}
+
+/// Sets the stage until it is dropped.
+pub(crate) struct Staged(Stage);
+
+impl Stage {
+    pub(crate) fn enter(self) -> Staged {
+        Staged(STAGE.replace(self))
+    }
+
+    /// Says that `query` is asked, which no later stage may do.
+    pub(crate) fn asserts(self, query: &str) {
+        debug_assert!(
+            STAGE.get() <= self,
+            "`{query}` is asked where it may wait for itself"
+        );
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        STAGE.set(self.0);
     }
 }
 
@@ -561,7 +618,10 @@ fn patience(members: usize) -> usize {
 }
 
 /// The types, errors, effects and escapes of the members of the group whose
-/// first member is `root`, solved together (§11.5.2, §11.5.7).
+/// first member is `root`, solved together (§11.5.2, §11.5.7). Empty when the
+/// group is open: it asks for one that waits for it, or that is open itself.
+/// Salsa gives the empty result to every group of a circle, whatever it
+/// computed, so who asks first makes no difference.
 #[crag_db::tracked(returns(ref), cycle_result = group_errors_cycle)]
 pub fn group_errors<'db>(
     db: &'db dyn Db,
@@ -569,6 +629,69 @@ pub fn group_errors<'db>(
     root: ItemId<'db>,
 ) -> Vec<GroupMember<'db>> {
     let group = &group_of(db, program, root).members;
+    solve(db, program, group).unwrap_or_default()
+}
+
+fn group_errors_cycle<'db>(
+    _db: &'db dyn Db,
+    _id: crag_db::Id,
+    _program: Program,
+    _root: ItemId<'db>,
+) -> Vec<GroupMember<'db>> {
+    Vec::new()
+}
+
+/// The open declarations of a module and those they ask for, solved together.
+/// This asks only for solutions of closed groups, so nothing waits for it.
+#[crag_db::tracked(returns(ref), cycle_result = open_solution_cycle)]
+fn open_solution<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    module: ModuleId,
+) -> Vec<GroupMember<'db>> {
+    let items = item_tree(db, module).items.iter().map(|i| i.id);
+    let solved = |item: &ItemId<'db>| match item.kind(db) {
+        ItemKind::Function | ItemKind::Value | ItemKind::Embed => true,
+        ItemKind::Type => {
+            type_identity(db, program, *item) == *item && is_inferred(db, program, *item)
+        }
+        ItemKind::Form | ItemKind::Slot => false,
+    };
+    let open = |item: &ItemId<'db>| own_solution(db, program, *item).is_empty();
+    let mut members: Vec<ItemId<'db>> = items.filter(solved).filter(open).collect();
+    loop {
+        match solve(db, program, &members) {
+            Ok(solution) => return solution,
+            Err(outside) => {
+                for item in outside {
+                    for &member in &group_of(db, program, item).members {
+                        if !members.contains(&member) {
+                            members.push(member);
+                        }
+                    }
+                }
+                members = in_order(db, members);
+            }
+        }
+    }
+}
+
+fn open_solution_cycle<'db>(
+    _db: &'db dyn Db,
+    _id: crag_db::Id,
+    _program: Program,
+    _module: ModuleId,
+) -> Vec<GroupMember<'db>> {
+    Vec::new()
+}
+
+/// Solves declarations together. The error is those they ask for whose groups
+/// are open, which must be solved with them.
+fn solve<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    group: &[ItemId<'db>],
+) -> Result<Vec<GroupMember<'db>>, Vec<ItemId<'db>>> {
     let never = Ty::never(db);
     let written = |item: ItemId<'db>| match item.kind(db).is_value() {
         true => None,
@@ -593,15 +716,21 @@ pub fn group_errors<'db>(
         })
         .collect();
     let mut solving = Solving {
+        db,
+        program,
         index: group.iter().copied().zip(0..).collect(),
         members,
         asked: RefCell::default(),
-        unknown: RefCell::default(),
+        unknown: Cell::default(),
+        outside: RefCell::default(),
+        results: RefCell::default(),
         at: Cell::default(),
     };
     // What each body asked for the last time it was inferred.
     let mut asked: Vec<Vec<usize>> = vec![Vec::new(); group.len()];
     let mut changed = vec![true; group.len()];
+    // Whose type never stops changing.
+    let mut unsettled = vec![false; group.len()];
     let patience = patience(group.len());
     for round in 0.. {
         let mut next = solving.members.clone();
@@ -611,10 +740,21 @@ pub fn group_errors<'db>(
             }
             solving.asked.take();
             solving.unknown.take();
+            solving.results.take();
             solving.at.take();
             let owner = body_owner(db, member.function);
-            let (inferred, uses) = infer_in_group(db, program, owner, &solving);
-            let known = solving.unknown.borrow().is_empty();
+            let (inferred, uses) = {
+                let _stage = Stage::Solving.enter();
+                infer_in_group(db, program, owner, &solving)
+            };
+            // What only runs is asked for too, so that a circle through it is
+            // solved as one.
+            for used in &uses {
+                if *used.item.kind(db) != ItemKind::Type || is_inferred(db, program, used.item) {
+                    solving.known(used.item);
+                }
+            }
+            let known = !solving.unknown.get();
             asked[i] = solving.asked.take();
             let old = member.clone();
             member.uses = uses;
@@ -645,9 +785,14 @@ pub fn group_errors<'db>(
                 levels.for_each(|(level, old)| *level = old.max(*level));
                 // Errors that never end growing are no type either.
                 if old.success != member.success || round > 2 * patience {
+                    unsettled[i] = member.success.is_some();
                     member.success = None;
                 }
             }
+        }
+        let outside = solving.outside.take();
+        if !outside.is_empty() {
+            return Err(outside);
         }
         for (i, (new, old)) in next.iter().zip(&solving.members).enumerate() {
             changed[i] = (new.success, new.errors, new.effects, &new.escapes)
@@ -661,17 +806,17 @@ pub fn group_errors<'db>(
     let mut members = solving.members;
     let circular: Vec<bool> = group
         .iter()
-        .map(|&item| circle(db, program, &members, item))
+        .map(|&item| circle(db, &members, item))
         .collect();
     // What only waits for a type that depends on itself has one, an error.
-    for (member, circular) in members.iter_mut().zip(circular) {
+    for ((member, circular), unsettled) in members.iter_mut().zip(circular).zip(unsettled) {
         if member.function.kind(db).is_value() && circular {
             member.success = None;
-        } else if member.success.is_none() && !circular {
+        } else if member.success.is_none() && !circular && !unsettled {
             member.success = Some(Ty::error(db));
         }
     }
-    members
+    Ok(members)
 }
 
 /// The type a module-level value has in the inferred body of its `let`.
@@ -688,63 +833,64 @@ fn bound_type<'db>(
     found.and_then(|(_, ty)| *ty).unwrap_or(Ty::error(db))
 }
 
-/// Whether what `item` uses leads back to it: for a value also through the
-/// types that are built, whose conditions run then (§3.10.1), and for a
-/// function also through those that a body only names. A type gives no
-/// function its success type.
-fn circle<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    members: &[GroupMember<'db>],
-    item: ItemId<'db>,
-) -> bool {
-    let value = item.kind(db).is_value();
-    let through = |kind: ItemKind| value || kind != ItemKind::Type;
-    used_from(db, program, members, item, !value, &through).contains(&item)
+/// Whether what `item` uses leads back to it: for a value also through what
+/// building a value of a type runs of its declaration (§3.10.1), and for a
+/// function only through functions, since a type gives none its success type.
+fn circle<'db>(db: &'db dyn Db, members: &[GroupMember<'db>], item: ItemId<'db>) -> bool {
+    let through = |used: &Use<'db>| item.kind(db).is_value() || used.part.is_none();
+    used_from(members, item, &through).contains(&item)
 }
 
-/// The members of a group that `item` leads to, by what they use, of the
-/// kinds it may go `through`: with `named`, also by the functions a body only
-/// names.
+/// The members of a solution that `item` leads to, going `through` some of
+/// what they use.
 fn used_from<'db>(
-    db: &'db dyn Db,
-    program: Program,
     members: &[GroupMember<'db>],
     item: ItemId<'db>,
-    named: bool,
-    through: &dyn Fn(ItemKind) -> bool,
+    through: &dyn Fn(&Use<'db>) -> bool,
 ) -> Vec<ItemId<'db>> {
-    let mut found: Vec<ItemId<'db>> = Vec::new();
-    let mut pending = vec![item];
-    while let Some(from) = pending.pop() {
-        let Some(member) = members.iter().find(|m| m.function == from) else {
+    let index: HashMap<ItemId<'db>, &GroupMember<'db>> =
+        members.iter().map(|m| (m.function, m)).collect();
+    let mut found: Vec<(ItemId<'db>, Option<Part<'db>>)> = Vec::new();
+    let mut pending = vec![(item, None)];
+    while let Some((from, part)) = pending.pop() {
+        let Some(member) = index.get(&from) else {
             continue;
         };
-        let names = match named && !from.kind(db).is_value() {
-            true => callees(db, program, from).as_slice(),
-            false => &[],
-        };
-        for &to in member.uses.iter().map(|(to, _)| to).chain(names) {
-            if !found.contains(&to)
-                && through(*to.kind(db))
-                && members.iter().any(|m| m.function == to)
-            {
+        // Of a type only the part that runs counts.
+        let runs = |u: &&Use<'db>| u.within.is_none() || u.within == part;
+        for used in member.uses.iter().filter(runs) {
+            let to = (used.item, used.part);
+            if through(used) && index.contains_key(&used.item) && !found.contains(&to) {
                 found.push(to);
                 pending.push(to);
             }
         }
     }
-    found
+    found.into_iter().map(|(item, _)| item).collect()
 }
 
-/// The solution of the group a function, a value or a type is in, empty if
-/// it is `is_unresolved`.
-fn solution<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> &'db [GroupMember<'db>] {
+/// The solution of the group that a function, a value or a type is in, empty
+/// if that is open.
+fn own_solution<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    item: ItemId<'db>,
+) -> &'db [GroupMember<'db>] {
     let root = group_of(db, program, item).members[0];
     group_errors(db, program, root)
 }
 
-pub(crate) fn solved<'db>(
+/// The solution that a function, a value or a type is in, with its group or
+/// with all that this one turned out to need.
+fn solution<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> &'db [GroupMember<'db>] {
+    Stage::Checking.asserts("solution");
+    match own_solution(db, program, item) {
+        [] => open_solution(db, program, *item.module(db)),
+        own => own,
+    }
+}
+
+fn solved<'db>(
     db: &'db dyn Db,
     program: Program,
     item: ItemId<'db>,
@@ -757,18 +903,25 @@ pub(crate) fn solved<'db>(
 /// The functions that a function calls, itself or through a form, and that
 /// call it, itself among them if it does. None for one that is not recursive
 /// (§3.13.1).
-#[crag_db::tracked(returns(ref), cycle_result = recursive_group_cycle)]
 pub fn recursive_group<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+) -> &'db Option<Vec<ItemId<'db>>> {
+    Stage::Checking.asserts("recursive_group");
+    recursive_members(db, program, function)
+}
+
+#[crag_db::tracked(returns(ref), cycle_result = recursive_group_cycle)]
+fn recursive_members<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
 ) -> Option<Vec<ItemId<'db>>> {
     let members = solution(db, program, function);
-    let from = |item| {
-        used_from(db, program, members, item, true, &|kind| {
-            kind == ItemKind::Function
-        })
-    };
+    let through =
+        |used: &Use<'db>| used.part.is_none() && *used.item.kind(db) == ItemKind::Function;
+    let from = |item| used_from(members, item, &through);
     let reached = from(function);
     if !reached.contains(&function) {
         return None;
@@ -830,14 +983,12 @@ pub fn recursion_errors<'db>(
         if missing.first() != Some(&function) {
             continue;
         }
-        let body = hir_body(db, program, Owner::Item(function));
-        let through_form = || {
-            let uses = &solved(db, program, function)?.uses;
-            uses.iter()
-                .find_map(|(f, at)| at.filter(|_| group.contains(f)))
+        let Some(member) = solved(db, program, function) else {
+            continue;
         };
-        let converts = |expr: &Expr<'db>| converts(db, program, module, body, expr);
-        let link = linking_call(body, group, &converts).or_else(through_form);
+        let uses = member.uses.iter().filter(|u| group.contains(&u.item));
+        let link = uses.filter_map(|u| u.at).min_by_key(|at| at.index());
+        let body = hir_body(db, program, Owner::Item(function));
         let Some(call) = link.or(body.root) else {
             continue;
         };
@@ -856,41 +1007,11 @@ pub fn recursion_errors<'db>(
     errors
 }
 
-/// The first call in a body of one of `members`, or the first use of one
-/// as a value.
-fn linking_call<'db>(
-    body: &Body<'db>,
-    members: &[ItemId<'db>],
-    converts: &dyn Fn(&Expr<'db>) -> &'db [ItemId<'db>],
-) -> Option<ExprId> {
-    let member = |f: &ItemId<'db>| members.contains(f);
-    let names = |expr: &Expr<'db>| named(expr).iter().any(member);
-    let callees: Vec<ExprId> = body
-        .exprs
-        .iter()
-        .filter_map(|e| match e {
-            Expr::Call { callee, .. } => Some(*callee),
-            _ => None,
-        })
-        .collect();
-    body.exprs.iter().enumerate().find_map(|(i, expr)| {
-        let id = ExprId(i as u32);
-        let linked = match expr {
-            Expr::Call { callee, .. } => {
-                names(body.expr(*callee)) || converts(expr).iter().any(member)
-            }
-            Expr::Name { .. } => names(expr) && !callees.contains(&id),
-            _ => names(expr),
-        };
-        linked.then_some(id)
-    })
-}
-
-/// Whether the group of `item` waited for itself and so has no solution.
-/// Nothing takes that for one: its functions have no type and any effect,
-/// and `unresolved_errors` reports each member.
+/// Whether `item` has no solution, which `solution` leaves no way for. If it
+/// happened, nothing would take that for one: a function would have no type
+/// and any effect, and each use would get an error.
 pub(crate) fn is_unresolved<'db>(db: &'db dyn Db, program: Program, item: ItemId<'db>) -> bool {
-    solution(db, program, item).is_empty()
+    solved(db, program, item).is_none()
 }
 
 /// The error of a declaration, or of a use of one, that waits for itself in a way no group covers.
@@ -903,66 +1024,19 @@ pub(crate) fn unresolved<'db>() -> TypeError<'db> {
     }
 }
 
-/// The functions and module-level values that some declaration may ask for.
-#[crag_db::tracked(returns(ref))]
-fn asked_for<'db>(db: &'db dyn Db, program: Program) -> HashSet<ItemId<'db>> {
-    let modules = module_index(db, program).modules.values();
-    let items = modules.flat_map(|&module| &item_tree(db, module).items);
-    items
-        .flat_map(|item| reaches(db, program, item.id))
-        .copied()
-        .collect()
-}
-
-/// An error at each declaration of a module whose group has no solution, if
-/// another declaration may have asked for one. A circle leads through several
-/// groups, since each body is a member of its own. It closes by an edge that
-/// `reaches` lacks, and its other edges say what was asked for.
-pub(crate) fn unresolved_errors<'db>(
-    db: &'db dyn Db,
-    program: Program,
-    module: ModuleId,
-) -> Vec<(ItemId<'db>, TypeError<'db>)> {
-    let items = item_tree(db, module).items.iter().map(|i| i.id);
-    let asked = asked_for(db, program);
-    let waits = |item: &ItemId<'db>| match item.kind(db) {
-        ItemKind::Function | ItemKind::Value | ItemKind::Embed => {
-            asked.contains(item) && is_unresolved(db, program, *item)
-        }
-        ItemKind::Type => {
-            type_identity(db, program, *item) == *item
-                && is_inferred(db, program, *item)
-                && is_unresolved(db, program, *item)
-        }
-        ItemKind::Form | ItemKind::Slot => false,
-    };
-    items
-        .filter(waits)
-        .map(|item| (item, unresolved()))
-        .collect()
-}
-
-/// A group whose solution asks for itself: `reaches` lacks an edge then.
-/// Salsa gives this to every query of the circle, the one asked first
-/// included, whatever it computed. So do the other fallbacks here, whose
-/// queries only read a solution, and whose circles all go through one.
-fn group_errors_cycle<'db>(
-    _db: &'db dyn Db,
-    _id: crag_db::Id,
-    _program: Program,
-    _root: ItemId<'db>,
-) -> Vec<GroupMember<'db>> {
-    Vec::new()
-}
-
 /// The effects of a function: of its body and what it calls, with an
 /// entry for each closure parameter it calls and each slot (§3.14).
-#[crag_db::tracked(returns(copy), cycle_result = function_effects_cycle)]
 pub fn function_effects<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
 ) -> EffectSet {
+    Stage::Checking.asserts("function_effects");
+    final_effects(db, program, function)
+}
+
+#[crag_db::tracked(returns(copy), cycle_result = function_effects_cycle)]
+fn final_effects<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> EffectSet {
     intrinsic_effects(db, program, function)
         .unwrap_or_else(|| solved(db, program, function).map_or_else(EffectSet::all, |m| m.effects))
 }
@@ -978,8 +1052,17 @@ fn function_effects_cycle<'db>(
 
 /// The level of each parameter of a function: its escape summary
 /// (§11.5.8).
-#[crag_db::tracked(returns(ref), cycle_result = param_escapes_cycle)]
 pub fn param_escapes<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    function: ItemId<'db>,
+) -> &'db Vec<EscapeLevel> {
+    Stage::Checking.asserts("param_escapes");
+    final_escapes(db, program, function)
+}
+
+#[crag_db::tracked(returns(ref), cycle_result = param_escapes_cycle)]
+fn final_escapes<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
@@ -1011,8 +1094,7 @@ pub(crate) fn type_effects<'db>(
     solving: Option<&Solving<'db>>,
     ty: ItemId<'db>,
 ) -> EffectSet {
-    let member = solving.and_then(|s| s.member(ty));
-    let member = member.or_else(|| solved(db, program, ty));
+    let member = member_in(db, program, solving, ty);
     member.map_or_else(EffectSet::all, |m| m.effects)
 }
 
@@ -1028,12 +1110,17 @@ pub(crate) fn type_calls<'db>(
 
 /// What a call of `function` gives: its success type and its errors. None
 /// for a function whose success type depends on itself (§3.13.1).
-#[crag_db::tracked(returns(copy), cycle_result = result_cycle)]
 pub fn result_type<'db>(
     db: &'db dyn Db,
     program: Program,
     function: ItemId<'db>,
 ) -> Option<Ty<'db>> {
+    Stage::Checking.asserts("result_type");
+    final_result(db, program, function)
+}
+
+#[crag_db::tracked(returns(copy), cycle_result = result_cycle)]
+fn final_result<'db>(db: &'db dyn Db, program: Program, function: ItemId<'db>) -> Option<Ty<'db>> {
     let member = solved(db, program, function)?;
     Some(join(db, program, member.success?, member.errors))
 }
@@ -1066,8 +1153,8 @@ pub fn success_type<'db>(
 
 /// The type of a value a module-level `let` binds. None when it depends
 /// on itself.
-#[crag_db::tracked(returns(copy), cycle_result = result_cycle)]
 pub fn value_type<'db>(db: &'db dyn Db, program: Program, value: ItemId<'db>) -> Option<Ty<'db>> {
+    Stage::Checking.asserts("value_type");
     solved(db, program, value)?.success
 }
 
@@ -1078,10 +1165,11 @@ pub(crate) fn result_in<'db>(
     solving: Option<&Solving<'db>>,
     function: ItemId<'db>,
 ) -> Option<Ty<'db>> {
-    match solving.and_then(|s| Some((s, s.member(function)?))) {
-        Some((s, m)) => Some(join(db, program, s.success(m)?, m.errors)),
-        None => result_type(db, program, function),
-    }
+    let Some(solving) = solving else {
+        return result_type(db, program, function);
+    };
+    let success = solving.success(function)?;
+    Some(join(db, program, success, solving.known(function)?.errors))
 }
 
 /// What a function's signature says it gives: the written result, or where
@@ -1093,13 +1181,12 @@ pub(crate) fn stated_in<'db>(
     solving: Option<&Solving<'db>>,
     function: ItemId<'db>,
 ) -> Option<Ty<'db>> {
+    let Some(solving) = solving else {
+        return success_type(db, program, function);
+    };
+    solving.compares(function);
     let written = signature(db, program, function).result;
-    written.or_else(
-        || match solving.and_then(|s| Some((s, s.member(function)?))) {
-            Some((s, m)) => s.success(m),
-            None => success_type(db, program, function),
-        },
-    )
+    written.or_else(|| solving.success(function))
 }
 
 /// As `value_type`, from the solution so far while a group is solved.
@@ -1109,9 +1196,56 @@ pub(crate) fn value_in<'db>(
     solving: Option<&Solving<'db>>,
     value: ItemId<'db>,
 ) -> Option<Ty<'db>> {
-    match solving.and_then(|s| Some((s, s.member(value)?))) {
-        Some((s, m)) => s.success(m),
+    match solving {
+        Some(solving) => solving.success(value),
         None => value_type(db, program, value),
+    }
+}
+
+/// As `function_effects`, from the solution so far while a group is solved.
+pub(crate) fn effects_in<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    solving: Option<&Solving<'db>>,
+    function: ItemId<'db>,
+) -> EffectSet {
+    let Some(solving) = solving else {
+        return function_effects(db, program, function);
+    };
+    intrinsic_effects(db, program, function).unwrap_or_else(|| {
+        let member = solving.known(function);
+        member.map_or_else(EffectSet::all, |m| m.effects)
+    })
+}
+
+/// As `param_escapes`, from the solution so far while a group is solved.
+pub(crate) fn escapes_in<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    solving: Option<&Solving<'db>>,
+    function: ItemId<'db>,
+) -> Vec<EscapeLevel> {
+    let Some(solving) = solving else {
+        return param_escapes(db, program, function).clone();
+    };
+    intrinsic_escapes(db, program, function).unwrap_or_else(|| {
+        let member = solving.known(function);
+        member.map_or_else(
+            || vec![EscapeLevel::Escaping; signature(db, program, function).params.len()],
+            |m| m.escapes.clone(),
+        )
+    })
+}
+
+fn member_in<'a, 'db>(
+    db: &'db dyn Db,
+    program: Program,
+    solving: Option<&'a Solving<'db>>,
+    item: ItemId<'db>,
+) -> Option<&'a GroupMember<'db>> {
+    match solving {
+        Some(solving) => solving.known(item),
+        None => solved(db, program, item),
     }
 }
 
