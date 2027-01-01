@@ -2478,38 +2478,58 @@ Format:
 - Context: rulings 56 to 58; §5.6.3, §8.3.1, §9.5, §9.6, §11.3, §13.1, §13.4.
 - Decision:
   1. Ruling 56: a variable's old value ends by `Statement::End` at the
-     assignment. Only what the new value has in it, or what the call of
-     `v = f(v, …)` takes (§13.4), is handed on before, so that an update finds
-     it held once. A closure of a variable that is assigned again goes on the
-     heap if it captured something with a dispose handler: on the side stack it
-     would borrow that until the variable ends.
+     assignment, whatever way the new value took there. Only in `v = f(v, …)`,
+     with `v` itself as an argument, does the variable let go of it before the
+     call, so that an update finds it held once (§13.4). A closure of a variable
+     that is assigned again goes on the heap if it captured something with a
+     dispose handler: on the side stack it would borrow that until the variable
+     ends.
   2. Ruling 57: where a trap lands, the code first asks for the kind, which says
      what handler runs, and only then gives up what was left. The block's
      signal handlers end there too, each value being heard by those of its
      place, and are registered again for what the trap handler uses and for the
      handler itself (§11.3). What an earlier trap handler of the block uses stays
-     as well, since it covers the later one. A last call in a trap handler is an
+     as well, since it covers the later one. A trap that a handler passes on, or
+     that occurs in it, goes past its own landing and those of the handlers after
+     it to the next one before. A last call in a trap handler is an
      ordinary one while something waits for the handler to be done.
   3. Ruling 58: one function, `last_call` in `build/scope.rs`, ends the scopes
      before a call in tail position, whatever the call becomes: a tail call, one
      whose result is converted, a lifted one, one of `std`'s operations, an access
-     to a ref or an `ext`, a consume call without other arguments. A value is
-     passed if it goes into an argument by the code of the call, as it is, in a
-     record, a list, a map or a closure, or in a list that it was appended to. What
-     else the call's code uses is only read. For function values whose type does
-     not say, the code still asks at run time (`ENV_DISPOSES`), but only for those
-     that the call reads and does not pass.
-  4. A parameter that a function ends before its last call is owned, not
-     borrowed from the caller.
-  5. The closure of `use` and `update` on an `ext` is computed before the lock is
-     taken, as the argument it is: the scopes end between the two.
+     to a ref or an `ext` (`use`, `update`, `swap`, `empty`), a consume call
+     without other arguments. A value is passed if it is an argument as it is, or
+     goes into one in a record, a list, a map or a closure that the code of the
+     arguments makes. What else that code uses is only read. For function values
+     whose type does not say, the code still asks at run time (`ENV_DISPOSES`),
+     but only for those that the call reads and does not pass.
+  4. A parameter that a function ends before the last thing it does is owned,
+     not borrowed from the caller (`ended_early` in `borrow.rs`).
+  5. The arguments of an access to a ref or an `ext` are computed before the
+     read and before the lock is taken: the scopes end between the two.
   6. The optimizer keeps a record's release where it is, past code with effects,
      if a field of it may have a dispose handler to run. It went with the field's
      last use before, against §13.1.
-- Open, as so far: where a call only reads one value, whether the others that it
-  doesn't use go before it. They stay, and `last_call` alone decides it. Whether
-  `x?.f()` and a consume call with further arguments are calls in tail position:
-  both are ordinary calls, and the scope ends after them.
+- Open, for the maintainer, with what the code does until then and where:
+  - Where a last call only reads one value, whether the others that it doesn't
+    use go before it: they stay (`last_call`, where `only_read` gives none).
+  - Whether `v` in a last call `finish(xs.append(v))` is passed or only read:
+    only read, so an ordinary call, and the same in a circle of functions, whose
+    stack grows (`given_since`, which doesn't look into calls).
+  - Whether `x?.f()` is a call in tail position: no, the scope ends after it
+    (`eval` in `build/expr.rs`).
+  - Whether a consume call with further arguments is: no (`release` in
+    `build/cell.rs`).
+  - Whether the read of a lazy value is: no (`call_function` in `build/call.rs`).
+  - Whether a last call in the closure given to `use` or `update` of a ref or an
+    `ext` is: no in a closure written there for an `update`, or for the `use` of
+    an `ext`; yes in one written there for the `use` of a ref, and in the same
+    closure passed by name (`in_tail_position` and `is_access_closure`).
+  - Which signal handler hears the values of a variable that is declared before
+    an `on` and assigned after it, unchanged by this step: the one of that `on`
+    hears the old value at the assignment (`drop_replaced`), and the new one
+    after a trap, which the handler registered before its value was made
+    (`Outlive` in `liveness.rs`); at the normal end the one around it does, by
+    the place of the variable (`end_held`).
 - Replaces: points 3 and 5 of "Scopes hold what may have a dispose handler until
   their end".
 - Alternatives: 1: lengthening what a closure on the side stack borrows by

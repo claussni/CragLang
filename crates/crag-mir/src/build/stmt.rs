@@ -147,9 +147,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             }
             Stmt::Assign { binding, value } => {
                 let local = self.binding(*binding);
-                let start = self.code_start();
                 let op = self.expr(*value);
-                self.drop_replaced(local, &op, start);
+                self.drop_replaced(local, *binding, *value);
                 self.assign_to(local, op, self.ty(*value));
             }
             Stmt::For {

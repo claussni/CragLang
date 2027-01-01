@@ -300,7 +300,7 @@ enum Held<'db> {
 }
 
 /// An access function of a ref (Specification §9.3).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Access {
     /// `use()`: the current value.
     Get,

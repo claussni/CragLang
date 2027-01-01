@@ -167,13 +167,17 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         };
         // First the trap's kind, which says which handler runs, for the values of
         // the block that it doesn't use go before it does. One that none takes
-        // leaves them all to where it lands next. The block's earlier handlers
-        // cover this one.
-        let earlier = &handlers[..handlers.len() - 1];
+        // leaves them all to where it lands next. The block's handlers before the
+        // one that runs cover it, each with a landing of its own; itself and those
+        // after it don't, so a trap that it passes on or that occurs in it goes
+        // past their landings.
         self.each_trap(handler, |b, trap_ty, (handler, takes_ty)| {
             let around = b.trap_handler_holds;
-            let active = [earlier, &[handler]].concat();
-            b.keep_used(&active, before.clone(), &marks);
+            let at = handlers.iter().position(|&h| h == handler);
+            let active = &handlers[..=at.expect("one of the handlers")];
+            let covering = b.catches.len() + active.len() - handlers.len();
+            let passed = b.catches.split_off(covering);
+            b.keep_used(active, before.clone(), &marks);
             let value = b.trap_value(trap_ty);
             let value = b.coerce(value, trap_ty, takes_ty);
             let inside = b.scope.len();
@@ -188,6 +192,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             b.trap_handler_holds = around;
             b.end_scope(start, dest);
             b.join(dest, join);
+            b.catches.extend(passed);
         });
         self.switch_to(join);
     }

@@ -261,43 +261,66 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         if builtin == Builtin::Ext {
             return self.ext_access(expr, access, cell, ty, positional, tail);
         }
+        let result = self.ty(expr);
         match access {
-            Access::Get => self.ref_get(cell, ty),
+            Access::Get => {
+                self.last_call(tail, std::slice::from_ref(&cell), false, result, |b, _| {
+                    b.ref_get(cell.clone(), ty)
+                })
+            }
             Access::Use => {
-                let value = self.ref_get(cell.clone(), ty);
                 let f = self.expr(positional[1]);
                 let f_ty = self.ty(positional[1]);
                 let f = self.typed(f, f_ty);
                 let Some((_, result, _)) = f_ty.as_fn(db) else {
                     return self.trap(TrapKind::Error, Some(expr));
                 };
-                let given = [cell, f.clone(), value.clone()];
+                let given = [cell.clone(), f.clone()];
                 self.last_call(tail, &given, false, result, |b, _| {
-                    let callee = CallTarget::Value(f.clone());
-                    b.call_target(callee, vec![value.clone()], result, expr, None)
+                    let value = b.ref_get(cell.clone(), ty);
+                    b.call_target(
+                        CallTarget::Value(f.clone()),
+                        vec![value],
+                        result,
+                        expr,
+                        None,
+                    )
                 })
             }
-            Access::Swap => {
-                let new = self.expr(positional[1]);
-                let new = self.coerce(new, self.ty(positional[1]), ty);
-                let old = self.assign(ty, Rvalue::Intrinsic(Intrinsic::RefSwap, vec![cell, new]));
-                self.leave_on_conflict();
-                old
-            }
-            Access::Empty => {
-                let empty_item = prelude_item(db, self.program, "Empty");
-                let Some(empty) = ty.members(db).into_iter().find(
-                    |m| matches!(m.kind(db), TyKind::Named(item, _) if Some(*item) == empty_item),
-                ) else {
+            Access::Swap | Access::Empty => {
+                let Some(new) = self.swapped_in(access, ty, positional) else {
                     return self.trap(TrapKind::Error, Some(expr));
                 };
-                let new = self.coerce(Operand::Const(Constant::Tag(empty)), empty, ty);
-                let old = self.assign(ty, Rvalue::Intrinsic(Intrinsic::RefSwap, vec![cell, new]));
-                self.leave_on_conflict();
-                old
+                let given = [cell.clone(), new.clone()];
+                self.last_call(tail, &given, false, result, |b, _| {
+                    let swap = Rvalue::Intrinsic(Intrinsic::RefSwap, given.to_vec());
+                    let old = b.assign(ty, swap);
+                    b.leave_on_conflict();
+                    old
+                })
             }
             Access::Update => self.ref_update(expr, cell, ty, positional[1], tail),
         }
+    }
+
+    /// What a `swap` or an `empty` places in a cell of type `ty` (§9.3).
+    fn swapped_in(
+        &mut self,
+        access: Access,
+        ty: Ty<'db>,
+        positional: &[ExprId],
+    ) -> Option<Operand<'db>> {
+        let db = self.db;
+        if access == Access::Swap {
+            let new = self.expr(positional[1]);
+            return Some(self.coerce(new, self.ty(positional[1]), ty));
+        }
+        let empty_item = prelude_item(db, self.program, "Empty");
+        let empty = ty
+            .members(db)
+            .into_iter()
+            .find(|m| matches!(m.kind(db), TyKind::Named(item, _) if Some(*item) == empty_item))?;
+        Some(self.coerce(Operand::Const(Constant::Tag(empty)), empty, ty))
     }
 
     /// An `atomic` block (§9.5): its body runs between `TxBegin` and the
@@ -482,8 +505,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         )
     }
 
-    /// A call of an access function of an `ext`: its closure, an argument like
-    /// any other, is there before the task takes the lock.
+    /// A call of an access function of an `ext`: its arguments are there before
+    /// the task takes the lock.
     fn ext_access(
         &mut self,
         expr: ExprId,
@@ -493,32 +516,40 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         positional: &[ExprId],
         tail: Option<CodeStart>,
     ) -> Operand<'db> {
-        if !matches!(access, Access::Use | Access::Update) {
-            return self.ext_locked(expr, access, cell, ty, positional, None);
-        }
-        let f = self.expr(positional[1]);
-        let f_ty = self.ty(positional[1]);
-        let f = self.typed(f, f_ty);
-        let Some((_, result, _)) = f_ty.as_fn(self.db) else {
-            return self.trap(TrapKind::Error, Some(expr));
+        let arg = match access {
+            Access::Get => None,
+            Access::Use | Access::Update => {
+                let f = self.expr(positional[1]);
+                let f_ty = self.ty(positional[1]);
+                let f = self.typed(f, f_ty);
+                f_ty.as_fn(self.db).map(|(_, result, _)| (f, result))
+            }
+            Access::Swap | Access::Empty => {
+                let new = self.swapped_in(access, ty, positional);
+                new.map(|new| (new, ty))
+            }
         };
-        let given = [cell.clone(), f.clone()];
+        if arg.is_none() && access != Access::Get {
+            return self.trap(TrapKind::Error, Some(expr));
+        }
+        let given: Vec<_> = std::iter::once(cell.clone())
+            .chain(arg.iter().map(|(op, _)| op.clone()))
+            .collect();
         self.last_call(tail, &given, false, self.ty(expr), |b, _| {
-            let closure = Some((f.clone(), result));
-            b.ext_locked(expr, access, cell.clone(), ty, positional, closure)
+            b.ext_locked(expr, access, cell.clone(), ty, arg.clone())
         })
     }
 
-    /// An access to an `ext`: its closure, given with its result's type, runs
-    /// once, while the task holds the lock (§9.6).
+    /// An access to an `ext` with its argument, which is the new value and its
+    /// type, or a closure and its result's: that runs once, while the task holds
+    /// the lock (§9.6).
     fn ext_locked(
         &mut self,
         expr: ExprId,
         access: Access,
         cell: Operand<'db>,
         ty: Ty<'db>,
-        positional: &[ExprId],
-        closure: Option<(Operand<'db>, Ty<'db>)>,
+        arg: Option<(Operand<'db>, Ty<'db>)>,
     ) -> Operand<'db> {
         let (db, program) = (self.db, self.program);
         let unit = Ty::unit(db);
@@ -530,26 +561,12 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let result = match access {
             Access::Get => value(self),
             Access::Use => {
-                let (f, result) = closure.expect("a use with a closure");
+                let (f, result) = arg.expect("a use with a closure");
                 let v = value(self);
                 call(self, f, result, v)
             }
             Access::Swap | Access::Empty => {
-                let new = match access {
-                    Access::Swap => {
-                        let new = self.expr(positional[1]);
-                        self.coerce(new, self.ty(positional[1]), ty)
-                    }
-                    _ => {
-                        let empty_item = prelude_item(db, program, "Empty");
-                        let Some(empty) = ty.members(db).into_iter().find(|m| {
-                            matches!(m.kind(db), TyKind::Named(item, _) if Some(*item) == empty_item)
-                        }) else {
-                            return self.trap(TrapKind::Error, Some(expr));
-                        };
-                        self.coerce(Operand::Const(Constant::Tag(empty)), empty, ty)
-                    }
-                };
+                let (new, _) = arg.expect("the value to place");
                 let old = value(self);
                 self.assign(
                     unit,
@@ -558,7 +575,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 old
             }
             Access::Update => {
-                let (f, result_ty) = closure.expect("an update with a closure");
+                let (f, result_ty) = arg.expect("an update with a closure");
                 let out = self.temp(self.ty(expr));
                 let v = value(self);
                 let new = call(self, f, result_ty, v);
@@ -710,31 +727,23 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let Some((builtin, _)) = ty.as_builtin(db) else {
                 return self.trap(TrapKind::Error, Some(expr));
             };
-            let k = self.expr(k);
-            let status = self.assign(
-                self.int(),
-                Rvalue::Intrinsic(Intrinsic::RefApply { op, ty: builtin }, vec![cell, k]),
-            );
-            self.leave_on_conflict();
-            let fits = self.assign(
-                self.bool_ty,
-                Rvalue::Compare {
-                    op: CmpOp::Eq,
-                    ty: Builtin::Int,
-                    a: status,
-                    b: Operand::Const(Constant::Int(0)),
-                },
-            );
-            let (done, overflow) = (self.new_block(), self.new_block());
-            self.terminate(Terminator::Branch {
-                cond: fits,
-                then: done,
-                otherwise: overflow,
+            let given = [cell, self.expr(k)];
+            return self.last_call(tail, &given, false, self.ty(expr), |b, _| {
+                let apply = Intrinsic::RefApply { op, ty: builtin };
+                let status = b.assign(b.int(), Rvalue::Intrinsic(apply, given.to_vec()));
+                b.leave_on_conflict();
+                let fits = b.is_zero(status);
+                let (done, overflow) = (b.new_block(), b.new_block());
+                b.terminate(Terminator::Branch {
+                    cond: fits,
+                    then: done,
+                    otherwise: overflow,
+                });
+                b.switch_to(overflow);
+                b.trap(TrapKind::Overflow, Some(expr));
+                b.switch_to(done);
+                b.unit()
             });
-            self.switch_to(overflow);
-            self.trap(TrapKind::Overflow, Some(expr));
-            self.switch_to(done);
-            return self.unit();
         }
         let f = self.expr(closure);
         let f_ty = self.ty(closure);

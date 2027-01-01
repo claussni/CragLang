@@ -158,14 +158,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     }
 
     /// The locals whose values go into the operands, as they are or as a part,
-    /// by the code built since. That `goes_on` of an operation says whether its
-    /// result has what it consumes.
-    fn given_since(
-        &self,
-        start: CodeStart,
-        operands: &[Operand<'db>],
-        goes_on: impl Fn(Intrinsic<'db>) -> bool,
-    ) -> LocalSet {
+    /// by the code built since.
+    fn given_since(&self, start: CodeStart, operands: &[Operand<'db>]) -> LocalSet {
         let mut given = LocalSet::new();
         let mut pending: Vec<&Operand<'db>> = operands.iter().collect();
         while let Some(op) = pending.pop() {
@@ -204,10 +198,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                             pending.extend(cell.iter().filter(|cell| self.is_variable(cell)));
                         }
                     }
-                    Rvalue::Intrinsic(op, args) if goes_on(*op) => {
-                        let consumed = |(k, arg)| op.consumes(k).then_some(arg);
-                        pending.extend(args.iter().enumerate().filter_map(consumed));
-                    }
                     _ => {}
                 }
             }
@@ -224,34 +214,50 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         binding.is_some_and(|(b, _)| self.body.binding(b).kind == BindingKind::Var)
     }
 
-    /// Lets the old value of a variable go where `value` replaces it (§13.1),
-    /// whose code starts at `start`: not with its last use there, so what the
-    /// code does comes first. Only a value that is handed on goes with what has
-    /// it then, so that an update finds it held once: with the new value, or
-    /// with the call of `v = f(v, …)` (§13.4).
-    pub(super) fn drop_replaced(&mut self, var: Local, value: &Operand<'db>, start: CodeStart) {
+    /// Lets the old value of a variable go where the value of `new` replaces it
+    /// (§13.1): not with its last use in that code, so what the code does comes
+    /// first. Only in `v = f(v, …)` does the variable let go of its value before
+    /// the call, so that an update finds it held once (§13.4).
+    pub(super) fn drop_replaced(&mut self, var: Local, binding: BindingId, new: ExprId) {
         let decl = &self.locals[var.index()];
         if !decl.counted || !crag_types::may_dispose(self.db, self.program, decl.ty) {
             return;
         }
-        let has_it = |operands: &[Operand<'db>]| self.given_since(start, operands, |_| true);
-        let value = has_it(std::slice::from_ref(value));
-        let called = self.terminators_since(start).any(|t| match t {
-            Terminator::Call { args, dst, .. } | Terminator::CallValue { args, dst, .. } => {
-                value.contains(dst) && has_it(args).contains(&var)
-            }
-            _ => false,
-        });
-        if !value.contains(&var) && !called {
+        if !self.calls_with(new, binding) {
             self.push(Statement::End(var));
         }
     }
 
+    /// Whether an expression is a call that a binding is itself an argument of.
+    fn calls_with(&self, expr: ExprId, binding: BindingId) -> bool {
+        if self.is_optional(expr) || self.types.callee(expr).is_none() {
+            return false;
+        }
+        let is_it = |e: &ExprId| matches!(self.body.expr(*e), Expr::Name { local: Some(l), .. } if *l == binding);
+        let (receiver, args, fields) = match self.body.expr(expr) {
+            Expr::Call { args, fields, .. } | Expr::TypedCall { args, fields, .. } => {
+                (None, args.as_slice(), fields.as_deref())
+            }
+            Expr::MethodCall {
+                receiver,
+                args,
+                fields,
+                ..
+            } => (Some(receiver), args.as_slice(), fields.as_deref()),
+            Expr::Field { receiver, .. } => (Some(receiver), &[][..], None),
+            _ => return false,
+        };
+        let named = |f: &FieldArg<'db>| matches!(f, FieldArg::Field { value, .. } if is_it(value));
+        receiver.into_iter().chain(args).any(is_it) || fields.into_iter().flatten().any(named)
+    }
+
     /// Whether a call whose value the code gives ends its scopes before it
-    /// starts (§5.6.3): not in an `atomic` block, nor in the closure of an
-    /// update or an access to an `ext`, nor where a trap handler or a signal
-    /// handler of the code is active or something waits for a trap handler to be
-    /// done.
+    /// starts (§5.6.3): not in an `atomic` block, nor where a trap handler or a
+    /// signal handler of the code is active or something waits for a trap handler
+    /// to be done. Nor in a closure written as the one of an update or an access
+    /// (`is_access_closure`), where the specification doesn't say whether a call is
+    /// in tail position: that is open, and decided only here. One that is passed by
+    /// name ends its scopes first, as any closure.
     fn in_tail_position(&self) -> bool {
         let handler = |held: &Held<'db>| matches!(held, Held::Handler(_));
         self.atomic.is_empty()
@@ -277,7 +283,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// as that value stays until it returns, unless the function calls itself
     /// (`recursive`). Then all others that the scopes hold stay too. Whether those
     /// that the call doesn't use should go before it is open in the specification,
-    /// and decided only here, where `only_read` gives none.
+    /// and decided only here, where `only_read` gives none. So is whether a value
+    /// that an argument's own call takes, as `v` in `f(xs.append(v))`, is passed or
+    /// only read: `given_since` doesn't look into calls, so it counts as read.
     pub(super) fn last_call(
         &mut self,
         start: Option<CodeStart>,
@@ -329,9 +337,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// sure, or else the function values that may hold one, which say so
     /// themselves when the code runs.
     fn only_read(&self, start: CodeStart, given: &[Operand<'db>]) -> Option<Vec<Local>> {
-        // A list that grew has all that the one before had.
-        let grows = |op| matches!(op, Intrinsic::ListAppend);
-        let given = self.given_since(start, given, grows);
+        let given = self.given_since(start, given);
         let mut asked = Vec::new();
         for held in &self.scope {
             let Held::Binding(local) = held else {

@@ -667,10 +667,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let op = self.expr(*lazy);
             let ty = self.ty(*lazy);
             let lazy = Operand::Local(self.materialize(op, ty));
-            let given = [lazy.clone()];
-            return self.last_call(tail, &given, false, value, |b, _| {
-                b.lazy_value(expr, lazy.clone(), value)
-            });
+            // Whether this read is a call in tail position is open in the
+            // specification (§5.6.3): the scopes end after it.
+            return self.lazy_value(expr, lazy, value);
         }
         if let Some(access) = self.cell_access(instance)
             && let Some(ordered) = self.access_args(instance, positional, fields)
