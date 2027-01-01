@@ -1,6 +1,6 @@
 # Status: the type system rework
 
-State of 2026-12-28. Keep this file current: change it with every merged round
+State of 2027-01-01. Keep this file current: change it with every merged round
 and every ruling.
 
 ## Resume here
@@ -21,19 +21,20 @@ When the maintainer says "resume" or "continue", go on from here:
    asked. The maintainer merges.
 
 Decided by the maintainer already: finishing both fixes, then the move by its
-plan, and the rulings in `decisions.md` up to 58. Ask only what the
+plan, and the rulings in `decisions.md` up to 59. Ask only what the
 specification leaves open, one question at a time, with a short example and the
 recommended answer first. Report in plain words, without internal labels.
 
 ## Where things stand
 
-Branch `typesystem-rework` (until today `claude/hopeful-ptolemy-qfltdw`). Not
+Branch `typesystem-rework` (once `claude/hopeful-ptolemy-qfltdw`). Not
 merged to `main`, no pull request; the maintainer merges.
 
 | Work | Plan | State |
 | --- | --- | --- |
-| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58 are not built |
-| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) built and merged, not reviewed |
+| Names without a meaning in an `is` clause (ruling 59) | `plans/unknown-markers.md` | Done: approved by review and merged on 2027-01-01 |
+| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58 are built on branch `rulings-56-58` (`aefdeff`), not reviewed, not merged |
+| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; round eleven on branch `marker-round-11` (`fee7e00`) fixes them, not reviewed, not merged |
 | The move to the new type declarations | `plans/declarations.md` | Approved (ruling 49: no fallbacks). Not started; begins when both fixes have passed review |
 | Resource declarations, the rest | `plans/resource-declaration.md`, steps 3 to 10 | After the move |
 | `std.store` | `plans/std-store.md` | After that |
@@ -60,6 +61,20 @@ implementers on their own branches, not on the merge. After ruling 58 some
 cases of `dispose_order.rs` will be wrong too.
 
 ## Now, in this order
+
+Progress of 2027-01-01. The branches named here are local to the session that
+made them until they are merged.
+
+- Item 1 is built, item 2 is written (`tests-rulings-56-58`, part of
+  `rulings-56-58`). Ruling 58 makes four older tests wrong as well, three in
+  `transactions.rs` and one in `concurrency.rs`: test-author checks each
+  against §13.1 and §5.6.3.
+- Before that merge: seed 25 of `gen_dispose_order.py` gave a wrong order once
+  and the right one on every rerun; find out why. An accumulator in a tail
+  recursion got about 5 times slower at 1.2 million elements, still linear; the
+  implementer proposes to let the last call hand its value to the update.
+- Item 3: round ten was rejected. Round eleven replaces the solver
+  (`crag-types/src/solve.rs`); its review asks above all whether it always ends.
 
 Items 1 to 3 can run side by side.
 
@@ -154,6 +169,13 @@ added, until the move (`decisions.md`, 2026-12-26).
 Ask one at a time, with a short example and the recommended answer first.
 Today's behaviour stays until answered.
 
+*C imports*
+
+- May a parameter name of a C signature match a name in scope (§5.4)? May two
+  parameters of one signature have the same name? §16.3 makes `COut` names the
+  fields of a record. Both are accepted today. Asked on 2027-01-01;
+  recommended: yes, and no.
+
 *Transactions and signals*
 
 - `emit fail` of an inner block that commits while the outer one aborts:
@@ -173,12 +195,26 @@ Today's behaviour stays until answered.
 - A trap in the signal handler that hears a `TrapSignal`.
 - Unheard signals show opaque contents on stderr (§11.3, §3.9).
 
+- Which signal handler hears the old value of a variable declared before the
+  `on` and assigned after it, and an older value that goes after a trap while
+  the trap handler still uses one made under the handler?
+
 *Disposal*
+
+- A last call that is no recursion only reads one held value: do the other,
+  unused ones go before it or stay until it returns (§5.6.3 rule 1)? They stay
+  today.
+- Are `x?.f()`, a consume call with further arguments, and a last call inside an
+  update closure or `ext` access in tail position?
 
 - When do values go that no binding holds, and what `_` ignores; the order among
   parameters.
 
 *Types and forms*
+
+- Does a parameter's default count as a use when every call gives the argument
+  (E0473 today)?
+- `Mark.take()` without parentheses (E0303 today).
 
 - May an `is Pure` function build a type whose condition does I/O? The same for
   releasing a value whose handler has effects.
@@ -202,6 +238,17 @@ Today's behaviour stays until answered.
 
 ## Known gaps, each a task of its own
 
+- Plain `CPtr` (`void*`, §16.2): an import with it is accepted, but a call traps
+  with "reached code the compiler does not support yet". So type errors in C
+  signatures are not reported (`module_type_errors`); that exception goes with
+  this gap.
+- `CPtr[T].null` (§16.1) is refused (E0314).
+- A condition on a type declared without parentheses (`type Mark where 1 > 2`)
+  is ignored without a word. Belongs to the revision of `declarations.md`.
+- The `close` that §23.5.4 derives for a `Closable` type that holds a resource
+  is missing (E0668).
+- Seed 337 of `gen_shapes.py` traps with "reached code the compiler does not
+  support yet".
 - Ruling 51 (generic code never sees the fields of an `opaque` type), with the
   unbounded calls of §4.2 (`==`, `<`, `.hash()`, `.sort()`, `x.show()`).
 - A type's own bound in its `Dispose` handler or condition
@@ -231,6 +278,9 @@ Today's behaviour stays until answered.
   lines. Set name and address in the clone.
 - Implementers and test-authors each work in their own worktree. Merges mostly
   conflict only in `decisions.md`, where both sides are kept.
+- The link and build tests need `musl-gcc` (`apt-get install musl-tools`) and the
+  target `x86_64-unknown-linux-musl`.
+- Build with `CARGO_INCREMENTAL=0`: several worktrees fill the disk.
 - Reviewers may not run programs. They put complete programs in their report,
   and the session runs each in four modes: with and without `CRAG_OPT=1` and
   `CRAG_TORTURE=1`.
