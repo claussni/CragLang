@@ -393,7 +393,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
         // Named arguments, typed like positional ones when they name a
         // parameter; spreads and paths only build records.
-        let named: Vec<(Name<'db>, Arg<'db>)> = fields
+        let mut named: Vec<(Name<'db>, Arg<'db>)> = fields
             .unwrap_or_default()
             .iter()
             .filter_map(|f| match f {
@@ -408,6 +408,13 @@ impl<'a, 'db> Infer<'a, 'db> {
             self.with_type_args(id, &mut candidates, targs.len());
         }
         self.hold(id, &mut candidates);
+        self.type_named(
+            &candidates,
+            &positional,
+            &mut named,
+            builds_record,
+            targs.as_deref(),
+        );
         let mut selection = self.select(
             &candidates,
             &positional,
@@ -497,8 +504,9 @@ impl<'a, 'db> Infer<'a, 'db> {
             // A lone candidate is checked, to say what is wrong.
             _ if candidates.len() == 1 => Some(0),
             Selection::NoneViable => {
-                let args = positional
-                    .iter()
+                let given = named.iter().filter(|(_, a)| a.ty().is_some());
+                let given = positional.iter().chain(given.map(|(_, a)| a));
+                let args = given
                     .map(|&a| match a {
                         Arg::Typed(_, t) | Arg::Receiver(_, t) => t,
                         Arg::Pending(e) => self.synth(e),
@@ -520,7 +528,8 @@ impl<'a, 'db> Infer<'a, 'db> {
             }
             Selection::Several(several) => {
                 // An argument that failed to type fits every candidate.
-                if !self.untyped(&positional) {
+                let hidden = |(_, arg): &(_, Arg<'db>)| self.untyped(&[*arg]);
+                if !self.untyped(&positional) && !named.iter().any(hidden) {
                     let kind = ErrorKind::Ambiguous {
                         name,
                         candidates: several.iter().map(|&i| candidates[i].function).collect(),
@@ -591,6 +600,55 @@ impl<'a, 'db> Infer<'a, 'db> {
         result
     }
 
+    /// Types the named arguments that do not take their type from the context
+    /// where several candidates could take them, as positional ones are: then
+    /// their types say which one is meant (§5.6.1, §6.6).
+    fn type_named(
+        &mut self,
+        candidates: &[Candidate<'db>],
+        positional: &[Arg<'db>],
+        named: &mut [(Name<'db>, Arg<'db>)],
+        builds_record: bool,
+        targs: Option<&[Ty<'db>]>,
+    ) {
+        if candidates.len() < 2
+            || !named
+                .iter()
+                .any(|(_, arg)| matches!(arg, Arg::Pending(e) if !self.is_pending(*e)))
+        {
+            return;
+        }
+        let provisional = self.provisional(candidates, positional, named, builds_record, targs);
+        let viable = self.viable(
+            candidates,
+            &provisional,
+            positional,
+            named,
+            builds_record,
+            targs,
+        );
+        if viable.len() < 2 {
+            return;
+        }
+        for (_, arg) in named {
+            if let Arg::Pending(e) = *arg
+                && !self.is_pending(e)
+            {
+                *arg = Arg::Typed(e, self.synth(e));
+            }
+        }
+    }
+
+    /// Lets the values of a record that were typed as named arguments keep
+    /// their types.
+    pub(super) fn keep_typed(&mut self, named: &[(Name<'db>, Arg<'db>)]) {
+        for (_, arg) in named {
+            if let Arg::Typed(e, ty) = *arg {
+                self.typed.insert(e, ty);
+            }
+        }
+    }
+
     /// Types the arguments of a call that failed to resolve.
     pub(super) fn unresolved(&mut self, positional: &[Arg<'db>], fields: Option<&[FieldArg<'db>]>) {
         for &arg in positional {
@@ -653,7 +711,7 @@ impl<'a, 'db> Infer<'a, 'db> {
                         false => named.get(g - positional.len()).map(|(_, a)| a),
                     });
                     matches!(arg, Some(Arg::Pending(e))
-                        if matches!(self.body.expr(*e), Expr::Closure { .. } | Expr::Name { .. }))
+                        if self.is_pending(*e) && matches!(self.body.expr(*e), Expr::Closure { .. } | Expr::Name { .. }))
                 };
                 let (early, late): (Vec<_>, Vec<_>) = given
                     .iter()
@@ -664,8 +722,11 @@ impl<'a, 'db> Infer<'a, 'db> {
             }
             _ => Vec::new(),
         });
+        // Whether an error that is reported already hides the type of an
+        // argument. That of a closure may just have a part not known yet.
+        let typed = |(_, arg): &(_, Arg<'db>)| self.untyped(&[*arg]);
+        let mut hidden = self.untyped(&positional) || named.iter().any(typed);
         if let Some(Plan::Params(_)) = &plan {
-            let untyped = self.untyped(&positional);
             for (i, g) in order {
                 let Some(g) = g else { continue };
                 let param = candidate.params[i].ty;
@@ -678,18 +739,30 @@ impl<'a, 'db> Infer<'a, 'db> {
                 } else {
                     &mut named[g - positional.len()].1
                 };
-                let Arg::Pending(e) = *arg else { continue };
-                let partial = self.at_args(candidate, &args)[i].ty;
-                let ty = match self.body.expr(e) {
-                    // What gives the function its parameters has no type, so
-                    // nothing says which one is meant.
-                    Expr::Name { .. } if untyped && takes_error(db, partial) => {
-                        self.unchecked(e);
-                        self.err_ty()
+                let e = match *arg {
+                    Arg::Pending(e) => e,
+                    Arg::Typed(_, ty) => {
+                        bind(db, program, function, param, ty, &mut args);
+                        continue;
                     }
-                    Expr::Closure { .. } | Expr::Name { .. } => self.infer(e, Some(partial)),
-                    _ => self.synth(e),
+                    Arg::Receiver(..) => continue,
                 };
+                let errors = self.lower.errors.len();
+                let partial = self.at_args(candidate, &args)[i].ty;
+                let late = self.is_pending(e)
+                    && matches!(self.body.expr(e), Expr::Closure { .. } | Expr::Name { .. });
+                let ty = match late {
+                    // Of a parameter that only this argument says, nothing is
+                    // hidden.
+                    true => {
+                        self.open = !hidden && matches!(self.body.expr(e), Expr::Name { .. });
+                        let ty = self.infer(e, Some(partial));
+                        self.open = false;
+                        ty
+                    }
+                    false => self.synth(e),
+                };
+                hidden |= ty.has_error(db) && (!late || self.lower.errors.len() > errors);
                 bind(db, program, function, param, ty, &mut args);
                 *arg = Arg::Typed(e, ty);
             }
@@ -698,11 +771,11 @@ impl<'a, 'db> Infer<'a, 'db> {
         let mut uninferred = false;
         for (i, arg) in args.iter_mut().enumerate() {
             if arg.is_none() {
-                let name = names.get(i).copied().unwrap_or(name);
-                self.error(
-                    Site::Expr(id),
-                    ErrorKind::UninferredTypeArg { function, name },
-                );
+                if !hidden {
+                    let name = names.get(i).copied().unwrap_or(name);
+                    let kind = ErrorKind::UninferredTypeArg { function, name };
+                    self.error(Site::Expr(id), kind);
+                }
                 uninferred = true;
                 *arg = Some(self.err_ty());
             }
@@ -897,10 +970,12 @@ impl<'a, 'db> Infer<'a, 'db> {
                     self.check_arg(arg, param.ty);
                 }
                 let record = params[positional.len()].ty;
+                self.keep_typed(named);
                 self.build_record(id, record, fields);
             }
             None => {
                 // Only a lone candidate gets here; say what is wrong.
+                self.keep_typed(named);
                 let mut seen = vec![false; params.len()];
                 for (i, &arg) in positional.iter().enumerate() {
                     match params.get(i) {

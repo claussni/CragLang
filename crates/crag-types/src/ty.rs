@@ -293,7 +293,10 @@ impl<'db> Ty<'db> {
 
     /// Whether this is the type of what failed to type, or has it inside.
     pub(crate) fn has_error(self, db: &'db dyn Db) -> bool {
-        self.is_error(db) || self.parts(db).into_iter().any(|part| part.has_error(db))
+        match self.parts(db).is_empty() {
+            true => self.is_error(db),
+            false => error_inside(db, self),
+        }
     }
 
     /// The order members of a union are kept in.
@@ -357,4 +360,11 @@ impl<'db> Ty<'db> {
             TyKind::Param(_, _, name) => name.text(db).clone(),
         }
     }
+}
+
+/// Whether a part of `ty` has the error type in it, kept: types share their
+/// parts, so there may be any number of paths to one.
+#[crag_db::tracked(returns(copy))]
+fn error_inside<'db>(db: &'db dyn Db, ty: Ty<'db>) -> bool {
+    ty.parts(db).into_iter().any(|part| part.has_error(db))
 }

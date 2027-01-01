@@ -53,10 +53,10 @@ use crag_hir::{BindingKind, ExprId, ItemId, ItemKind, Program, hir_body};
 use crate::def::signature;
 use crate::effect::EffectSet;
 use crate::escape::EscapeLevel;
-use crate::generic::slots;
+use crate::generic::{bounds, slots};
 use crate::group::{
     GroupMember, Stage, body_owner, circle, component, error_members, is_inferred, own_solution,
-    success_members,
+    reaches, success_members,
 };
 use crate::infer::{Part, infer_in_group};
 use crate::relate::join;
@@ -127,11 +127,6 @@ impl<'db> Solving<'db> {
     pub(crate) fn waits_for(&self, item: ItemId<'db>) -> bool {
         let at = self.index.get(&item);
         at.is_some_and(|&i| !self.done[i] && self.members[i].success.is_none())
-    }
-
-    /// Whether the body asked for a type that is not known yet.
-    pub(crate) fn met_unknown(&self) -> bool {
-        self.unknown.get()
     }
 
     /// The functions that `call` is held to, if its body is: none where no
@@ -219,6 +214,8 @@ struct Rounds<'db> {
     /// What the bodies have used since the rounds last began: a member, the
     /// place in its body and the function.
     used: HashSet<(usize, Option<ExprId>, ItemId<'db>)>,
+    /// How deep the types of the functions that the bodies may mean are.
+    asked_depth: Option<usize>,
 }
 
 impl<'db> Rounds<'db> {
@@ -405,6 +402,7 @@ impl<'db> Solver<'db> {
             unsettled: vec![false; members.len()],
             deepest: vec![(0, 0); members.len()],
             used: HashSet::new(),
+            asked_depth: None,
         };
         // The choices the rounds began again with, and whether the effects did
         // too since.
@@ -491,6 +489,7 @@ impl<'db> Solver<'db> {
         if rounds.used.len() > before {
             rounds.deepest.iter_mut().for_each(|(_, times)| *times = 0);
         }
+        let mut allowed = None;
         let mut changed = Vec::new();
         for k in 0..rounds.members.len() {
             let i = rounds.members[k];
@@ -503,7 +502,12 @@ impl<'db> Solver<'db> {
                 levels.for_each(|(level, old)| *level = (*old).max(*level));
                 rounds.unsettled[k] |= old.success != new.success && new.success.is_some();
             }
-            if !rounds.unsettled[k] && self.grows(rounds, k, &new) {
+            let times = match rounds.unsettled[k] {
+                true => 0,
+                false => self.deepens(rounds, k, &new),
+            };
+            // The least that is allowed is two.
+            if times > 2 && times > *allowed.get_or_insert_with(|| self.allowed(rounds)) {
                 rounds.unsettled[k] = true;
                 rounds.seen.clear();
             }
@@ -523,25 +527,37 @@ impl<'db> Solver<'db> {
         changed
     }
 
-    /// Whether the types of a member get deeper without end: more often than
-    /// the types written in the bodies can tell apart and the expressions
-    /// there can add to, and with no function used that was not before.
-    fn grows(&mut self, rounds: &mut Rounds<'db>, k: usize, member: &GroupMember<'db>) -> bool {
+    /// How often the types of a member got deeper, if this is such a time, and
+    /// zero if not. What a function gives that was not used before counts anew.
+    fn deepens(&mut self, rounds: &mut Rounds<'db>, k: usize, member: &GroupMember<'db>) -> usize {
         let success = member.success.map_or(0, |ty| self.depth(ty));
         let depth = success.max(self.depth(member.errors));
         let (deepest, times) = &mut rounds.deepest[k];
         if depth <= *deepest {
-            return false;
+            return 0;
         }
         *deepest = depth;
         *times += 1;
-        let times = *times;
-        let types = rounds.found.iter().flat_map(|f| &f.inferred.types);
-        let written = types.flatten().map(|&ty| self.depth(ty)).max();
-        let written = written.unwrap_or(0);
-        if times <= 2 * written + 2 {
-            return false;
-        }
+        *times
+    }
+
+    /// How often the types of a member may get deeper before they are taken for
+    /// ones without end.
+    ///
+    /// A written type without an open place (a type parameter, a parent such as
+    /// `Error`, or the `..` of a record) takes only types that are no deeper than
+    /// itself. Once they are deeper than each that the bodies write, or the
+    /// functions these may mean, each expression can add to them once: if one
+    /// does so again, nothing is left that would stop it.
+    ///
+    /// That does not hold where functions tell the outermost parts of a deep type
+    /// apart, as `f[T](x: E[F[T]])` or `f(x: E[F[Error]])` do, and the order of
+    /// those parts ends the growth, or where functions take parts off again. A
+    /// program that settles so only after more steps than this is refused.
+    fn allowed(&mut self, rounds: &mut Rounds<'db>) -> usize {
+        let in_bodies = rounds.found.iter().flat_map(|f| &f.inferred.types);
+        let in_bodies = in_bodies.flatten().map(|&ty| self.depth(ty)).max();
+        let written = in_bodies.unwrap_or(0).max(self.asked_depth(rounds));
         let mut adding = 0;
         for (&i, found) in rounds.members.iter().zip(&rounds.found) {
             let owner = body_owner(self.solving.db, self.start[i].function);
@@ -556,7 +572,36 @@ impl<'db> Solver<'db> {
                 adding += usize::from(parts.map(|ty| self.depth(ty)).max() < Some(depth));
             }
         }
-        times > 2 * written + 2 + adding
+        2 * written + 2 + adding
+    }
+
+    /// How deep the types are that the functions which the bodies may mean ask
+    /// for: those of their parameters, results and bounds.
+    fn asked_depth(&mut self, rounds: &mut Rounds<'db>) -> usize {
+        if let Some(depth) = rounds.asked_depth {
+            return depth;
+        }
+        let (db, program) = (self.solving.db, self.solving.program);
+        let members = rounds.members.iter().map(|&i| self.start[i].function);
+        let reached = members.flat_map(|member| reaches(db, program, member));
+        let functions: HashSet<ItemId<'db>> = reached
+            .copied()
+            .filter(|item| *item.kind(db) == ItemKind::Function)
+            .collect();
+        let mut depth = 0;
+        for function in functions {
+            let signature = signature(db, program, function);
+            let bounds = bounds(db, program, function);
+            let params = signature.params.iter().map(|p| p.ty);
+            let forms = bounds.forms.iter().chain(bounds.any_of.iter().flatten());
+            let types = params
+                .chain(signature.result)
+                .chain(bounds.types.iter().map(|(_, ty)| *ty))
+                .chain(forms.flat_map(|form| form.args.iter().copied()));
+            depth = types.fold(depth, |depth, ty| depth.max(self.depth(ty)));
+        }
+        rounds.asked_depth = Some(depth);
+        depth
     }
 
     /// How deep types are nested in `ty`.

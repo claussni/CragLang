@@ -404,7 +404,10 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
         let kind = match is_unresolved(self.db, self.program, function) {
             true => unresolved().kind,
-            false => ErrorKind::RecursiveSuccess { function },
+            false => ErrorKind::RecursiveSuccess {
+                function,
+                stated: signature(self.db, self.program, function).result.is_some(),
+            },
         };
         self.error(Site::Expr(id), kind);
     }
@@ -432,16 +435,25 @@ impl<'a, 'db> Infer<'a, 'db> {
     ) -> Ty<'db> {
         let db = self.db;
         let program = self.program;
+        let open = std::mem::take(&mut self.open);
         let mut candidates = self.candidates(functions);
         if let Some(targs) = &targs {
             self.with_type_args(id, &mut candidates, targs.len());
         }
         self.hold(id, &mut candidates);
-        // A parameter whose type is not known yet fits every candidate.
-        if candidates.len() > 1
-            && self.solving.is_some_and(Solving::met_unknown)
-            && expected.is_some_and(|ty| takes_error(db, ty))
-        {
+        let takes = candidates.iter().filter(|c| {
+            let params = c.params.iter().map(|p| p.ty).collect();
+            let kind = TyKind::Fn {
+                params,
+                result: self.err_ty(),
+                pure: false,
+            };
+            c.kind != CandidateKind::Plain
+                || expected.is_none_or(|e| self.fits(Ty::new(db, kind), e))
+        });
+        let members = expected.into_iter().flat_map(|e| e.members(db));
+        let params = members.filter_map(|m| m.as_fn(db)).flat_map(|(p, ..)| p);
+        if !open && self.hidden(takes.count(), params.copied()) {
             return self.err_ty();
         }
         // Each candidate's type by its signature, if its type arguments are

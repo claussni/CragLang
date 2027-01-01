@@ -2474,18 +2474,21 @@ Format:
 - By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 of the live
   specification, revision 1247)
 
-## 2027-01-01: What is not known decides nothing, and a group ends without a limit on its rounds (resource-declaration, steps 2 and 2a, round 11)
-- Context: §3.2, §3.10.1, §3.13.1, §3.13.2, §3.14, §5.5, §5.6.1, §11.5; Plan
-  §11.5.2, §11.5.7; tenth review of steps 2 and 2a of the plan
-  `resource-declaration`. What a round concluded from an argument whose type was
-  unknown stayed, since the members of a circle read it back from each other.
+## 2027-01-01: What is not known decides nothing, and a group ends without a limit on its rounds (resource-declaration, steps 2 and 2a, rounds 11 and 12)
+- Context: §3.2, §3.10.1, §3.13.1, §3.13.2, §3.14, §5.5, §5.6.1, §6.6, §11.5;
+  Plan §11.5.2, §11.5.7; ruling 25; tenth and eleventh review of steps 2 and 2a
+  of the plan `resource-declaration`. What a round concluded from an argument
+  whose type was unknown stayed, since the members of a circle read it back from each other.
 - Decision:
   1. An argument without a type, as one is not known yet or failed to type, says
      nothing of which function a call means. While several may take it, none is
-     chosen, and only written results are compared. So the call is no use of any
-     of them (E0472), in the last round too. The same holds for an overloaded
-     function used as a value, and where a result that is compared is still to
-     be found.
+     chosen and no result is compared, written or not. So the call is no use of
+     any of them (E0472), in the last round too. The same holds for an overloaded
+     function used as a value. Both choices ask one function first,
+     `Infer::hidden`. Where a result that is compared is still to be found, none
+     is chosen yet either. A type parameter that stays open beside such an
+     argument is no error of its own (E0311). Named arguments are typed before the
+     choice when several functions may take them, as positional ones always are.
   2. The success type of a member is known once nothing in it waits for another,
      not once its body asks for nothing unknown: `if c { let m = step(n) }; "ab"`
      is a `Str` whatever `step` gives.
@@ -2502,18 +2505,31 @@ Format:
      which needs a choice that contradicts itself, what is found is kept from
      there on, and a type that still changes depends on itself (as before). At
      the third, a member's type is taken for one without end when it has grown
-     deeper more often than the types written in the component can tell apart and
-     its expressions can add to, without any function being used that was not
-     before.
+     deeper more often than twice the depth of the types written there, and once
+     for each expression that adds to them, without any function being used that
+     was not before. The types written are those in the bodies of the component and
+     those that the functions they may mean (`reaches`) state for parameters,
+     results and bounds.
+     A written type without an open place (a type parameter, a parent such as
+     `Error`, or the `..` of a record) takes only types that are no deeper than
+     itself. So once the types are deeper than all of these, such a type stops
+     nothing any more, and an expression that adds to them a second time does so
+     without end. Where only such types end the growth, no program that settles is
+     refused. One can still be refused where overloads tell the outermost parts of a
+     deep type apart, as `f[T](x: E[F[T]])` or `f(x: E[F[Error]])` do, and the order of those parts ends
+     the growth after more steps than this; or where functions take parts off again
+     in between. Such overloads can compute, so no bound is right for all of them.
   6. The name of a record type without fields builds a value, for E0473 as for
      `Name()`. Nothing changes for a tag declared without `()`.
+  7. For a function that states its success type, E0471 says that its errors nest
+     without end.
 - Structure: `solve.rs` has the solver, `group.rs` the graph and the queries.
 - Corrects: in the entry "How recursive groups, effects and the uses of forms are
   solved" (round 8) the last sentence of point 2, "What does not settle by itself
   after a number of rounds only grows from then on".
-- Open: two types that each hold the other's errors without end
-  (`return E(v: x)` and `return F(v: x)` around one circle of many functions)
-  double with every step, so such a program, which is refused, still takes long.
+- Cost: types share their parts, so `subtype` and `Ty::has_error` keep what they
+  found for a part. A circle of functions that each nest the errors of the next
+  without end takes as many rounds as it has functions.
 - Alternatives: 1: keeping the choice of the first round and taking back what it
   added (rejected: another member has it already); 4: a count of rounds before
   starting again (rejected: it depends on the size of the group); 5: a larger

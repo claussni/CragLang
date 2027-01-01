@@ -358,9 +358,11 @@ pub enum ErrorKind<'db> {
     /// An alias that refers to itself (§3.5).
     AliasCycle,
     /// A function whose success type depends on itself and is not written
-    /// (§3.13.1).
+    /// (§3.13.1), or, if it is `stated`, whose errors nest in each other
+    /// without end (§3.13.2).
     RecursiveSuccess {
         function: ItemId<'db>,
+        stated: bool,
     },
     /// A recursive group with members that state no success type, at the
     /// call that links them (§3.13.1).
@@ -997,7 +999,14 @@ impl<'db> ErrorKind<'db> {
                 container.display(db)
             ),
             ErrorKind::AliasCycle => "the alias refers to itself".into(),
-            ErrorKind::RecursiveSuccess { function } => format!(
+            ErrorKind::RecursiveSuccess {
+                function,
+                stated: true,
+            } => format!(
+                "the errors of `{}` nest in each other without end, so no type holds them",
+                item(function)
+            ),
+            ErrorKind::RecursiveSuccess { function, .. } => format!(
                 "`{}` is recursive, so it must state its success type",
                 item(function)
             ),

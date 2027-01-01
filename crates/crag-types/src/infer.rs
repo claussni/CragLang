@@ -213,6 +213,7 @@ fn infer_body<'db>(
         typed: HashMap::new(),
         frames: Vec::new(),
         negative: false,
+        open: false,
         bool_ty: prelude_type(db, program, "Bool"),
         empty: prelude_item(db, program, "Empty").map(|e| type_identity(db, program, e)),
         range: prelude_item(db, program, "Range").map(|e| type_identity(db, program, e)),
@@ -351,12 +352,6 @@ fn infer_body<'db>(
     (result, uses)
 }
 
-/// Whether `ty` is a function type with a parameter whose type is not known.
-fn takes_error<'db>(db: &'db dyn Db, ty: Ty<'db>) -> bool {
-    let params = ty.as_fn(db).map_or(&[][..], |(params, ..)| params);
-    params.iter().any(|p| p.has_error(db))
-}
-
 /// The generic functions that a callee calls.
 fn instances<'a, 'db>(callee: &'a Callee<'db>) -> Vec<&'a Instance<'db>> {
     match callee {
@@ -425,6 +420,10 @@ struct Infer<'a, 'db> {
     /// Whether the literal being checked is the operand of `negate`, so
     /// `-128` fits an `Int8`.
     negative: bool,
+    /// Whether the overloaded name being checked may itself say what the
+    /// parameters of its type are: those of a generic call that no argument
+    /// before it says.
+    open: bool,
     bool_ty: Ty<'db>,
     empty: Option<ItemId<'db>>,
     /// The prelude's `Range` and `RangeFrom` (§7.4).
@@ -468,6 +467,16 @@ enum Arg<'db> {
     Pending(ExprId),
     /// The receiver of a method call, typed before the call.
     Receiver(ExprId, Ty<'db>),
+}
+
+impl<'db> Arg<'db> {
+    /// The type of an argument that has one before its parameter is known.
+    fn ty(self) -> Option<Ty<'db>> {
+        match self {
+            Arg::Typed(_, ty) | Arg::Receiver(_, ty) => Some(ty),
+            Arg::Pending(_) => None,
+        }
+    }
 }
 
 /// A function a call may resolve to, with its parameters as the call

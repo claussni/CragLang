@@ -64,10 +64,11 @@ impl<'a, 'db> Infer<'a, 'db> {
                     (Some(_), None) => functions.find(|&f| self.success_of(f).is_none()),
                     _ => None,
                 };
-                let open = matches!(kind, ErrorKind::Ambiguous { .. }) && self.untyped(positional);
                 match waits {
                     Some(function) => self.missing_success(id, function),
-                    None if open => {}
+                    // Which one is meant is hidden by another error.
+                    None if matches!(kind, ErrorKind::Ambiguous { .. })
+                        && self.untyped(positional) => {}
                     None => self.error(Site::Expr(id), kind),
                 }
                 self.unresolved(positional, fields);
@@ -159,6 +160,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
         self.negative = negative;
         if let (Some(record), Some(fields)) = (record, fields) {
+            self.keep_typed(named);
             self.build_record(id, record, fields);
         }
         let result = self.join_all(arms.iter().map(|a| a.result).collect());
@@ -431,40 +433,33 @@ impl<'a, 'db> Infer<'a, 'db> {
         success: Option<Ty<'db>>,
     ) -> Selection {
         let db = self.db;
-        // What each candidate's parameters are with the type arguments
-        // the typed arguments give; those still unknown fit anything.
-        let provisional: Vec<Vec<SigParam<'db>>> = candidates
-            .iter()
-            .map(|c| {
-                let plan = self.plan(&c.params, positional, named, builds_record);
-                let args = self.provisional_args(c, plan.as_ref(), targs, positional);
-                self.at_args(c, &args)
-            })
-            .collect();
-        let mut viable: Vec<usize> = (0..candidates.len())
-            .filter(|&i| {
-                let params = &provisional[i];
-                self.plan(params, positional, named, builds_record)
-                    .is_some_and(|p| self.plan_fits(params, &p, positional, named))
-                    && self.bounds_hold(&candidates[i], positional, named, builds_record, targs)
-            })
-            .collect();
-        // An argument that failed to type, or whose type is not known yet,
-        // fits every candidate and says nothing of which one is meant. So the
-        // results that are not written are not asked for, which would make
-        // this body depend on them, and no candidate is the most specific.
-        let untyped = viable.len() > 1 && self.untyped(positional);
-        if !untyped
-            && (success.is_some() || viable.len() > 1 && expected.is_some())
+        let provisional = self.provisional(candidates, positional, named, builds_record, targs);
+        let mut viable = self.viable(
+            candidates,
+            &provisional,
+            positional,
+            named,
+            builds_record,
+            targs,
+        );
+        let named_args = named.iter().map(|(_, arg)| arg);
+        if self.hidden(
+            viable.len(),
+            positional
+                .iter()
+                .chain(named_args)
+                .copied()
+                .filter_map(Arg::ty),
+        ) {
+            return Selection::Several(viable);
+        }
+        if (success.is_some() || viable.len() > 1 && expected.is_some())
             && self.waits(viable.iter().map(|&i| &candidates[i]))
         {
             return Selection::Several(viable);
         }
         let gives = |i: usize, fits: &dyn Fn(Ty<'db>) -> bool| {
             let c = &candidates[i];
-            if untyped && !self.states(c) {
-                return true;
-            }
             let args = self.provisional_args(c, None, targs, positional);
             self.candidate_success(c, &args).is_some_and(fits)
         };
@@ -482,9 +477,6 @@ impl<'a, 'db> Infer<'a, 'db> {
             if !fitting.is_empty() {
                 viable = fitting;
             }
-        }
-        if untyped && viable.len() > 1 {
-            return Selection::Several(viable);
         }
         // The most specific of the candidates (§5.6.1); of those left,
         // the ones the literals fit with their default types.
@@ -536,20 +528,58 @@ impl<'a, 'db> Infer<'a, 'db> {
         }
     }
 
-    /// Whether an argument has no type, or one with a part that has none.
-    pub(super) fn untyped(&self, args: &[Arg<'db>]) -> bool {
-        args.iter().any(|a| match a {
-            Arg::Typed(_, t) | Arg::Receiver(_, t) => t.has_error(self.db),
-            Arg::Pending(_) => false,
-        })
+    /// What each candidate's parameters are with the type arguments the typed
+    /// arguments give; those still unknown fit anything.
+    pub(super) fn provisional(
+        &self,
+        candidates: &[Candidate<'db>],
+        positional: &[Arg<'db>],
+        named: &[(Name<'db>, Arg<'db>)],
+        builds_record: bool,
+        targs: Option<&[Ty<'db>]>,
+    ) -> Vec<Vec<SigParam<'db>>> {
+        let params = candidates.iter().map(|c| {
+            let plan = self.plan(&c.params, positional, named, builds_record);
+            let args = self.provisional_args(c, plan.as_ref(), targs, positional);
+            self.at_args(c, &args)
+        });
+        params.collect()
     }
 
-    /// Whether the success type of a candidate is written.
-    fn states(&self, candidate: &Candidate<'db>) -> bool {
-        matches!(candidate.kind, CandidateKind::Slot(_))
-            || signature(self.db, self.program, candidate.function)
-                .result
-                .is_some()
+    /// The candidates whose parameters, given as `provisional`, take the
+    /// arguments.
+    pub(super) fn viable(
+        &self,
+        candidates: &[Candidate<'db>],
+        provisional: &[Vec<SigParam<'db>>],
+        positional: &[Arg<'db>],
+        named: &[(Name<'db>, Arg<'db>)],
+        builds_record: bool,
+        targs: Option<&[Ty<'db>]>,
+    ) -> Vec<usize> {
+        let takes = |&i: &usize| {
+            let params = &provisional[i];
+            self.plan(params, positional, named, builds_record)
+                .is_some_and(|p| self.plan_fits(params, &p, positional, named))
+                && self.bounds_hold(&candidates[i], positional, named, builds_record, targs)
+        };
+        (0..candidates.len()).filter(takes).collect()
+    }
+
+    /// Whether the types that choose among `several` functions hide which one
+    /// is meant: one of them failed to type, or is not known yet, so it fits
+    /// every parameter. Then none is chosen and none is used: no result is
+    /// compared, written or not, which would make the body depend on it
+    /// (§3.13.1), and the error is the one that hides the type. Every choice
+    /// among overloads asks here first.
+    pub(super) fn hidden(&self, several: usize, mut types: impl Iterator<Item = Ty<'db>>) -> bool {
+        several > 1 && types.any(|ty| ty.has_error(self.db))
+    }
+
+    /// Whether an argument has no type, or one with a part that has none.
+    pub(super) fn untyped(&self, args: &[Arg<'db>]) -> bool {
+        let mut types = args.iter().copied().filter_map(Arg::ty);
+        types.any(|ty| ty.has_error(self.db))
     }
 
     /// Whether the success type of a candidate may still be found while the
