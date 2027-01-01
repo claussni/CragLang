@@ -70,10 +70,11 @@ use crate::generic::{
     Filling, FitError, FormBound, MarkerBound, bind, bounds, bounds_follow, form_def, mentions,
     mentions_any, slots, type_param_names,
 };
-use crate::group::{Solving, stated_in};
+use crate::group::stated_in;
 use crate::handler::{declaring, is_dispose_handler};
 use crate::relate::{is_subtype, parent, subst, widened_resource};
 use crate::result::{Callee, ErrorKind, Escape, Exit, Site, TypeError};
+use crate::solve::Solving;
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// Whether a form is a resource form: one of its functions is marked

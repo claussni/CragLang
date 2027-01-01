@@ -2473,3 +2473,49 @@ Format:
 - Alternatives: the whole recursive group.
 - By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 of the live
   specification, revision 1247)
+
+## 2027-01-01: What is not known decides nothing, and a group ends without a limit on its rounds (resource-declaration, steps 2 and 2a, round 11)
+- Context: §3.2, §3.10.1, §3.13.1, §3.13.2, §3.14, §5.5, §5.6.1, §11.5; Plan
+  §11.5.2, §11.5.7; tenth review of steps 2 and 2a of the plan
+  `resource-declaration`. What a round concluded from an argument whose type was
+  unknown stayed, since the members of a circle read it back from each other.
+- Decision:
+  1. An argument without a type, as one is not known yet or failed to type, says
+     nothing of which function a call means. While several may take it, none is
+     chosen, and only written results are compared. So the call is no use of any
+     of them (E0472), in the last round too. The same holds for an overloaded
+     function used as a value, and where a result that is compared is still to
+     be found.
+  2. The success type of a member is known once nothing in it waits for another,
+     not once its body asks for nothing unknown: `if c { let m = step(n) }; "ab"`
+     is a `Str` whatever `step` gives.
+  3. Inside `solve`, the components of what the bodies really ask for are solved
+     one after the other. Each reads only solutions of those below it. So the
+     answer for a declaration does not depend on which are solved with it.
+  4. In a component, a call may still come to mean another function when the
+     errors of an argument grow. Then the rounds begin again with nothing, each
+     call held to the functions it came to mean, until the bodies choose those by
+     themselves. For the functions of forms, which can't be held, the effects
+     alone begin again once the types are settled.
+  5. No number of rounds ends a group. Rounds settle, or come back to a state
+     they were in, or give types that are nested ever deeper. At the second,
+     which needs a choice that contradicts itself, what is found is kept from
+     there on, and a type that still changes depends on itself (as before). At
+     the third, a member's type is taken for one without end when it has grown
+     deeper more often than the types written in the component can tell apart and
+     its expressions can add to, without any function being used that was not
+     before.
+  6. The name of a record type without fields builds a value, for E0473 as for
+     `Name()`. Nothing changes for a tag declared without `()`.
+- Structure: `solve.rs` has the solver, `group.rs` the graph and the queries.
+- Corrects: in the entry "How recursive groups, effects and the uses of forms are
+  solved" (round 8) the last sentence of point 2, "What does not settle by itself
+  after a number of rounds only grows from then on".
+- Open: two types that each hold the other's errors without end
+  (`return E(v: x)` and `return F(v: x)` around one circle of many functions)
+  double with every step, so such a program, which is refused, still takes long.
+- Alternatives: 1: keeping the choice of the first round and taking back what it
+  added (rejected: another member has it already); 4: a count of rounds before
+  starting again (rejected: it depends on the size of the group); 5: a larger
+  constant (rejected: errors may gather once for every time around a circle of
+  any length).

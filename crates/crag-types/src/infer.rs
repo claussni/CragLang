@@ -58,8 +58,8 @@ use crate::generic::{
     instantiate, mentions, slots, type_param_names, written_show,
 };
 use crate::group::{
-    Solving, Stage, effects_in, error_type, escapes_in, is_unresolved, reported_for_group,
-    result_in, stated_in, unresolved, value_in,
+    Stage, effects_in, error_type, escapes_in, is_unresolved, reported_for_group, result_in,
+    stated_in, unresolved, value_in,
 };
 use crate::handler::{Clause, handler_clause, has_dispose_handler};
 use crate::overload::{Ranked, most_specific};
@@ -68,6 +68,7 @@ use crate::resource::{resource_cell, resource_type};
 use crate::result::{
     Callee, Dispatch, DispatchArm, ErrorKind, InferenceResult, Iteration, Optional, Site, TypeError,
 };
+use crate::solve::Solving;
 use crate::ty::{Builtin, Ty, TyKind};
 
 mod call;
@@ -348,6 +349,12 @@ fn infer_body<'db>(
         errors: cx.lower.errors,
     };
     (result, uses)
+}
+
+/// Whether `ty` is a function type with a parameter whose type is not known.
+fn takes_error<'db>(db: &'db dyn Db, ty: Ty<'db>) -> bool {
+    let params = ty.as_fn(db).map_or(&[][..], |(params, ..)| params);
+    params.iter().any(|p| p.has_error(db))
 }
 
 /// The generic functions that a callee calls.

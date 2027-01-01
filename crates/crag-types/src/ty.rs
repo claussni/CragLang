@@ -276,6 +276,26 @@ impl<'db> Ty<'db> {
         }
     }
 
+    /// The types that this one is made of.
+    pub(crate) fn parts(self, db: &'db dyn Db) -> Vec<Ty<'db>> {
+        match self.kind(db) {
+            TyKind::Error | TyKind::Param(..) => Vec::new(),
+            TyKind::Builtin(_, types) | TyKind::Named(_, types) | TyKind::Union(types) => {
+                types.clone()
+            }
+            TyKind::Record { fields, .. } => fields.iter().map(|(_, ty)| *ty).collect(),
+            TyKind::Fn { params, result, .. } => {
+                let types = params.iter().chain(std::iter::once(result));
+                types.copied().collect()
+            }
+        }
+    }
+
+    /// Whether this is the type of what failed to type, or has it inside.
+    pub(crate) fn has_error(self, db: &'db dyn Db) -> bool {
+        self.is_error(db) || self.parts(db).into_iter().any(|part| part.has_error(db))
+    }
+
     /// The order members of a union are kept in.
     pub(crate) fn order(self) -> impl Ord {
         self.as_id()

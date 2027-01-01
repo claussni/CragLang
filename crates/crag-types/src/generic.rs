@@ -38,7 +38,7 @@ use crag_hir::{
 
 use crate::def::{SigParam, TypeLowerer, own_type_params, signature, type_header};
 use crate::derive::{Asked, Derived, derive, derived_function, derived_op};
-use crate::group::{Solving, result_in, stated_in, success_type, unstated_errors};
+use crate::group::{result_in, stated_in, success_type, unstated_errors};
 use crate::marker::{NotSolid, NotStorable, Why, carries_in, solid, storable};
 use crate::overload::{Ranked, most_specific};
 use crate::relate::{is_subtype, join, normalize, parent, subst};
@@ -47,6 +47,7 @@ use crate::resource::{
     own_functions, refused_arguments, refused_by_result, resource_form,
 };
 use crate::result::{ErrorKind, Site, TypeError};
+use crate::solve::Solving;
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// A form applied to types: what a requirement asks of them.

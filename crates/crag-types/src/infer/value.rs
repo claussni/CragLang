@@ -436,6 +436,14 @@ impl<'a, 'db> Infer<'a, 'db> {
         if let Some(targs) = &targs {
             self.with_type_args(id, &mut candidates, targs.len());
         }
+        self.hold(id, &mut candidates);
+        // A parameter whose type is not known yet fits every candidate.
+        if candidates.len() > 1
+            && self.solving.is_some_and(Solving::met_unknown)
+            && expected.is_some_and(|ty| takes_error(db, ty))
+        {
+            return self.err_ty();
+        }
         // Each candidate's type by its signature, if its type arguments are
         // known.
         let typed: Vec<(usize, Ty<'db>, Vec<Ty<'db>>)> = candidates
@@ -489,6 +497,10 @@ impl<'a, 'db> Infer<'a, 'db> {
                 .collect(),
             _ => typed.iter().collect(),
         };
+        // One whose success type is still to be found may be the one meant.
+        if fitting.len() > 1 && self.waits(fitting.iter().map(|(i, ..)| &candidates[*i])) {
+            return self.err_ty();
+        }
         // Overloads that require a marker and its absence are told apart
         // by it (§4.7); when none holds, the first says what is missing.
         let fitting = if fitting.len() > 1 {
@@ -728,6 +740,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             }
             let ty = Ty::new(db, TyKind::Named(identity, args));
             self.fit_built(id, ty, true);
+            self.builds_unit(id, ty);
             return ty;
         }
         let levels: Vec<Ty<'db>> = expected
@@ -739,12 +752,24 @@ impl<'a, 'db> Infer<'a, 'db> {
         match levels.as_slice() {
             [one] => {
                 self.fit_built(id, *one, false);
+                self.builds_unit(id, *one);
                 *one
             }
             _ => {
                 self.error(Site::Expr(id), ErrorKind::CannotInfer);
                 self.err_ty()
             }
+        }
+    }
+
+    /// Notes that the name of a record type without fields builds a value,
+    /// which runs what building one with `()` does (§3.2, §3.10.1).
+    fn builds_unit(&mut self, id: ExprId, ty: Ty<'db>) {
+        if let TyKind::Named(item, _) = ty.kind(self.db)
+            && let crate::def::TypeDefKind::Record { .. } =
+                crate::def::type_def(self.db, self.program, *item).kind
+        {
+            self.records.push((id, ty, Vec::new()));
         }
     }
 

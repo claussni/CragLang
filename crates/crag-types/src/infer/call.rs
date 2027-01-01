@@ -407,6 +407,7 @@ impl<'a, 'db> Infer<'a, 'db> {
         if let Some(targs) = &targs {
             self.with_type_args(id, &mut candidates, targs.len());
         }
+        self.hold(id, &mut candidates);
         let mut selection = self.select(
             &candidates,
             &positional,
@@ -519,7 +520,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             }
             Selection::Several(several) => {
                 // An argument that failed to type fits every candidate.
-                if !self.any_error(&positional) {
+                if !self.untyped(&positional) {
                     let kind = ErrorKind::Ambiguous {
                         name,
                         candidates: several.iter().map(|&i| candidates[i].function).collect(),
@@ -664,6 +665,7 @@ impl<'a, 'db> Infer<'a, 'db> {
             _ => Vec::new(),
         });
         if let Some(Plan::Params(_)) = &plan {
+            let untyped = self.untyped(&positional);
             for (i, g) in order {
                 let Some(g) = g else { continue };
                 let param = candidate.params[i].ty;
@@ -679,6 +681,12 @@ impl<'a, 'db> Infer<'a, 'db> {
                 let Arg::Pending(e) = *arg else { continue };
                 let partial = self.at_args(candidate, &args)[i].ty;
                 let ty = match self.body.expr(e) {
+                    // What gives the function its parameters has no type, so
+                    // nothing says which one is meant.
+                    Expr::Name { .. } if untyped && takes_error(db, partial) => {
+                        self.unchecked(e);
+                        self.err_ty()
+                    }
                     Expr::Closure { .. } | Expr::Name { .. } => self.infer(e, Some(partial)),
                     _ => self.synth(e),
                 };

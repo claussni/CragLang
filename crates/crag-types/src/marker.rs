@@ -43,10 +43,11 @@ use crag_hir::{
 use crate::def::{TypeDefKind, prelude_item, type_def, type_header};
 use crate::derive::bans;
 use crate::generic::{MarkerBound, bounds, param_bound};
-use crate::group::{Solving, is_inferred, type_effects};
+use crate::group::{is_inferred, type_effects};
 use crate::handler::{declares_handler, has_dispose_handler};
 use crate::relate::{fields_of, record_subtypes, subst};
 use crate::result::{ErrorKind, Site, TypeError};
+use crate::solve::Solving;
 use crate::ty::{Builtin, Ty, TyKind};
 
 /// Why a type is not `Solid`: the part that is not, reached through

@@ -64,8 +64,10 @@ impl<'a, 'db> Infer<'a, 'db> {
                     (Some(_), None) => functions.find(|&f| self.success_of(f).is_none()),
                     _ => None,
                 };
+                let open = matches!(kind, ErrorKind::Ambiguous { .. }) && self.untyped(positional);
                 match waits {
                     Some(function) => self.missing_success(id, function),
+                    None if open => {}
                     None => self.error(Site::Expr(id), kind),
                 }
                 self.unresolved(positional, fields);
@@ -447,13 +449,27 @@ impl<'a, 'db> Infer<'a, 'db> {
                     && self.bounds_hold(&candidates[i], positional, named, builds_record, targs)
             })
             .collect();
-        let gives = |this: &Self, i: usize| {
+        // An argument that failed to type, or whose type is not known yet,
+        // fits every candidate and says nothing of which one is meant. So the
+        // results that are not written are not asked for, which would make
+        // this body depend on them, and no candidate is the most specific.
+        let untyped = viable.len() > 1 && self.untyped(positional);
+        if !untyped
+            && (success.is_some() || viable.len() > 1 && expected.is_some())
+            && self.waits(viable.iter().map(|&i| &candidates[i]))
+        {
+            return Selection::Several(viable);
+        }
+        let gives = |i: usize, fits: &dyn Fn(Ty<'db>) -> bool| {
             let c = &candidates[i];
-            let args = this.provisional_args(c, None, targs, positional);
-            this.candidate_success(c, &args)
+            if untyped && !self.states(c) {
+                return true;
+            }
+            let args = self.provisional_args(c, None, targs, positional);
+            self.candidate_success(c, &args).is_some_and(fits)
         };
         if let Some(success) = success {
-            viable.retain(|&i| gives(self, i).is_some_and(|r| self.fits(success, r)));
+            viable.retain(|&i| gives(i, &|r| self.fits(success, r)));
         }
         if viable.len() > 1
             && let Some(expected) = expected
@@ -461,11 +477,14 @@ impl<'a, 'db> Infer<'a, 'db> {
             let fitting: Vec<_> = viable
                 .iter()
                 .copied()
-                .filter(|&i| gives(self, i).is_some_and(|r| self.fits(r, expected)))
+                .filter(|&i| gives(i, &|r| self.fits(r, expected)))
                 .collect();
             if !fitting.is_empty() {
                 viable = fitting;
             }
+        }
+        if untyped && viable.len() > 1 {
+            return Selection::Several(viable);
         }
         // The most specific of the candidates (§5.6.1); of those left,
         // the ones the literals fit with their default types.
@@ -514,6 +533,46 @@ impl<'a, 'db> Infer<'a, 'db> {
             [one] => Selection::One(*one),
             [] => Selection::NoneViable,
             several => Selection::Several(several.to_vec()),
+        }
+    }
+
+    /// Whether an argument has no type, or one with a part that has none.
+    pub(super) fn untyped(&self, args: &[Arg<'db>]) -> bool {
+        args.iter().any(|a| match a {
+            Arg::Typed(_, t) | Arg::Receiver(_, t) => t.has_error(self.db),
+            Arg::Pending(_) => false,
+        })
+    }
+
+    /// Whether the success type of a candidate is written.
+    fn states(&self, candidate: &Candidate<'db>) -> bool {
+        matches!(candidate.kind, CandidateKind::Slot(_))
+            || signature(self.db, self.program, candidate.function)
+                .result
+                .is_some()
+    }
+
+    /// Whether the success type of a candidate may still be found while the
+    /// group of the body is solved. Until then a choice that compares them is
+    /// left open. All of them are asked for.
+    pub(super) fn waits<'c>(&self, candidates: impl Iterator<Item = &'c Candidate<'db>>) -> bool
+    where
+        'db: 'c,
+    {
+        let Some(solving) = self.solving else {
+            return false;
+        };
+        let functions = candidates.filter(|c| !matches!(c.kind, CandidateKind::Slot(_)));
+        let unknown = functions
+            .filter(|c| self.success_of(c.function).is_none() && solving.waits_for(c.function));
+        unknown.count() > 0
+    }
+
+    /// Keeps the functions that the call or value `id` is held to while its
+    /// group is solved.
+    pub(super) fn hold(&self, id: ExprId, candidates: &mut Vec<Candidate<'db>>) {
+        if let Some(held) = self.solving.and_then(|solving| solving.held(id)) {
+            candidates.retain(|c| held.contains(&c.function));
         }
     }
 
