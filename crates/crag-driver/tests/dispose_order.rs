@@ -41,7 +41,7 @@
 mod common;
 
 use common::cases::{Case, assert_none, wrong_cases};
-use common::modes::{ALL_MODES, Ended, run_to_end};
+use common::modes::{ALL_MODES, Ended, child, run_to_end};
 
 /// `Tells` tells by `Went` that it is disposed of. `Mark` tells how far the code is.
 const SHARED: &str = r#"
@@ -1106,6 +1106,103 @@ $CIn(1)
 "#,
             &["before", "divides", "around a", "taken"],
         ),
+        // A branch computes the new value and is over before the assignment. The one that
+        // gives the value the variable has keeps it. The last call doesn't read `v`, so
+        // the scope ends before it (§5.6.3 rule 1).
+        written(
+            "fromABranch",
+            r#"
+fn $CMakes() -> Tells {
+emit Mark(name: "making")
+Tells(name: "b")
+}
+
+fn $CIn(by: Int) -> () {
+var v = Tells(name: "a")
+v = if by > 0 { $CMakes() } else { v }
+emit Mark(name: "assigned {v.name}")
+says("end")
+}
+
+fn $C() -> () {
+$around
+$CIn(1)
+$CIn(0)
+}
+"#,
+            &[
+                "making",
+                "around a",
+                "assigned b",
+                "around b",
+                "end",
+                "assigned a",
+                "around a",
+                "end",
+            ],
+        ),
+        written(
+            "fromACase",
+            r#"
+fn $CMakes() -> Tells {
+emit Mark(name: "making")
+Tells(name: "b")
+}
+
+fn $CIn(by: Int) -> () {
+var v = Tells(name: "a")
+v = case by {
+0 -> v
+_ -> $CMakes()
+}
+emit Mark(name: "assigned {v.name}")
+says("end")
+}
+
+fn $C() -> () {
+$around
+$CIn(0)
+$CIn(1)
+}
+"#,
+            &[
+                "assigned a",
+                "around a",
+                "end",
+                "making",
+                "around a",
+                "assigned b",
+                "around b",
+                "end",
+            ],
+        ),
+        // The branch traps before it gives a value, so nothing was assigned.
+        written(
+            "trapsInABranch",
+            r#"
+fn $CIn(by: Int) -> () {
+var v = Tells(name: "a")
+v = if by > 0 { Tells(name: "b{divides(by)}") } else { v }
+emit Mark(name: "assigned {v.name}")
+says("end")
+}
+
+fn $C() -> () {
+$around
+on Trap { t -> printLine("$C: taken") }
+$CIn(0)
+$CIn(1)
+}
+"#,
+            &[
+                "assigned a",
+                "around a",
+                "end",
+                "divides",
+                "around a",
+                "taken",
+            ],
+        ),
     ]);
     assert_right("assigned", &cases);
 }
@@ -1451,8 +1548,129 @@ emit Mark(name: "back")
 "#,
             &["around w", "ran 1", "around v", "back"],
         ),
+        // A ref is a binding (§9.2), and its value goes with it: here the one that the
+        // update put there, as the old one went at the update.
+        written(
+            "heldByARef",
+            r#"
+fn $CIn() -> () {
+let u = Tells(name: "u")
+ref r = Tells(name: "old")
+let w = Tells(name: "w")
+r.update { old -> Tells(name: "new") }
+emit Mark(name: "updated")
+says("working")
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &[
+                "around old",
+                "updated",
+                "around w",
+                "around new",
+                "around u",
+                "working",
+                "back",
+            ],
+        ),
     ];
     assert_right("last", &cases);
+}
+
+#[test]
+fn an_update_in_tail_position_ends_the_scope_before_it_starts() {
+    // §5.6.3 rule 1: "The caller's bindings are released before the jump", so a parameter
+    // that the update doesn't use goes before its closure runs, whatever type it has. The
+    // signal of the closure is heard when that is over (§11.2).
+    let parameters = [
+        ("value", "Tells", "$CMade()"),
+        ("list", "List[Tells]", "[$CMade()]"),
+        ("map", "Map[Str, Tells]", "[\"k\": $CMade()]"),
+        ("function", "() -> Int", "$CGives()"),
+    ];
+    let cases = parameters.map(|(name, kind, given)| {
+        let code = r#"
+fn $CMade() -> Tells { Tells(name: "v") }
+
+fn $CGives() -> () -> Int {
+let v = $CMade()
+{ -> v.name.byteCount() }
+}
+
+fn $CIn(p: $kind, r: Ref[Int]) -> () {
+r.update { n ->
+emit Mark(name: "updating")
+n * 2 + 1
+}
+}
+
+fn $C() -> () {
+$around
+ref r = 1
+$CIn($given, r)
+emit Mark(name: "back {r.use()}")
+}
+"#;
+        let code = code.replace("$kind", kind).replace("$given", given);
+        let lines = ["around v", "updating", "back 3"];
+        written(&format!("{name}BeforeUpdate"), &code, &lines)
+    });
+    assert_right("updates", &cases);
+}
+
+#[test]
+fn a_lazy_value_that_is_read_last_goes_in_the_same_order_in_every_mode() {
+    // §13.1: "Optimization never changes when a dispose handler (§13.3) runs". Whether
+    // the read is a call in tail position is open, so only the modes are compared, and
+    // that each line is there once.
+    let app = r#"
+pub opaque type Shows(name: Str) is Immediate on Dispose shows
+
+fn shows(s: Shows) -> () { printLine("{s.name} disposed") }
+
+fn parameter(xs: List[Shows], l: Lazy[Int]) -> Int { l.value }
+
+fn binding(l: Lazy[Int]) -> Int {
+  let v = Shows(name: "v")
+  l.value
+}
+
+fn main() {
+  let l = lazy {
+    printLine("computing for p")
+    7
+  }
+  let n = parameter([Shows(name: "p")], l)
+  printLine("back {n}")
+  let k = lazy {
+    printLine("computing for v")
+    8
+  }
+  let m = binding(k)
+  printLine("back {m}")
+}
+"#;
+    common::watchdog(900, "the program hung");
+    let outs = ALL_MODES.map(|mode| child("lazy-last", app, mode).unwrap().0);
+    let mut lines: Vec<&str> = outs[0].lines().collect();
+    lines.sort_unstable();
+    let each = [
+        "back 7",
+        "back 8",
+        "computing for p",
+        "computing for v",
+        "p disposed",
+        "v disposed",
+    ];
+    assert_eq!(lines, each);
+    for (mode, out) in ALL_MODES.iter().zip(&outs) {
+        assert_eq!(out, &outs[0], "{mode:?} against {:?}", ALL_MODES[0]);
+    }
 }
 
 #[test]

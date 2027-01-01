@@ -6925,6 +6925,84 @@ fn main() {
     });
 }
 
+#[test]
+fn a_trap_that_a_handler_passes_on_goes_to_the_next_outer_handler() {
+    // §8.3.1: "Inside a handler, `emit t` passes the trap on to the next outer handler",
+    // so none runs twice, whichever other handlers the block has. That for
+    // `DivisionByZero` takes no `OutOfBounds`.
+    let app = r#"fn general(xs: List[Int]) -> Int {
+  on Trap { t ->
+    printLine("first")
+    emit t
+  }
+  on DivisionByZero { t -> 2 }
+  xs[3]
+}
+
+fn generalLast(xs: List[Int]) -> Int {
+  on DivisionByZero { t -> 2 }
+  on Trap { t ->
+    printLine("first")
+    emit t
+  }
+  xs[3]
+}
+
+fn special(xs: List[Int]) -> Int {
+  on OutOfBounds { t ->
+    printLine("first")
+    emit t
+  }
+  on DivisionByZero { t -> 2 }
+  xs[3]
+}
+
+fn alone(xs: List[Int]) -> Int {
+  on Trap { t ->
+    printLine("first")
+    emit t
+  }
+  xs[3]
+}
+
+fn around(name: Str, f: (List[Int]) -> Int) -> () {
+  printLine(name)
+  on Trap { t -> printLine("outer") }
+  printLine("not reached {f([])}")
+}
+
+fn main() {
+  around("general", general)
+  around("generalLast", generalLast)
+  around("special", special)
+  around("alone", alone)
+}
+"#;
+    let expected = ["general", "generalLast", "special", "alone"]
+        .map(|name| format!("{name}\nfirst\nouter\n"))
+        .concat();
+    in_children("trap-passed-on", app, &ALL_MODES, |out, run| {
+        assert_eq!(out, expected, "{run}");
+    });
+}
+
+#[test]
+fn an_ext_can_be_read_in_what_it_is_swapped_for() {
+    // §9.6: "the closure runs exactly once while holding the lock" and "these locks never
+    // nest and cannot deadlock". The read is over before the swap, whose argument it is,
+    // and §9.3: `swap` places "a new value and return[s] the old one". A program that is
+    // stuck is killed (`modes::run_to_end`).
+    let app = r#"fn main() {
+  ext n = 1
+  let old = n.swap(n.use() + 1)
+  printLine("{old} {n.use()}")
+}
+"#;
+    in_children("ext-swap-own", app, &ALL_MODES, |out, run| {
+        assert_eq!(out, "1 2\n", "{run}");
+    });
+}
+
 /// Updates that replace a value with a dispose handler. Each prints when the old
 /// value goes and when the code after the update runs. The value the ref has in the
 /// end is called `new` and goes with the ref, at the end of its scope (§13.1). "A call
