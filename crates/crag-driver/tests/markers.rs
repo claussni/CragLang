@@ -30,6 +30,9 @@
 
 mod common;
 
+use std::fs;
+use std::process::Command;
+
 const MANIFEST: &str = "package demo 0.1\nruntime 0.0\n";
 
 /// The manifest of the programs that import C functions, and its `sbom.crag`.
@@ -42,7 +45,7 @@ const C_SBOM: &str = "native demo c \"libc.so.6\"\nnative demo m \"libm.so.6\"\n
 /// An ordinary form in a module of its own, `demo.lib`.
 const LIB: &str = "pub form Tagged[T] {\n  tag(x: T) -> Int\n}\n";
 
-/// An error E0517 in `app.crag`: its line, and words that its message has.
+/// An error in `app.crag`: its line, and words that its message has.
 type Refused = (usize, &'static str);
 
 /// Whether the message has the words, and not only as a part of longer ones.
@@ -55,8 +58,8 @@ fn says(message: &str, words: &str) -> bool {
 }
 
 /// What is wrong with the diagnostics of a project, which are to be exactly
-/// the errors given.
-fn wrong(name: &str, files: &[(&str, &str)], refused: &[Refused]) -> Option<String> {
+/// the errors given, each with the code `stated`.
+fn wrong(name: &str, files: &[(&str, &str)], stated: &str, refused: &[Refused]) -> Option<String> {
     common::watchdog(600, "the marker checks hung");
     let mut found = common::diagnose_places(&format!("markers-{name}"), files);
     found.sort();
@@ -65,11 +68,11 @@ fn wrong(name: &str, files: &[(&str, &str)], refused: &[Refused]) -> Option<Stri
             .iter()
             .zip(refused)
             .all(|((path, line, code, message), (at, words))| {
-                path == "app.crag" && code == "E0517" && line == at && says(message, words)
+                path == "app.crag" && code == stated && line == at && says(message, words)
             });
     (!as_stated).then(|| {
         let (_, app) = files.iter().find(|(path, _)| *path == "app.crag").unwrap();
-        format!("{app}\n  expected E0517 at {refused:?}\n  found {found:?}\n")
+        format!("{app}\n  expected {stated} at {refused:?}\n  found {found:?}\n")
     })
 }
 
@@ -84,7 +87,7 @@ fn assert_each(name: &str, programs: &[(&str, &[Refused])]) {
                 ("app.crag", *app),
                 ("lib.crag", LIB),
             ];
-            wrong(name, &files, refused)
+            wrong(name, &files, "E0517", refused)
         })
         .collect();
     assert!(
@@ -104,7 +107,7 @@ fn assert_c(name: &str, app: &str, others: &[(&str, &str)], refused: &[Refused])
         ("app.crag", app),
     ];
     files.extend_from_slice(others);
-    if let Some(wrong) = wrong(name, &files, refused) {
+    if let Some(wrong) = wrong(name, &files, "E0517", refused) {
         panic!("{wrong}");
     }
 }
@@ -435,4 +438,69 @@ fn the_markers_of_c_imports_are_accepted() {
         &[],
         &[],
     );
+}
+
+/// §16.1: "The standard module `std.c` provides the C-level types", and §16.5
+/// declares the struct behind a pointer: "`type DbHandle` // a tag type (§3.2)
+/// standing for the C struct, used only behind CPtr". `Banana` is neither
+/// provided nor declared, so it names no type (E0202), once in each place.
+#[test]
+fn an_unknown_type_in_a_c_signature_is_refused() {
+    let programs: [(&str, Refused); 3] = [
+        (
+            "import std.c\n\n\
+             import cLib(\"c\").{\n  abs(\n    x: Banana,\n  ) -> CInt,\n}\n",
+            (5, "Banana"),
+        ),
+        (
+            "import std.c\n\nimport cLib(\"c\").{ abs(x: CInt) -> Banana }\n",
+            (3, "Banana"),
+        ),
+        (
+            "import std.c\n\nimport cLib(\"c\").{ free(p: CPtr[Banana]) -> () }\n",
+            (3, "Banana"),
+        ),
+    ];
+    let wrong: Vec<String> = programs
+        .iter()
+        .filter_map(|(app, refused)| {
+            let files = [
+                ("package.crag", C_MANIFEST),
+                ("sbom.crag", C_SBOM),
+                ("app.crag", *app),
+            ];
+            wrong("c-type", &files, "E0202", &[*refused])
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// §16.2: "Plain `CPtr` is `void*`." So an import may take and give one. §16.1:
+/// "Every library and symbol a program imports is loaded when it starts,
+/// before `main`", so the program runs to its end without calling them.
+#[test]
+fn a_plain_pointer_in_a_c_signature_is_accepted() {
+    common::watchdog(600, "the marker checks hung");
+    let app = "import std.c\nimport std.io\n\n\
+               import cLib(\"c\").{\n  \
+                 free(p: CPtr) -> (),\n  \
+                 malloc(size: CSize) -> CPtr,\n\
+               }\n\n\
+               fn main() { printLine(\"ok\") }\n";
+    let root = common::project(
+        "markers-plain-pointer",
+        &[
+            ("package.crag", &format!("{C_MANIFEST}main demo.app\n")),
+            ("sbom.crag", C_SBOM),
+            ("app.crag", app),
+        ],
+    );
+    let ran = Command::new(env!("CARGO_BIN_EXE_crag"))
+        .arg("run")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&root);
+    let printed = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && printed == "ok\n", "{ran:?}");
 }
