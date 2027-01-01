@@ -15,10 +15,11 @@
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
 //! When, and in what order, the bindings of a scope let go of values with dispose
-//! handlers (Specification §13.1; rulings 35 and 36): "Optimization never changes when a
+//! handlers (Specification §13.1, §5.6.3, §8.3.1; rulings 35, 36 and 56 to 58): "Optimization never changes when a
 //! dispose handler (§13.3) runs: a value that has one, or contains a value that has one,
-//! is held until the end of its binding's scope, unless it is handed on. The bindings of
-//! a scope let go of their values in reverse order of creation, at the scope's normal end
+//! is held until the end of its binding's scope, unless it is handed on. The old value of
+//! a variable goes when it is assigned a new one. A call in tail position ends the scope
+//! before it starts (§5.6.3). The bindings of a scope let go of their values in reverse order of creation, at the scope's normal end
 //! as after a trap or a cancellation. A signal or trap handler of the scope ends at its
 //! place in that order (§11.3)."
 //!
@@ -31,15 +32,16 @@
 //! leaves open, so no test here looks at it:
 //!
 //! - when a value goes that no binding holds, such as an argument or what `_` ignores;
-//! - when the old value of a `var` goes that is assigned a new one;
 //! - the order of the parts of one value (§13.1), and that of two parameters;
-//! - when a value goes that the handler of a trap captures, where that handler takes a
-//!   trap of the block the value is in: "Dispose handlers run for the values created in
-//!   it […]; then the handler runs" (§8.3.1), but it still needs that one.
+//! - which handler hears a value that a `var` from before the handler is assigned after
+//!   it;
+//! - when the other values of a scope go whose last call reads one of them (§5.6.3 rule
+//!   1), unless the function calls itself.
 
 mod common;
 
 use common::cases::{Case, assert_none, wrong_cases};
+use common::modes::{ALL_MODES, Ended, run_to_end};
 
 /// `Tells` tells by `Went` that it is disposed of. `Mark` tells how far the code is.
 const SHARED: &str = r#"
@@ -66,6 +68,15 @@ fn await(entered: Ref[Bool]) -> () {
 fn takes(p: Tells) -> Int {
   emit Mark(name: "takes {p.name}")
   p.name.byteCount()
+}
+
+fn one(s: Str) -> Int { 1 }
+
+fn says(name: Str) -> () { emit Mark(name: name) }
+
+fn divides(by: Int) -> Int {
+  emit Mark(name: "divides")
+  100 / (by - 1)
 }
 
 fn takesDeep(p: Tells, n: Int) -> Int { if n > 0 { takesDeep(p, n - 1) + 0 } else { takes(p) } }
@@ -488,7 +499,8 @@ fn a_handler_ends_at_its_place_whatever_captures_the_values() {
     ];
     let mut cases = Vec::new();
     for (scope, statements, lines) in &captures {
-        // A trap handler that takes the block's own trap needs what it captured.
+        // What a trap handler uses that takes the block's own trap goes after it:
+        // `a_value_that_a_trap_handler_uses_stays_until_the_handler_is_done`.
         let takes = ["trap", "both"].contains(scope);
         let ways = WAYS.iter().filter(|w| !takes || w.out != Out::Trap);
         cases.extend(ways.map(|way| left(way, scope, statements, lines)));
@@ -942,4 +954,945 @@ emit Mark(name: "went on")
         ),
     ];
     assert_right("parameters", &cases);
+}
+
+#[test]
+fn the_old_value_of_a_variable_goes_at_the_assignment() {
+    // §13.1: "The old value of a variable goes when it is assigned a new one" (ruling
+    // 56), neither with its last use before nor at the end of the scope.
+    let mut cases = Vec::new();
+    let assigned = "var v = Tells(name: \"a$n\")\nemit Mark(name: \"before {v.name}\")\n\
+                    v = Tells(name: \"b$n\")\nemit Mark(name: \"assigned {v.name}\")";
+    let lines = ["!before a$n", "around a$n", "!assigned b$n", "around b$n"];
+    cases.extend(
+        WAYS.iter()
+            .map(|way| left(way, "assigned", assigned, &lines)),
+    );
+    // The variable holds the value in something else, and nothing reads it.
+    for way in WAYS.iter().filter(|w| ["end", "block"].contains(&w.name)) {
+        for (holder, code, _) in HOLDERS {
+            if ["part", "ref"].contains(&holder) {
+                continue;
+            }
+            let first = made(code, "v", "a").replacen("let ", "var ", 1);
+            let second = made(code, "v", "b");
+            let (_, second) = second.split_once(" = ").unwrap();
+            let statements = format!(
+                "{first}\nemit Mark(name: \"before\")\nv = {second}\n\
+                 emit Mark(name: \"assigned\")"
+            );
+            let lines = ["!before", "around a", "!assigned", "around b"];
+            let scope = format!("{holder}Assigned");
+            cases.push(left(way, &scope, &statements, &lines));
+        }
+    }
+    cases.extend([
+        written(
+            "fromItself",
+            r#"
+fn $C() -> () {
+$around
+var v = Tells(name: "a")
+v = Tells(name: "{v.name}+")
+emit Mark(name: "assigned {v.name}")
+}
+"#,
+            &["around a", "assigned a+", "around a+"],
+        ),
+        // The call has the old value as long as it runs, whether the variable still
+        // holds it or, by §13.4, not.
+        written(
+            "byACall",
+            r#"
+fn $CNext(p: Tells) -> Tells {
+let q = Tells(name: "{p.name}+")
+emit Mark(name: "next {p.name}")
+q
+}
+
+fn $C() -> () {
+$around
+var v = Tells(name: "a")
+v = $CNext(v)
+emit Mark(name: "assigned {v.name}")
+}
+"#,
+            &["next a", "around a", "assigned a+", "around a+"],
+        ),
+        written(
+            "inRounds",
+            r#"
+fn $C() -> () {
+$around
+var v = Tells(name: "v0")
+for i in 1..3 {
+v = Tells(name: "v{i}")
+emit Mark(name: "round {i}")
+}
+emit Mark(name: "end")
+}
+"#,
+            &[
+                "around v0",
+                "round 1",
+                "around v1",
+                "round 2",
+                "around v2",
+                "round 3",
+                "end",
+                "around v3",
+            ],
+        ),
+        // The new value is of the variable's scope, not of the block that assigns it.
+        written(
+            "inOneBranch",
+            r#"
+fn $CIn(by: Int) -> () {
+var v = Tells(name: "a{by}")
+if by > 0 {
+let w = Tells(name: "w")
+v = Tells(name: "b")
+emit Mark(name: "inner end")
+}
+emit Mark(name: "end")
+}
+
+fn $C() -> () {
+$around
+$CIn(0)
+$CIn(1)
+}
+"#,
+            &[
+                "end",
+                "around a0",
+                "around a1",
+                "inner end",
+                "around w",
+                "end",
+                "around b",
+            ],
+        ),
+        // Another binding still holds the old value.
+        written(
+            "alsoBound",
+            r#"
+fn $C() -> () {
+$around
+var v = Tells(name: "a")
+let k = v
+v = Tells(name: "b")
+emit Mark(name: "assigned {k.name} {v.name}")
+}
+"#,
+            &["assigned a b", "around a", "around b"],
+        ),
+        // The trap comes before the assignment, so the variable still has its value.
+        written(
+            "trapsBefore",
+            r#"
+fn $CIn(by: Int) -> () {
+var v = Tells(name: "a")
+emit Mark(name: "before")
+v = Tells(name: "b{divides(by)}")
+emit Mark(name: "not reached {v.name}")
+}
+
+fn $C() -> () {
+$around
+on Trap { t -> printLine("$C: taken") }
+$CIn(1)
+}
+"#,
+            &["before", "divides", "around a", "taken"],
+        ),
+    ]);
+    assert_right("assigned", &cases);
+}
+
+/// Scopes that are left by a trap which a handler in them takes.
+const TAKEN: [Way; 5] = [
+    Way {
+        name: "function",
+        body: "@\nlet q = 100 / (by - 1)\nemit Mark(name: \"not reached {q}\")",
+        ..WAY
+    },
+    Way {
+        name: "called",
+        body: "@\nlet q = divides(by)\nemit Mark(name: \"not reached {q}\")",
+        ..WAY
+    },
+    Way {
+        name: "block",
+        body: "let r = {\n@\n100 / (by - 1)\n}\nemit Mark(name: \"gave {r}\")",
+        value: "7",
+        then: &["gave 7", "after"],
+        ..WAY
+    },
+    Way {
+        name: "round",
+        body: "for round in 1..2 {\n@\nlet q = 100 / (by - 1)\n\
+               emit Mark(name: \"not reached {q}\")\n}\nemit Mark(name: \"went on\")",
+        rounds: &["1", "2"],
+        then: &["went on", "after"],
+        ..WAY
+    },
+    Way {
+        name: "task",
+        body: "all { group ->\ngroup.start { ->\n@\nlet q = 100 / (by - 1)\n\
+               emit Mark(name: \"not reached {q}\")\n}\n}\nemit Mark(name: \"went on\")",
+        then: &["went on", "after"],
+        ..WAY
+    },
+];
+
+#[test]
+fn a_value_that_a_trap_handler_uses_stays_until_the_handler_is_done() {
+    // §8.3.1: "Dispose handlers run for the values created in it […]; then the handler
+    // runs. A value of the block that the handler uses stays until the handler is done,
+    // so a handler never sees a value that is already disposed of" (ruling 57). Both
+    // parts go in reverse order of creation (§13.1).
+    let tells = |v: &str| format!("let {v} = Tells(name: \"{v}$n\")\n");
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(tells);
+    let end = "emit Mark(name: \"end\")";
+    let takes = |told: &str| format!("on Trap {{ t ->\nemit Mark(name: \"taken{told}\")\n$z\n}}\n");
+    let scopes: [(&str, String, &[&str]); 7] = [
+        (
+            "usesNone",
+            format!("{a}{b}{}{c}{end}", takes("")),
+            &["!end", "around c$n", "around b$n", "around a$n", "!taken"],
+        ),
+        (
+            "usesOne",
+            format!("{a}{b}{c}{}{d}{end}", takes(" {b.name}")),
+            &[
+                "!end",
+                "around d$n",
+                "around c$n",
+                "around a$n",
+                "!taken b$n",
+                "around b$n",
+            ],
+        ),
+        (
+            "usesTwo",
+            format!("{a}{b}{c}{}{d}{end}", takes(" {a.name} {c.name}")),
+            &[
+                "!end",
+                "around d$n",
+                "around b$n",
+                "!taken a$n c$n",
+                "around c$n",
+                "around a$n",
+            ],
+        ),
+        // It uses what has the value: a record, and a closure that captured it.
+        (
+            "usesHolders",
+            format!(
+                "{a}let h = Held(t: Tells(name: \"h$n\"), n: 1)\nlet l = [Tells(name: \"l$n\")]\n\
+                 let f = {{\nlet x = Tells(name: \"x$n\")\n\
+                 {{ k: Int -> k + x.name.byteCount() }}\n}}\n{}{end}",
+                takes(" {h.t.name} {f(1) > 1}")
+            ),
+            &[
+                "!end",
+                "around l$n",
+                "around a$n",
+                "!taken h$n True",
+                "around x$n",
+                "around h$n",
+            ],
+        ),
+        // A value of the handler's own goes at the end of its scope, so before.
+        (
+            "hasItsOwn",
+            format!(
+                "{a}{b}on Trap {{ t ->\nlet k = Tells(name: \"k$n\")\n\
+                 emit Mark(name: \"taken {{a.name}}\")\n$z\n}}\n{end}"
+            ),
+            &[
+                "!end",
+                "around b$n",
+                "!taken a$n",
+                "around k$n",
+                "around a$n",
+            ],
+        ),
+        // §11.3: a signal handler "stays active until every value created under it is
+        // gone, however the block is left".
+        (
+            "underHandler",
+            format!("{INSIDE}\n{b}{c}{}{d}{end}", takes(" {b.name}")),
+            &[
+                "!end",
+                "inside d$n",
+                "inside c$n",
+                "!taken b$n",
+                "inside b$n",
+            ],
+        ),
+        (
+            "beforeHandler",
+            format!("{a}{INSIDE}\n{b}{}{c}{end}", takes(" {a.name}")),
+            &[
+                "!end",
+                "inside c$n",
+                "inside b$n",
+                "!taken a$n",
+                "around a$n",
+            ],
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (scope, statements, lines) in &scopes {
+        for way in &TAKEN {
+            let mut lines = lines.to_vec();
+            if way.name == "called" {
+                lines.insert(1, "!divides");
+            }
+            cases.push(left(way, scope, statements, &lines));
+        }
+    }
+    // "Inside a handler, `emit t` passes the trap on to the next outer handler", whose
+    // block has the inner one's values in it.
+    cases.push(written(
+        "passedOn",
+        r#"
+fn $CIn(by: Int) -> Int {
+let a = Tells(name: "a")
+let b = Tells(name: "b")
+on Trap { t ->
+emit Mark(name: "inner {a.name}")
+emit t
+}
+100 / (by - 1)
+}
+
+fn $C() -> () {
+$around
+on Trap { t -> printLine("$C: outer") }
+let u = Tells(name: "u")
+let n = $CIn(1)
+emit Mark(name: "not reached {n}")
+}
+"#,
+        &["around b", "inner a", "around a", "around u", "outer"],
+    ));
+    assert_right("taken", &cases);
+}
+
+#[test]
+fn a_call_in_tail_position_ends_the_scope_before_it_starts() {
+    // §5.6.3 rule 1: "The caller's bindings are released before the jump, in reverse
+    // order of creation, so `Immediate` handlers of its values run before the callee
+    // starts. A value passed to the call goes along with it." (§13.1, ruling 58)
+    let cases = [
+        written(
+            "printed",
+            r#"
+fn $CIn() -> () {
+let v = Tells(name: "v")
+printLine("$C: working")
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &["around v", "working", "back"],
+        ),
+        written(
+            "severalUnused",
+            r#"
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+
+fn $CIn() -> () {
+let u = [Tells(name: "u")]
+let v = Held(t: Tells(name: "v"), n: 1)
+let w = Tells(name: "w")
+says("working")
+}
+"#,
+            &["around w", "around v", "around u", "working", "back"],
+        ),
+        // A parameter is a binding too.
+        written(
+            "unusedParameter",
+            r#"
+fn $CIn(p: Tells) -> () {
+let v = Tells(name: "v")
+says("working")
+}
+
+fn $C() -> () {
+$around
+$CIn(Tells(name: "p"))
+emit Mark(name: "back")
+}
+"#,
+            &["around v", "around p", "working", "back"],
+        ),
+        // The scopes around the call end with it, the inner one first.
+        written(
+            "inBranch",
+            r#"
+fn $CIn(by: Int) -> () {
+let v = Tells(name: "v{by}")
+if by > 0 {
+let w = Tells(name: "w")
+says("working")
+} else {
+says("idle")
+}
+}
+
+fn $C() -> () {
+$around
+$CIn(1)
+$CIn(0)
+emit Mark(name: "back")
+}
+"#,
+            &[
+                "around w",
+                "around v1",
+                "working",
+                "around v0",
+                "idle",
+                "back",
+            ],
+        ),
+        written(
+            "returnedFromRound",
+            r#"
+fn $CIn(by: Int) -> () {
+let v = Tells(name: "v")
+for i in 1..3 {
+let w = Tells(name: "w{i}")
+if i > by { return says("working") }
+}
+emit Mark(name: "not reached")
+}
+
+fn $C() -> () {
+$around
+$CIn(1)
+emit Mark(name: "back")
+}
+"#,
+            &["around w1", "around w2", "around v", "working", "back"],
+        ),
+        // This one holds `v` to its own end, as a parameter.
+        written(
+            "passedAlong",
+            r#"
+fn $CIn() -> Int {
+let u = Tells(name: "u")
+let v = Tells(name: "v")
+let w = Tells(name: "w")
+takes(v)
+}
+
+fn $C() -> () {
+$around
+let n = $CIn()
+emit Mark(name: "back {n}")
+}
+"#,
+            &["around w", "around u", "takes v", "around v", "back 1"],
+        ),
+        written(
+            "passedInRecord",
+            r#"
+fn $CTakes(h: Held) -> () { emit Mark(name: "takes {h.t.name}") }
+
+fn $CIn() -> () {
+let v = Tells(name: "v")
+let w = Tells(name: "w")
+$CTakes(Held(t: v, n: 1))
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &["around w", "takes v", "around v", "back"],
+        ),
+        // Rule 2: a closure that a tail call passes "is moved out of the caller's frame
+        // first", with what it captured.
+        written(
+            "passedInClosure",
+            r#"
+fn $CRuns(f: () -> Int) -> () {
+let n = f()
+emit Mark(name: "ran {n}")
+}
+
+fn $CIn() -> () {
+let v = Tells(name: "v")
+let w = Tells(name: "w")
+$CRuns({ -> v.name.byteCount() })
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &["around w", "ran 1", "around v", "back"],
+        ),
+    ];
+    assert_right("last", &cases);
+}
+
+#[test]
+fn a_value_that_the_last_call_only_reads_stays_until_it_returns() {
+    // §5.6.3 rule 1: "A value that has or contains a dispose handler and that the call
+    // only reads to compute what it passes stays until the call returns, and such a call
+    // is an ordinary one."
+    let cases = [
+        written(
+            "printed",
+            r#"
+fn $CIn() -> () {
+let v = Tells(name: "v")
+printLine("$C: had {v.name}")
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &["had v", "around v", "back"],
+        ),
+        written(
+            "contained",
+            r#"
+fn $CIn(p: Held) -> () { says("had {p.t.name}") }
+
+fn $C() -> () {
+$around
+$CIn(Held(t: Tells(name: "p"), n: 1))
+emit Mark(name: "back")
+}
+"#,
+            &["had p", "around p", "back"],
+        ),
+        // `v` goes along or at the end of the scope: before `u` in both.
+        written(
+            "besidesPassed",
+            r#"
+fn $CTakes(p: Tells, with: Str) -> () { emit Mark(name: "takes {p.name} with {with}") }
+
+fn $CIn() -> () {
+let u = Tells(name: "u")
+let v = Tells(name: "v")
+$CTakes(v, u.name)
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &["takes v with u", "around v", "around u", "back"],
+        ),
+        // "a tail recursion, where a function calls itself directly", is something else:
+        // here two call each other, so each of their values stays.
+        written(
+            "inACircle",
+            r#"
+fn $COne(n: Int, last: Str) -> () {
+let v = Tells(name: "v{n}")
+emit Mark(name: "one {n} {last}")
+if n > 0 { $CTwo(n - 1, v.name) } else { () }
+}
+
+fn $CTwo(n: Int, last: Str) -> () {
+let v = Tells(name: "v{n}")
+emit Mark(name: "two {n} {last}")
+if n > 0 { $COne(n - 1, v.name) } else { () }
+}
+
+fn $C() -> () {
+$around
+$COne(2, "-")
+emit Mark(name: "back")
+}
+"#,
+            &[
+                "one 2 -",
+                "two 1 v2",
+                "one 0 v1",
+                "around v0",
+                "around v1",
+                "around v2",
+                "back",
+            ],
+        ),
+    ];
+    assert_right("reads", &cases);
+}
+
+#[test]
+fn a_tail_recursion_ends_the_scope_before_each_call() {
+    // §5.6.3 rule 1: "In a tail recursion, where a function calls itself directly, the
+    // frame is reused all the same, and such a value is released once the arguments are
+    // computed." So here a value that is only read goes as one that isn't used.
+    let rounds = [
+        "at 2",
+        "around v2",
+        "at 1",
+        "around v1",
+        "at 0",
+        "around v0",
+        "back",
+    ];
+    let cases = [
+        written(
+            "unused",
+            r#"
+fn $CIn(n: Int) -> () {
+let v = Tells(name: "v{n}")
+emit Mark(name: "at {n}")
+if n > 0 { $CIn(n - 1) } else { () }
+}
+
+fn $C() -> () {
+$around
+$CIn(2)
+emit Mark(name: "back")
+}
+"#,
+            &rounds,
+        ),
+        written(
+            "read",
+            r#"
+fn $CIn(n: Int, last: Str) -> () {
+let v = Tells(name: "v{n}")
+emit Mark(name: "at {n} {last}")
+if n > 0 { $CIn(n - 1, v.name) } else { () }
+}
+
+fn $C() -> () {
+$around
+$CIn(2, "-")
+emit Mark(name: "back")
+}
+"#,
+            &[
+                "at 2 -",
+                "around v2",
+                "at 1 v2",
+                "around v1",
+                "at 0 v1",
+                "around v0",
+                "back",
+            ],
+        ),
+        // §5.6.4: "Unlike a closure, it can call itself".
+        written(
+            "localFunction",
+            r#"
+fn $C() -> () {
+$around
+fn go(n: Int) -> () {
+let v = Tells(name: "v{n}")
+emit Mark(name: "at {n}")
+if n > 0 { go(n - one(v.name)) } else { () }
+}
+go(2)
+emit Mark(name: "back")
+}
+"#,
+            &rounds,
+        ),
+        // One value goes along through all rounds.
+        written(
+            "passed",
+            r#"
+fn $CIn(p: Tells, n: Int) -> () {
+emit Mark(name: "at {n} {p.name}")
+if n > 0 { $CIn(p, n - 1) } else { () }
+}
+
+fn $C() -> () {
+$around
+$CIn(Tells(name: "p"), 2)
+emit Mark(name: "back")
+}
+"#,
+            &["at 2 p", "at 1 p", "at 0 p", "around p", "back"],
+        ),
+        // `v` goes along and takes the place of `p`, which goes with the others.
+        written(
+            "allOfThem",
+            r#"
+fn $CIn(p: Tells, n: Int, last: Str) -> () {
+let u = Tells(name: "u{n}")
+let v = Tells(name: "v{n}")
+let w = Tells(name: "w{n}")
+emit Mark(name: "at {n} {p.name} {last}")
+if n > 0 { $CIn(v, n - 1, u.name) } else { () }
+}
+
+fn $C() -> () {
+$around
+$CIn(Tells(name: "p"), 1, "-")
+emit Mark(name: "back")
+}
+"#,
+            &[
+                "at 1 p -",
+                "around w1",
+                "around u1",
+                "around p",
+                "at 0 v1 u1",
+                "around w0",
+                "around v0",
+                "around u0",
+                "around v1",
+                "back",
+            ],
+        ),
+    ];
+    assert_right("recursion", &cases);
+}
+
+#[test]
+fn a_call_that_is_not_in_tail_position_ends_no_scope() {
+    // §13.1: a value "is held until the end of its binding's scope", and only "a call in
+    // tail position ends the scope before it starts". Something of the function comes
+    // after each of these calls.
+    let cases = [
+        written(
+            "givesAPart",
+            r#"
+fn $CIn() -> Int {
+let v = Tells(name: "v")
+divides(3) + 1
+}
+
+fn $C() -> () {
+$around
+let n = $CIn()
+emit Mark(name: "back {n}")
+}
+"#,
+            &["divides", "around v", "back 51"],
+        ),
+        written(
+            "bound",
+            r#"
+fn $CIn() -> Int {
+let v = Tells(name: "v")
+let n = divides(3)
+n
+}
+
+fn $C() -> () {
+$around
+let n = $CIn()
+emit Mark(name: "back {n}")
+}
+"#,
+            &["divides", "around v", "back 50"],
+        ),
+        // The last call of a block, but not of the function.
+        written(
+            "inBlock",
+            r#"
+fn $C() -> () {
+$around
+let n = {
+let v = Tells(name: "v")
+divides(3)
+}
+emit Mark(name: "back {n}")
+}
+"#,
+            &["divides", "around v", "back 50"],
+        ),
+        written(
+            "inRound",
+            r#"
+fn $C() -> () {
+$around
+for i in 1..2 {
+let v = Tells(name: "v{i}")
+says("working {i}")
+}
+}
+"#,
+            &["working 1", "around v1", "working 2", "around v2"],
+        ),
+        // §8.3.1: a trap handler "covers the rest of its block, including everything
+        // called from there".
+        written(
+            "underTrapHandler",
+            r#"
+fn $CIn(by: Int) -> Int {
+let v = Tells(name: "v{by}")
+on Trap { t ->
+emit Mark(name: "taken")
+7
+}
+let w = Tells(name: "w{by}")
+divides(by)
+}
+
+fn $C() -> () {
+$around
+emit Mark(name: "back {$CIn(3)}")
+emit Mark(name: "back {$CIn(1)}")
+}
+"#,
+            &[
+                "divides",
+                "around w3",
+                "around v3",
+                "back 50",
+                "divides",
+                "around w1",
+                "around v1",
+                "taken",
+                "back 7",
+            ],
+        ),
+        // The block commits after the call (§9.5), and what waited runs "in the order in
+        // which it happened inside" (§11.2).
+        written(
+            "inTransaction",
+            r#"
+fn $CIn() -> () {
+atomic {
+let v = Tells(name: "v")
+says("working")
+}
+}
+
+fn $C() -> () {
+$around
+$CIn()
+emit Mark(name: "back")
+}
+"#,
+            &["working", "around v", "back"],
+        ),
+    ];
+    assert_right("ordinary", &cases);
+}
+
+#[test]
+fn a_call_in_tail_position_does_not_grow_the_stack_whatever_the_scope_holds() {
+    // §5.6.3: "Every call in tail position is guaranteed not to grow the stack, including
+    // calls between different functions, with the one exception of rule 1", a value that
+    // the call only reads, and that only where the function doesn't call itself. A trap
+    // at the end tells which frames there are: none of the 10,000 calls before has one.
+    const DEEP: &str = r#"import std.io
+
+pub opaque type Silent(name: Str) is Immediate on Dispose silent
+fn silent(s: Silent) -> () { () }
+fn ends(n: Int) -> Int { 100 / n }
+"#;
+    common::watchdog(900, "the cases hung");
+    let made = "let v = Silent(name: \"v\")";
+    let programs = [
+        (
+            "unused",
+            "0",
+            format!(
+                "fn f(x: Int, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ f(x, n - 1) }}\n}}"
+            ),
+        ),
+        (
+            "read",
+            "0",
+            format!(
+                "fn f(x: Int, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ f(x, n - v.name.byteCount()) }}\n}}"
+            ),
+        ),
+        (
+            "passed",
+            "Silent(name: \"p\")",
+            "fn f(p: Silent, n: Int) -> Int { if n == 0 { ends(n) } else { f(p, n - 1) } }".into(),
+        ),
+        (
+            "replaced",
+            "Silent(name: \"p\")",
+            format!(
+                "fn f(p: Silent, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ f(v, n - 1) }}\n}}"
+            ),
+        ),
+        (
+            "in a closure",
+            "{ -> 1 }",
+            format!(
+                "fn f(p: () -> Int, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ f({{ -> v.name.byteCount() }}, n - 1) }}\n}}"
+            ),
+        ),
+        (
+            "unused, of two functions",
+            "0",
+            format!(
+                "fn f(x: Int, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ g(x, n - 1) }}\n}}\n\
+                 fn g(x: Int, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ f(x, n - 1) }}\n}}"
+            ),
+        ),
+        (
+            "replaced, of two functions",
+            "Silent(name: \"p\")",
+            format!(
+                "fn f(p: Silent, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ g(v, n - 1) }}\n}}\n\
+                 fn g(p: Silent, n: Int) -> Int {{\n{made}\nif n == 0 {{ ends(n) }} else {{ f(v, n - 1) }}\n}}"
+            ),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, first, functions) in &programs {
+        let main = format!("fn main() -> () {{ printLine(\"{{f({first}, 10000)}}\") }}\n");
+        let root = common::project(
+            "deep-tail",
+            &[
+                (
+                    "package.crag",
+                    "package demo 0.1\nruntime 0.0\nmain demo.app\n",
+                ),
+                ("app.crag", &format!("{DEEP}\n{functions}\n\n{main}")),
+            ],
+        );
+        for mode in ALL_MODES {
+            let ran = run_to_end(mode.command(), &root);
+            let frames = ran.err.lines().filter(|l| l.starts_with("  in "));
+            // A copy of a function in its caller is a line of its own, so there are some.
+            let few = frames.clone().count() <= 16 && !frames.clone().any(|l| l.contains("frames"));
+            let trapped = matches!(ran.ended, Ended::Exited(_))
+                && ran.err.contains("trap: division by zero")
+                && ran.err.contains("  in main");
+            if !trapped || !few {
+                let start: Vec<&str> = ran.err.lines().take(16).collect();
+                wrong.push(format!(
+                    "{name} ({mode:?}), {:?}:\n{}",
+                    ran.ended,
+                    start.join("\n")
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    assert_none(&wrong);
 }
