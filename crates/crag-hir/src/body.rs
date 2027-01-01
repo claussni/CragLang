@@ -26,14 +26,15 @@ use crag_syntax::{LeafKind, SyntaxKind as S, SyntaxNode, TokenKind as T};
 
 use crate::hir::Body;
 use crate::input::{ModuleId, Program, parse};
-use crate::items::{ItemId, ItemKind, TestId, item_tree};
+use crate::items::{Import, ItemId, ItemKind, TestId, Threading, item_tree};
 use crate::literal;
 use crate::lower::{BodySourceMap, LowerError, Lowerer, let_parts};
 use crate::scope::{Resolution, module_scope};
 
-/// What has a body: a function, a module-level `let` (through any of the
-/// values it binds), an `embed`, a test, or a type or form declaration,
-/// whose types, and a type's defaults, are lowered like one.
+/// What is lowered as a body: a function, a module-level `let` (through any
+/// of the values it binds), an `embed`, a test, or a declaration without a
+/// body whose types are lowered like one: a type, with its defaults, a form,
+/// or a C function, of which there is only the signature (§16.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, crag_db::SalsaValue)]
 pub enum Owner<'db> {
     Item(ItemId<'db>),
@@ -49,7 +50,9 @@ impl<'db> Owner<'db> {
     }
 }
 
-/// The owners of a module's bodies in source order, each `let` once.
+/// The owners of a module's bodies in source order, each `let` once. A C
+/// function is one for its signature, whose errors are reported like those
+/// of any other (§16.1).
 pub fn owners<'db>(db: &'db dyn Db, module: ModuleId) -> Vec<Owner<'db>> {
     let tree = item_tree(db, module);
     let mut owners: Vec<(u32, Owner)> = Vec::new();
@@ -62,6 +65,11 @@ pub fn owners<'db>(db: &'db dyn Db, module: ModuleId) -> Vec<Owner<'db>> {
         );
         if owns || first_of_let {
             owners.push((item.decl, Owner::Item(item.id)));
+        }
+    }
+    for import in &tree.imports {
+        if let Import::C { functions, .. } = import {
+            owners.extend(functions.iter().map(|f| (f.decl, Owner::Item(f.id))));
         }
     }
     owners.extend(tree.tests.iter().map(|t| (t.decl, Owner::Test(t.id))));
@@ -125,6 +133,17 @@ pub fn lower_body<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> 
                 .skip_while(|n| n.kind() != S::ParamList)
                 .nth(1)
                 .map(|t| lower.type_node(&t));
+            lower.c_markers(&node, &["Errno"], "only `Errno` marks a C function");
+            // The library's marker is reported once, with the first
+            // function of its import.
+            let first = c.is_some_and(|(_, index)| index == 0);
+            if let Some(import) = node.parent().filter(|_| first) {
+                lower.c_markers(
+                    &import,
+                    &[Threading::Safe, Threading::Unsafe, Threading::Bound].map(Threading::name),
+                    "only `ThreadSafe`, `ThreadUnsafe` or `ThreadBound` marks a C library",
+                );
+            }
         }
         S::LetDecl => {
             let parts = let_parts(&node);
@@ -164,6 +183,15 @@ pub fn lower_body<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> 
 #[crag_db::tracked(returns(ref))]
 pub fn hir_body<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> Body<'db> {
     lower_body(db, program, owner).body.clone()
+}
+
+/// Whether a form is a resource form: one of its functions is marked
+/// `consume` (§23.2).
+pub fn is_resource_form<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) -> bool {
+    hir_body(db, program, Owner::Item(form))
+        .form
+        .as_ref()
+        .is_some_and(|f| f.slots.iter().any(|s| s.consume))
 }
 
 /// The prefixes declared by the functions in a module's scope (§8.5),

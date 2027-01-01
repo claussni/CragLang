@@ -141,6 +141,9 @@ pub struct TypeDecl<'db> {
     /// Its markers by name, each with whether it is negated: `is not F`
     /// forbids the form `F` (§3.11).
     pub markers: Vec<(Name<'db>, bool)>,
+    /// Whether its `is` clause has a name that is not in scope, which is
+    /// reported and may have been meant as a protocol.
+    pub unknown_marker: bool,
     /// Its value conditions, checked in order (§3.10.1).
     pub conditions: Vec<Condition<'db>>,
     /// What the conditions see: `this`, the whole value, and each field
@@ -797,17 +800,19 @@ pub enum Marker {
 }
 
 impl Marker {
+    /// Every marker that describes types, in the order of §3.11.
+    pub const ALL: [Marker; 7] = [
+        Marker::Solid,
+        Marker::Pure,
+        Marker::Secret,
+        Marker::Storable,
+        Marker::Immediate,
+        Marker::Deferred,
+        Marker::Resource,
+    ];
+
     pub fn from_name(name: &str) -> Option<Marker> {
-        match name {
-            "Solid" => Some(Marker::Solid),
-            "Pure" => Some(Marker::Pure),
-            "Secret" => Some(Marker::Secret),
-            "Storable" => Some(Marker::Storable),
-            "Immediate" => Some(Marker::Immediate),
-            "Deferred" => Some(Marker::Deferred),
-            "Resource" => Some(Marker::Resource),
-            _ => None,
-        }
+        Marker::ALL.into_iter().find(|m| m.name() == name)
     }
 
     pub fn name(self) -> &'static str {

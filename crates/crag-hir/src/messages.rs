@@ -136,6 +136,7 @@ pub fn lower_message(db: &dyn Db, error: &LowerError) -> (Range<u32>, String) {
             range.clone(),
             "only `Pure` marks a function or a function type".into(),
         ),
+        LowerError::NotAMarker { message, range } => (range.clone(), message.clone()),
         LowerError::BindElse { range, .. } => (
             range.clone(),
             "only a `dur` or an `ext` binding takes an `else` part here".into(),
@@ -196,6 +197,7 @@ pub fn lower_code(error: &LowerError) -> DiagCode {
         LowerError::ExpectedType { .. } => crag_diag::EXPECTED_TYPE,
         LowerError::ExpectedValue { .. } => crag_diag::EXPECTED_VALUE,
         LowerError::Marker { .. } => crag_diag::MISPLACED_MARKER,
+        LowerError::NotAMarker { .. } => crag_diag::NOT_A_MARKER,
         LowerError::BindElse { .. } => crag_diag::BIND_ELSE,
         LowerError::ClosureElse { .. } => crag_diag::CLOSURE_ELSE,
     }
