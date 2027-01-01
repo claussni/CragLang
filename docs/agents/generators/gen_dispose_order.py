@@ -303,9 +303,16 @@ for q in range(4):
     e=dict(os.environ); e.pop('CRAG_OPT',0); e.pop('CRAG_TORTURE',0)
     if q&1: e['CRAG_OPT']='1'
     if q&2: e['CRAG_TORTURE']='1'
-    try: p=subprocess.run([bin_,'run'],cwd=d,env=e,capture_output=True,text=True,timeout=60)
-    except subprocess.TimeoutExpired: print(f'##### {seed} mode {q} HANG'); bad=1; continue
-    L=p.stdout.splitlines()
+    # No conflict while an attempt spins: `emit retry` is rightly not heard, the task runs on. That tells
+    # nothing, so it runs again, spinning twice as long. If it never conflicts, that is reported.
+    for spin in (300,600,1200,2400,4800,9600):
+        open(d+'/app.crag','w').write(src.replace('spins(300 ',f'spins({spin} '))
+        try: p=subprocess.run([bin_,'run'],cwd=d,env=e,capture_output=True,text=True,timeout=60)
+        except subprocess.TimeoutExpired: p=None; break
+        L=p.stdout.splitlines()
+        if not(can and way=='retry' and p.returncode==0 and 'ran on' in L): break
+        print(f'{seed} mode {q}: no conflict with spin {spin}',file=sys.stderr)
+    if p is None: print(f'##### {seed} mode {q} HANG'); bad=1; continue
     if p.returncode or L!=want:
         i=next((i for i,(a,b) in enumerate(zip(L,want)) if a!=b),min(len(L),len(want)))
         print(f'##### {seed} mode {q} st {p.returncode} line {i}: got {L[max(0,i-1):i+4]} want {want[max(0,i-1):i+4]} {p.stderr[:300] if p.returncode else ""}'); bad=1
