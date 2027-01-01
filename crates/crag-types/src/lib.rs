@@ -50,7 +50,7 @@ mod transport;
 mod ty;
 
 use crag_db::Db;
-use crag_hir::{ItemKind, ModuleId, Owner, Program, owners};
+use crag_hir::{ItemKind, ModuleId, Owner, Program, c_function, owners};
 
 pub use canonical::{TypeHash, type_hash};
 pub use case::{ListLen, Value};
@@ -147,6 +147,14 @@ pub fn module_type_errors<'db>(
         .map(|(item, e)| (Owner::Item(*item), e.clone()))
         .collect();
     for owner in owners(db, module) {
+        // `c_errors` checks the types of C functions. The general checks
+        // would refuse a plain `CPtr` for its missing argument, although it
+        // "is `void*`" (§16.2), which the checker doesn't know yet.
+        if let Owner::Item(item) = owner
+            && c_function(db, item).is_some()
+        {
+            continue;
+        }
         if let Owner::Item(item) = owner
             && *item.kind(db) == ItemKind::Type
         {

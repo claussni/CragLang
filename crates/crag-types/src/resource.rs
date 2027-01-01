@@ -59,8 +59,8 @@ use std::collections::{HashMap, HashSet};
 use crag_db::Db;
 use crag_hir::{
     BindingId, BindingKind, Body, Expr, ExprId, FieldArg, ItemId, ItemKind, Marker, ModuleId, Name,
-    Owner, Polarity, Program, Resolution, Stmt, StrPart, TypeRef, TypeRefId, hir_body, item_tree,
-    module_scope, type_identity,
+    Owner, Polarity, Program, Resolution, Stmt, StrPart, TypeRef, TypeRefId, hir_body,
+    is_resource_form, item_tree, module_scope, type_identity,
 };
 
 use crate::def::{TypeDefKind, TypeLowerer, signature, type_def, type_header};
@@ -80,10 +80,7 @@ use crate::ty::{Builtin, Ty, TyKind};
 /// `consume` (§23.2).
 #[crag_db::tracked(returns(copy))]
 pub fn resource_form<'db>(db: &'db dyn Db, program: Program, form: ItemId<'db>) -> bool {
-    hir_body(db, program, Owner::Item(form))
-        .form
-        .as_ref()
-        .is_some_and(|f| f.slots.iter().any(|s| s.consume))
+    is_resource_form(db, program, form)
 }
 
 /// The resource forms a type names in its own `is` clause, which make it

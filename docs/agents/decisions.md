@@ -2493,12 +2493,16 @@ Format:
   functions out, so nothing read those errors: an unknown type in a C signature
   was accepted without a word.
 - Decision: `crag_hir::owners` lists C functions too, at the place of their
-  import. So all lowering errors of a C signature are reported: E0517, E0202 for
-  an unknown type, and E0110 for a parameter that takes a name in scope, as for
-  any other function.
+  import. So the lowering errors of a C signature are reported, such as E0517
+  for a marker and E0202 for an unknown type.
+- Decision: the parameter names of a C signature aren't checked, neither against
+  the names in scope nor against each other, as before. What the rule should be
+  is an open question with the maintainer.
+- Decision: the general type checks leave C functions out, as before, and only
+  the checks of C imports (`c_errors`) report errors of their types. The general
+  ones would refuse a plain `CPtr` (§16.2), which isn't supported yet.
 - Decision: the library's clause is checked with the import's first function. An
   import without functions has no owner, so its clause isn't checked.
 - Alternatives: reporting only E0517 of C functions, in the driver's diagnostics
   and in the receiver of code, which the plan doesn't touch.
-- By: implementer, 2027-01-01; E0110 for parameter names of C signatures awaits
-  the maintainer's word
+- By: implementer, 2027-01-01, corrected after review

@@ -34,7 +34,7 @@ use std::ops::Range;
 use crag_db::Db;
 use crag_syntax::{LeafKind, SyntaxKind as S, SyntaxNode, SyntaxToken, TokenKind as T};
 
-use crate::body::Owner;
+use crate::body::{Owner, is_resource_form};
 use crate::hir::*;
 use crate::input::Program;
 use crate::items::{ItemId, ItemKind, Name, form_slots};
@@ -724,6 +724,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
         };
         let negated = marker.tokens().any(|t| t.kind() == LeafKind::Token(T::Not));
         let plain = child(&ty, S::TypeArgs).is_none();
+        let is_resource = |form: &ItemId<'db>| is_resource_form(self.db, self.program, *form);
         let another_kind = || {
             let text = ty.text();
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -742,7 +743,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
                 let param = self.type_scopes.iter().any(|(n, _)| *n == name);
                 match self.scope.resolve(name) {
                     _ if param => another_kind(),
-                    Some(Resolution::Form(form)) => match (self.resource_form(*form), negated) {
+                    Some(Resolution::Form(form)) => match (is_resource(form), negated) {
                         (false, true) => Ok(name),
                         (true, false) if plain => Ok(name),
                         (true, false) => another_kind(),
@@ -784,14 +785,6 @@ impl<'a, 'db> Lowerer<'a, 'db> {
         }
     }
 
-    /// Whether one of a form's functions is marked `consume` (§23.2).
-    fn resource_form(&self, form: ItemId<'db>) -> bool {
-        crate::body::hir_body(self.db, self.program, Owner::Item(form))
-            .form
-            .as_ref()
-            .is_some_and(|f| f.slots.iter().any(|s| s.consume))
-    }
-
     /// The `is` clause of a C signature or a `cLib` import, which takes
     /// only the markers given (§16.3, §16.4).
     pub(crate) fn c_markers(&mut self, node: &SyntaxNode, allowed: &[&str], message: &str) {
@@ -828,6 +821,15 @@ impl<'a, 'db> Lowerer<'a, 'db> {
             // A default may use the parameters before it.
             let default = nodes.next().map(|n| self.boundary(&n));
             let binding = match ident(&param) {
+                // The parameter names of a C signature aren't checked
+                // against the names in scope or each other, as those of a
+                // form's functions aren't: nothing is bound to them.
+                Some(token) if node.kind() == S::CSig => {
+                    let name = self.name(token.text());
+                    let binding = self.alloc_binding(Some(name), BindingKind::Param, token.range());
+                    self.declare(name, binding);
+                    binding
+                }
                 Some(token) => self.bind_token(&token, BindingKind::Param),
                 None => self.alloc_binding(None, BindingKind::Param, param.range()),
             };
