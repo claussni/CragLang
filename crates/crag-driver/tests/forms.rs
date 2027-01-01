@@ -862,7 +862,7 @@ fn wrong_group(name: &str, app: &str, missing: &[&str]) -> Option<String> {
                 && code == "E0472"
                 && (text.contains("// @link") || text.contains("// @close"))
                 && [
-                    "show", "equals", "compare", "close", "told", "convert", "step", "size",
+                    "show", "equals", "compare", "close", "told", "convert", "step", "size", "pick",
                 ]
                 .iter()
                 .all(|name| after.contains(&format!("`{name}`")) == missing.contains(name))
@@ -999,6 +999,18 @@ fn an_effect_in_a_cycle_reaches_a_pure_function() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is wrong with the programs, as `wrong_prints`, where only the first is run: for
+/// the same declarations in several orders, as the order changes only what is refused.
+fn wrong_orders(programs: &[(String, String)], expected: &str) -> Vec<String> {
+    let (first, others) = programs.split_at(1);
+    let refused = others
+        .iter()
+        .filter_map(|(name, app)| wrong_places(name, &[("app.crag", app)], &[]));
+    let mut wrong = wrong_prints(first, expected);
+    wrong.extend(refused);
+    wrong
 }
 
 /// The program with its declarations in every order, each with its number.
@@ -1968,4 +1980,396 @@ fn a_lifecycle_handler_may_give_the_error_its_form_allows() {
         &[("app.crag", &refused), ("level.txt", "")],
         &[],
     );
+}
+
+/// Two overloads of `risk`, two of `f`, and `make`, whose result is not written. Which
+/// `risk` the call in `f` means is known once the type of `make` is. In place of `@E` is
+/// a first statement of the `risk` that the call does not mean, and of `$C` the call.
+const CHOSEN: [&str; 3] = [
+    "fn risk(s: Sub) -> Int {\n@E  s.m\n}\n\nfn risk(b: Base) -> Int { b.n }\n",
+    "fn f(s: Str) -> Int { s.byteCount() }\n\n\
+     fn f(n: Int) -> Int {\n  if n > 0 { f(n - 1) } else {\n    $C\n  }\n}\n",
+    "fn make(s: Str) { Base(n: f(s)) }\n",
+];
+
+const BASES: &str = "type Base(n: Int)\n\ntype Sub(..Base, m: Int)\n\n";
+
+/// What `risk(s: Sub)` has of its own: nothing, an error or an effect.
+const FIRSTS: [(&str, &str); 3] = [
+    ("none", ""),
+    ("odd", "  if s.m == 0 { return Odd(n: 1) }\n"),
+    ("io", "  printLine(\"sub\")\n"),
+];
+
+/// The ways to write the call of `risk`.
+const RISKS: [(&str, &str); 4] = [
+    ("call", "risk(make(\"ab\"))"),
+    ("method", "make(\"ab\").risk()"),
+    ("type", "Int.risk(make(\"ab\"))"),
+    ("bound", "let b = make(\"ab\")\n    risk(b)"),
+];
+
+const CLEAN: &str = "fn clean(n: Int) -> Int is Pure { f(n) }\n\n\
+                     fn main() -> () {\n  let x: Int = f(2)\n  \
+                     printLine(\"{x} {clean(2)}\")\n}\n";
+
+/// `CHOSEN` with its statement and call in place, also with each pair of overloads the
+/// other way round.
+fn chosen(first: &str, call: &str) -> [[String; 3]; 2] {
+    let parts = CHOSEN.map(|part| part.replace("@E", first).replace("$C", call));
+    let turned = parts.each_ref().map(|part| match part.split_once("\n\n") {
+        Some((one, two)) => format!("{two}\n{one}\n"),
+        None => part.clone(),
+    });
+    [parts, turned]
+}
+
+#[test]
+fn an_overload_that_is_not_chosen_adds_nothing_to_a_recursive_group() {
+    // §3.13.2: the error unions of a recursive group "start empty and grow by the errors
+    // the bodies produce until nothing changes", and "The effects of a recursive group
+    // are inferred the same way, starting from none". §3.14: "A function's effects are
+    // the union of its body's effects, including those of everything it calls." §5.6.1:
+    // "A call is resolved statically from argument types". `make` gives a `Base`, which
+    // is no `Sub`, so no body of the group produces what `risk(s: Sub)` has. `f("ab")`
+    // is 2, and so is all that is made of it.
+    let mut wrong = Vec::new();
+    for (what, first) in FIRSTS {
+        for (way, call) in RISKS {
+            let mut programs = Vec::new();
+            for (turn, parts) in chosen(first, call).iter().enumerate() {
+                let parts = parts.each_ref().map(String::as_str);
+                let name = format!("unchosen-{what}-{way}-{turn}");
+                let mut all = orders(&name, parts, &format!("{BASES}{CLEAN}"));
+                if way != "call" {
+                    all.truncate(1);
+                }
+                programs.extend(all);
+            }
+            wrong.extend(wrong_orders(&programs, "2 2\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_overload_of_another_module_that_is_not_chosen_adds_nothing_either() {
+    // As above. §5.6.1: "the most specific wins, wherever each is declared: in the
+    // module, in an imported module or in the prelude."
+    let head = "import std.io\n\n";
+    let app_head = "import std.io\nimport demo.lib\n\n";
+    let public = |text: &str| {
+        let text = text.replace("\nfn ", "\npub fn ");
+        text.replace("\ntype ", "\npub type ")
+    };
+    let types = public(&format!("\n{ODD}{BASES}"));
+    let mut wrong = Vec::new();
+    for (what, first) in FIRSTS {
+        for (turn, [risk, f, make]) in chosen(first, RISKS[0].1).iter().enumerate() {
+            let (pub_risk, pub_f) = (public(&format!("\n{risk}")), public(&format!("\n{f}")));
+            let (of_text, of_int) = {
+                let (one, two) = f.split_once("\n\n").unwrap();
+                if turn == 0 { (one, two) } else { (two, one) }
+            };
+            let of_text = public(&format!("\n{of_text}\n"));
+            for (split, lib, app) in [
+                // The functions of the group are in `app`.
+                ("risk", pub_risk.clone(), format!("{f}\n{make}\n{CLEAN}")),
+                // One overload of `f` is in each module.
+                (
+                    "both",
+                    format!("{pub_risk}{of_text}"),
+                    format!("{make}\n{of_int}\n{CLEAN}"),
+                ),
+                // `app` only uses the group.
+                ("all", format!("{pub_risk}{make}{pub_f}"), CLEAN.to_string()),
+            ] {
+                let name = format!("unchosen-modules-{what}-{split}-{turn}");
+                let lib = format!("{head}{types}{lib}");
+                let app = format!("{app_head}{app}");
+                let modules = [("app.crag", app.as_str()), ("lib.crag", lib.as_str())];
+                wrong.extend(
+                    wrong_places(&name, &modules, &[])
+                        .or_else(|| modules_run_wrong(&name, &modules, "2 2\n")),
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_recursive_group_has_nothing_of_another_one() {
+    // As above, beside two functions that have an error and an effect, and call only
+    // each other.
+    let other = "fn ping(n: Int) -> Int {\n  if n == 0 { return Odd(n: 1) }\n  pong(n - 1)\n}\n\n\
+                 fn pong(n: Int) -> Int {\n  printLine(\"pong\")\n  ping(n)\n}\n";
+    let mut wrong = Vec::new();
+    for (what, first) in FIRSTS {
+        for (turn, [risk, f, make]) in chosen(first, RISKS[0].1).iter().enumerate() {
+            let group = format!("{f}\n{make}");
+            let rest = format!("{BASES}{CLEAN}");
+            let name = format!("unchosen-beside-{what}-{turn}");
+            let programs = orders(&name, [risk, &group, other], &rest);
+            wrong.extend(wrong_orders(&programs, "2 2\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_overload_that_is_chosen_adds_what_it_has_to_a_recursive_group() {
+    // The other side of the tests above: here `make` gives a `Sub`, and §5.6.1: "A member
+    // beats its set". So the body of `f` produces the error, which the result it states
+    // does not have (§8.1), and the effect.
+    let uses = "fn uses() -> () {\n  let x: Int = f(2) // @odd\n}\n\n\
+                fn clean(n: Int) -> Int is Pure {\n  f(n) // @io\n}\n";
+    let mut programs = Vec::new();
+    for (what, first) in FIRSTS {
+        let code = match what {
+            "odd" => "E0301",
+            _ => "E0601",
+        };
+        let uses = uses.replace(&format!("// @{what}\n"), &format!("// !{code}\n"));
+        for (way, call) in RISKS {
+            for (turn, [risk, f, _]) in chosen(first, call).iter().enumerate() {
+                let parts = [risk, f, "fn make(s: Str) { Sub(n: f(s), m: 1) }\n"];
+                let name = format!("chosen-{what}-{way}-{turn}");
+                let mut all = orders(&name, parts, &format!("{BASES}{uses}"));
+                if way != "call" {
+                    all.truncate(1);
+                }
+                programs.extend(all);
+            }
+        }
+    }
+    all_refused(&programs, &[]);
+}
+
+/// `links` functions that call each other in a circle. One of them gives the first of
+/// `errors` error types, and passes what comes back to `up`, which makes each error type
+/// into the next. So the errors of the group grow once for every time around.
+fn growing(errors: usize, links: usize, turned: bool) -> String {
+    let mut functions = vec!["fn up(n: Int) -> Int { n }\n".to_string()];
+    for at in 1..errors {
+        let next = at + 1;
+        functions.push(format!(
+            "fn up(e: E{at}) -> Int {{\n  if e.n == 9 {{ return E{next}(n: 0) }}\n  e.n\n}}\n"
+        ));
+    }
+    functions.push(format!("fn up(e: E{errors}) -> Int {{ e.n }}\n"));
+    functions.push(
+        "fn r1(n: Int) -> Int {\n  if n == 0 { return E1(n: 7) }\n  up(r2(n - 1))\n}\n".into(),
+    );
+    for at in 2..=links {
+        let next = at % links + 1;
+        functions.push(format!("fn r{at}(n: Int) -> Int {{ r{next}(n) }}\n"));
+    }
+    if turned {
+        functions.reverse();
+    }
+    let types: Vec<String> = (1..=errors)
+        .map(|at| format!("type E{at}(..Error, n: Int)\n"))
+        .collect();
+    format!(
+        "import std.io\n\n{}\n{}\nfn main() -> () {{\n  case r1(1) {{\n    \
+         v: Int -> printLine(\"{{v}}\")\n    _ -> printLine(\"failed\")\n  }}\n}}\n",
+        types.concat(),
+        functions.join("\n")
+    )
+}
+
+#[test]
+fn a_recursive_group_settles_however_many_errors_it_gathers() {
+    // §3.13.2: the error unions "grow by the errors the bodies produce until nothing
+    // changes. Members only accumulate from a finite set of declared types, so this
+    // terminates." No number of steps is named. Every function states its success type
+    // (§3.13.1). `r1(0)` gives `E1(n: 7)`, of which `up` makes 7: §4.6, "When a function
+    // is called with a union value and an overload exists for every member, the call
+    // dispatches on the value's tag."
+    let mut programs = Vec::new();
+    for (errors, links) in [(5, 12), (14, 12), (14, 3), (5, 40), (24, 16)] {
+        for turned in [false, true] {
+            let name = format!("growing-{errors}-{links}-{turned}");
+            programs.push((name, growing(errors, links, turned)));
+        }
+    }
+    all_print(&programs, "7\n");
+}
+
+/// A type without fields that reads `limit` when a value is made, by its condition, or
+/// goes, by its handler.
+const MARKS: [(&str, &str); 2] = [
+    ("condition", "type Mark() where limit > 0 // !E0473\n"),
+    (
+        "handler",
+        "opaque type Mark()\n  on Dispose { m -> printLine(\"gone {limit}\") } // !E0473\n",
+    ),
+];
+
+#[test]
+fn a_value_that_makes_a_record_without_fields_depends_on_what_that_runs() {
+    // §3.2: such a type has "exactly one value, written by its name", so `Mark` is a
+    // value of it, as `Mark()` is where that may be written. §3.10.1: a value that is
+    // constructed is checked by its `where` condition. §11.5: "When a value is removed,
+    // the runtime runs its `Dispose[T]` handler". §5.5: module-level values "are
+    // evaluated at compile time or once on first use". So `limit` needs `made`, which
+    // needs `limit`. It is reported where `limit` is read. Only a check is asked for: a
+    // program that is accepted here calls itself without end.
+    let mut wrong = Vec::new();
+    for (what, mark) in MARKS {
+        for (way, statement, rest) in [
+            ("binding", "let m = $M", ""),
+            (
+                "argument",
+                "let m = take($M)",
+                "fn take(m: Mark) -> Int { 1 }\n",
+            ),
+            ("field", "let m = Box(m: $M)", "type Box(m: Mark)\n"),
+            (
+                "default",
+                "let m = Box(n: 1)",
+                "type Box(n: Int, m: Mark = $M)\n",
+            ),
+            ("list", "let m = [$M]", ""),
+            ("result", "let m = give()", "fn give() -> Mark { $M }\n"),
+            (
+                "branch",
+                "let m: Int | Mark = if 1 == 1 { $M } else { 1 }",
+                "",
+            ),
+        ] {
+            for (written, value) in [("name", "Mark"), ("call", "Mark()")] {
+                let made = format!("fn made() -> Int {{\n  {statement}\n  1\n}}\n");
+                let made = made.replace("$M", value);
+                let rest = format!("{}\nfn main() -> () {{ }}\n", rest.replace("$M", value));
+                let name = format!("fieldless-{what}-{way}-{written}");
+                let mut programs = orders(&name, [mark, "let limit = made()\n", &made], &rest);
+                if way != "binding" {
+                    programs.truncate(1);
+                }
+                for (name, app) in programs {
+                    wrong.extend(wrong_places(&name, &[("app.crag", &app)], &[]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_record_without_fields_that_is_only_named_as_a_type_runs_nothing() {
+    // §5.5, as above: nothing here makes a `Mark`, so `limit` does not need itself. In a
+    // type and in a pattern (§7.2) the name is no value.
+    let mut wrong = Vec::new();
+    for (what, mark) in MARKS {
+        let mark = mark.replace(" // !E0473", "");
+        let made = "fn made() -> Int {\n  let x: Int | Mark = 1\n  \
+                    case x {\n    n: Int -> n\n    Mark -> 2\n  }\n}\n";
+        let main = "fn main() -> () { printLine(\"{limit}\") }\n";
+        let parts = [&mark, "let limit = made()\n", made];
+        let programs = orders(&format!("fieldless-type-{what}"), parts, main);
+        wrong.extend(wrong_orders(&programs, "1\n"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two overloads of `size`, of which the one for `K` calls `step`.
+const SIZES: &str = "type K(n: Int)\n\nfn size(s: Str) -> Int { s.byteCount() }\n\n\
+                     fn size(k: K) { step(k.n) }\n";
+
+/// The ways `step` gives `size` a value: `$V`.
+const GIVEN: [(&str, &str); 5] = [
+    ("plain", "size($V) // @close"),
+    ("argument", "Int.size($V) // @close"),
+    ("bound", "let v = $V // @close\n  Int.size(v) // @close"),
+    (
+        "arm",
+        "Int.size(case n { // @close\n    0 -> $V // @close\n    _ -> \"cd\"\n  })",
+    ),
+    (
+        "pattern",
+        "case $V { // @close\n    v: Str -> Int.size(v) // @close\n  }",
+    ),
+];
+
+#[test]
+fn a_recursive_group_has_only_the_functions_whose_types_depend_on_each_other() {
+    // §3.13.1: "Functions form a recursive group when inferring their success types
+    // depends on each other, including through every overload the return-type filter must
+    // compare", and "the diagnostic names every member missing one and the call that links
+    // them". `pick` and `step` call each other. `pick` gives a `Str`, which `size(k: K)`
+    // does not take (§5.6.1: "A call is resolved statically from argument types"), so
+    // `step` does not depend on it, and the other `size` states its type.
+    let mut wrong = Vec::new();
+    for (way, body) in GIVEN {
+        for written in [[false, false], [false, true], [true, false], [true, true]] {
+            let missing: Vec<&str> = ["pick", "step"]
+                .into_iter()
+                .zip(written)
+                .filter_map(|(name, written)| (!written).then_some(name))
+                .collect();
+            let results = [" -> Str", " -> Int"];
+            let [of_pick, of_step] = [0, 1].map(|at| if written[at] { results[at] } else { "" });
+            let pick = format!(
+                "fn pick(n: Int){of_pick} {{\n  \
+                 if n > 0 {{ let m = step(n - 1) }} // @link\n  \"ab\"\n}}\n"
+            );
+            let body = body.replace("$V", "pick(n)");
+            let step = format!("fn step(n: Int){of_step} {{\n  {body}\n}}\n");
+            let main = "fn main() -> () { printLine(\"{size(K(n: 2)) > 0}\") }\n";
+            let name = format!("depends-{way}-{}", missing.join("-"));
+            let mut programs = orders(&name, [SIZES, &pick, &step], main);
+            if way != "argument" {
+                programs.truncate(1);
+            }
+            if missing.is_empty() {
+                wrong.extend(wrong_orders(&programs, "True\n"));
+                continue;
+            }
+            for (name, app) in &programs {
+                wrong.extend(wrong_group(name, app, &missing));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_argument_that_is_not_defined_makes_no_function_recursive() {
+    // §3.13.1, as above: whether `step` is in a group with `size(k: K)` depends on
+    // whether that overload takes the argument (§5.6.1, as above). With a `Str` it does
+    // not, and the program is correct. An undefined name has no type, so nothing says
+    // that the functions are recursive, and the only error is the name.
+    let mut wrong = Vec::new();
+    let main = "fn main() -> () { }\n";
+    let mut programs = Vec::new();
+    for (way, body) in GIVEN {
+        for (value, code) in [("\"ab\"", ""), ("nope", " // !E0201")] {
+            // The name is refused on the line that has it.
+            let lines = body.lines().map(|line| match line.contains("$V") {
+                true => line.replace("$V", value).replace(" // @close", code),
+                false => line.to_string(),
+            });
+            let body = lines.collect::<Vec<_>>().join("\n");
+            let step = format!("fn step(n: Int) {{\n  {body}\n}}\n");
+            programs.push((format!("undefined-{way}-{}", value.trim_matches('"')), step));
+        }
+    }
+    for (way, step) in [
+        ("type", "fn step(n: Nope) { // !E0202\n  Int.size(n)\n}\n"),
+        (
+            "arm-type",
+            "fn step(n: Int) {\n  case n {\n    v: Nope -> Int.size(v) // !E0202\n    \
+             _ -> 1\n  }\n}\n",
+        ),
+    ] {
+        programs.push((format!("undefined-{way}"), step.to_string()));
+    }
+    for (name, step) in &programs {
+        for (name, app) in orders(name, [SIZES, step, main], "") {
+            wrong.extend(wrong_places(&name, &[("app.crag", &app)], &[]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
