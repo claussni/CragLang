@@ -26,7 +26,7 @@ use crag_syntax::{LeafKind, SyntaxKind as S, SyntaxNode, TokenKind as T};
 
 use crate::hir::Body;
 use crate::input::{ModuleId, Program, parse};
-use crate::items::{ItemId, ItemKind, TestId, item_tree};
+use crate::items::{Import, ItemId, ItemKind, TestId, item_tree};
 use crate::literal;
 use crate::lower::{BodySourceMap, LowerError, Lowerer, let_parts};
 use crate::scope::{Resolution, module_scope};
@@ -49,7 +49,9 @@ impl<'db> Owner<'db> {
     }
 }
 
-/// The owners of a module's bodies in source order, each `let` once.
+/// The owners of a module's bodies in source order, each `let` once. A C
+/// function is one for its signature, whose errors are reported like those
+/// of any other (§16.1).
 pub fn owners<'db>(db: &'db dyn Db, module: ModuleId) -> Vec<Owner<'db>> {
     let tree = item_tree(db, module);
     let mut owners: Vec<(u32, Owner)> = Vec::new();
@@ -62,6 +64,11 @@ pub fn owners<'db>(db: &'db dyn Db, module: ModuleId) -> Vec<Owner<'db>> {
         );
         if owns || first_of_let {
             owners.push((item.decl, Owner::Item(item.id)));
+        }
+    }
+    for import in &tree.imports {
+        if let Import::C { functions, .. } = import {
+            owners.extend(functions.iter().map(|f| (f.decl, Owner::Item(f.id))));
         }
     }
     owners.extend(tree.tests.iter().map(|t| (t.decl, Owner::Test(t.id))));

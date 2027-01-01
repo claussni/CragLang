@@ -2486,3 +2486,19 @@ Format:
 - Alternatives: `is not Closable` allowed and without effect, apart from E0512
   for a function `close` of that type, as before.
 - By: maintainer, 2027-01-01 (recorded by the session; plan `unknown-markers`)
+
+## 2027-01-01: A C function is an owner of its signature (plan `unknown-markers`)
+- Context: §16.1, §16.3, §16.4, §5.4. The plan reports a refused marker of a
+  `cLib` import with the lowering errors of its C functions. But `owners` left C
+  functions out, so nothing read those errors: an unknown type in a C signature
+  was accepted without a word.
+- Decision: `crag_hir::owners` lists C functions too, at the place of their
+  import. So all lowering errors of a C signature are reported: E0517, E0202 for
+  an unknown type, and E0110 for a parameter that takes a name in scope, as for
+  any other function.
+- Decision: the library's clause is checked with the import's first function. An
+  import without functions has no owner, so its clause isn't checked.
+- Alternatives: reporting only E0517 of C functions, in the driver's diagnostics
+  and in the receiver of code, which the plan doesn't touch.
+- By: implementer, 2027-01-01; E0110 for parameter names of C signatures awaits
+  the maintainer's word
