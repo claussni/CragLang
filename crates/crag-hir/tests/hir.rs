@@ -19,7 +19,9 @@ extern crate crag_db as salsa;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crag_db::{Db, RootDatabase, Setter};
-use crag_hir::{LowerError, ModuleId, Owner, Program, hir_body, lower_body, owners, pretty};
+use crag_hir::{
+    LowerError, ModuleId, Owner, Program, hir_body, lower_body, lower_message, owners, pretty,
+};
 
 const PRELUDE: &str = r#"pub type Int
 pub type Str
@@ -59,6 +61,7 @@ fn lower(text: &str) -> (Vec<String>, Vec<String>) {
         let lowered = lower_body(&db, program, owner);
         bodies.push(pretty(&db, &lowered.body));
         for error in &lowered.errors {
+            let (message_range, message) = lower_message(&db, error);
             let (what, range) = match error {
                 LowerError::Unresolved { name, range } => (format!("unresolved {name}"), range),
                 LowerError::UnknownType { name, range } => (format!("unknown type {name}"), range),
@@ -68,7 +71,6 @@ fn lower(text: &str) -> (Vec<String>, Vec<String>) {
                 }
                 LowerError::UnnamedField { range } => ("unnamed field".into(), range),
                 LowerError::Literal { message, range } => (message.clone(), range),
-                LowerError::Embed { message, range } => (message.clone(), range),
                 LowerError::UnknownPrefix { text, range } => {
                     (format!("unknown prefix {text}"), range)
                 }
@@ -92,6 +94,8 @@ fn lower(text: &str) -> (Vec<String>, Vec<String>) {
                     format!("closure else {}", name.as_deref().unwrap_or("_")),
                     range,
                 ),
+                // The rest give the text that the compiler shows.
+                _ => (message, &message_range),
             };
             errors.push(format!("line {}: {what}", line(range.start)));
         }
