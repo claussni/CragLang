@@ -2473,3 +2473,16 @@ Format:
 - Alternatives: the whole recursive group.
 - By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 of the live
   specification, revision 1247)
+
+## 2027-01-01: What an `is` clause may name (ruling 59)
+- Context: §3.10, §3.11, §16.3, §16.4, §23.2. A name without a meaning in an
+  `is` clause was ignored. The specification lists what may stand there but has
+  no sentence that says another name is an error, and doesn't say whether a type
+  may ban a protocol.
+- Decision: any other name is a compile error, on a type, on a `cLib` import and
+  on a C signature. `is not` takes forms and markers for types. A protocol
+  (today a resource form) can't be banned: a type has one only by naming it, so
+  there is nothing to forbid. `is Flat` (A11.4) stays valid.
+- Alternatives: `is not Closable` allowed and without effect, apart from E0512
+  for a function `close` of that type, as before.
+- By: maintainer, 2027-01-01 (recorded by the session; plan `unknown-markers`)
