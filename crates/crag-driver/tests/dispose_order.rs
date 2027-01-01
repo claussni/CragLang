@@ -707,9 +707,13 @@ emit Mark(name: "back {n}")
 "#,
             &["takes v", "back 1", "around v"],
         ),
-        // The last use gives the block its value.
+        // The last use gives the block its value. The call isn't in tail position, as the
+        // handler is still there: it "covers the rest of its block, including everything
+        // called from there", and ends "at its place in that order" (§11.3, §13.1). So
+        // the scope ends after the call; without the handler, §5.6.3 ends it before
+        // (`a_call_in_tail_position_ends_the_scope_before_it_starts`).
         written(
-            "tail",
+            "lastUnderHandler",
             r#"
 fn $CIn() -> Int {
 let v = Tells(name: "v")

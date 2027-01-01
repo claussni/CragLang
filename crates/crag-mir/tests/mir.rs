@@ -63,8 +63,13 @@ fn mir_of(text: &str, steps: bool) -> String {
 
 /// As `mir_of`, in a tier.
 fn mir_in(text: &str, steps: bool, tier: Tier) -> String {
+    mir_with(PRELUDE, text, steps, tier)
+}
+
+/// As `mir_in`, with this prelude.
+fn mir_with(prelude: &str, text: &str, steps: bool, tier: Tier) -> String {
     let db = RootDatabase::new();
-    let core = ModuleId::of(&db, "std.core", PRELUDE);
+    let core = ModuleId::of(&db, "std.core", prelude);
     let module = ModuleId::of(&db, "app", text);
     let program = Program::new(&db, vec![core, module], Vec::new());
     let mut out = String::new();
@@ -976,11 +981,6 @@ fn adder(k: Int) -> (Int) -> Int {
   { n -> n + c.n }
 }
 
-fn added(k: Int, x: Int) -> Int {
-  let f = adder(k)
-  f(x) + f(x)
-}
-
 fn negate(n: Int) -> Int {
   0 - n
 }
@@ -1128,31 +1128,6 @@ bb1:
 bb2:
   _4 = Int.add(_1, _3)
   return _4
-added
-param _0: Int (k)
-param _1: Int (x)
-let _2: (Int) -> Int
-let _3: (Int) -> Int (f)
-let _4: Int
-let _5: Int
-let _6: Int
-let _7: False | True
-bb0:
-  _2 = call adder(_0) -> bb1
-bb1:
-  _3 = _2
-  retain _3
-  _4 = call value _3(_1) -> bb2
-bb2:
-  _5 = call value _3(_1) -> bb3
-bb3:
-  _7 = overflows Int.add(_4, _5)
-  branch _7 bb4 bb5
-bb4:
-  trap overflow
-bb5:
-  _6 = Int.add(_4, _5)
-  return _6
 negate
 param _0: Int (n)
 let _1: Int
@@ -1167,6 +1142,61 @@ bb2:
   return _1
 "#,
     );
+}
+
+/// A function type does not say what a closure captured, so the code of `added`
+/// has to do for an `f` that holds a value with a dispose handler: "a value that has
+/// one, or contains a value that has one, is held until the end of its binding's
+/// scope" (§13.1), "at the scope's normal end as after a trap". So both calls of `f`
+/// leave it alone, and it is given up as the last thing before the code leaves. Of a
+/// function value that is known to hold no such value, §13.1 doesn't say when it goes,
+/// so no test demands that.
+#[test]
+fn a_function_value_that_may_dispose_is_held_to_the_end_of_its_scope() {
+    let text = r#"opaque type Loud(name: Str, n: Int) on Dispose loud
+fn loud(l: Loud) -> () { () }
+
+fn adder(k: Int) -> (Int) -> Int {
+  let l = Loud(name: "l", n: k)
+  { n -> n + l.n }
+}
+
+fn added(k: Int, x: Int) -> Int {
+  let f = adder(k)
+  f(x) + f(x)
+}
+"#;
+    let found = mir_with(
+        &format!("{PRELUDE}{LIFECYCLE}"),
+        text,
+        false,
+        Tier::Baseline,
+    );
+    assert!(
+        !found.contains("error: ") && !found.contains("unsupported: "),
+        "{found}"
+    );
+    let (_, added) = found.split_once("\nadded\n").unwrap();
+    let lines: Vec<&str> = added.lines().map(str::trim).collect();
+    let declared = lines.iter().find(|line| line.ends_with(" (f)")).unwrap();
+    let (f, _) = declared["let ".len()..].split_once(':').unwrap();
+    let at = |what: &str| -> Vec<usize> {
+        let found = lines.iter().enumerate().filter(|(_, l)| l.contains(what));
+        found.map(|(i, _)| i).collect()
+    };
+    // Each call takes a reference of its own.
+    let calls = at(&format!("call value {f}("));
+    assert_eq!(calls.len(), 2, "{added}");
+    assert_eq!(at(&format!("retain {f}")).len(), 2, "{added}");
+    for call in calls {
+        assert_eq!(lines[call - 1], format!("retain {f}"), "{added}");
+    }
+    // The sum can trap, and both ways out give `f` up at their end.
+    let returns = at("return ");
+    let traps = at("trap ");
+    assert_eq!((returns.len(), traps.len()), (1, 1), "{added}");
+    assert_eq!(at(&format!("release {f}")), [returns[0] - 1], "{added}");
+    assert_eq!(at(&format!("leave {f}")), [traps[0] - 1], "{added}");
 }
 
 /// A generic function has code per instance: its type arguments replace

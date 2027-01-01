@@ -1577,13 +1577,20 @@ fn recursive_groups_are_reported_once() {
     // §3.13.1: every member of a recursive group states its success type,
     // even where one written type would break the cycle; one diagnostic
     // names the members missing one, at the call that links them, and
-    // calls of them report nothing more.
+    // calls of them report nothing more. Functions form a group "when inferring
+    // their success types depends on each other, including through every overload
+    // the return-type filter must compare (§5.6.1)". `size(1)` can't mean the
+    // overload for a `Str`, so `size` and `measure` are no group; `weigh("a")`
+    // means the one that calls `scale`, so `weigh` and `scale` are.
     let text = "fn depth(n: Int) { if n == 0 { 0 } else { depth(n - 1) + 1 } }
 fn even(n: Int) -> Bool { if n == 0 { True } else { odd(n - 1) } }
 fn odd(n: Int) { even(n - 1) }
 fn size(x: Int) -> Int { 1 }
 fn size(x: Str) { measure(x) }
 fn measure(x: Str) { size(1) }
+fn weigh(x: Int) -> Int { 1 }
+fn weigh(x: Str) { scale(x) }
+fn scale(x: Str) { weigh(\"a\") }
 fn a(n: Int) { b(n) }
 fn b(n: Int) { c(n) }
 fn c(n: Int) { a(n) }
@@ -1595,8 +1602,8 @@ fn user(n: Int) -> Int { depth(n) }";
              type",
             "`even(n - 1)`: this call makes `even` and `odd` recursive, so `odd` must state its \
              success type",
-            "`measure(x)`: this call makes `size` and `measure` recursive, so `size` and \
-             `measure` must state their success types",
+            "`scale(x)`: this call makes `weigh` and `scale` recursive, so `weigh` and `scale` \
+             must state their success types",
             "`b(n)`: this call makes `a`, `b` and `c` recursive, so `a`, `b` and `c` must state \
              their success types",
         ]

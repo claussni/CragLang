@@ -484,17 +484,22 @@ fn main() -> ExitCode {
 
 #[test]
 fn a_consumer_reads_abandoned_when_the_producer_goes_without_closing() {
+    // §10.5.2: "An end disposed without `close()`, because […] a sink of an infinite
+    // stream whose task ended […], makes the other side read `Abandoned`." §13.1: "a
+    // binding holds its reference until the end of its scope", so the stream is made in
+    // the group's body, which ends before the tasks do. A binding of `main` would keep
+    // the sink until the group is over, and the group waits for the consumer.
     let (code, out) = run(
         "stream-abandoned",
         r#"import std.stream
 import std.task
 
 fn main() -> ExitCode {
-  let ends = infiniteStream[Int](capacity: 0)
-  let sink = ends.sink
-  let source = ends.source
   ref seen = 0
   all { g ->
+    let ends = infiniteStream[Int](capacity: 0)
+    let sink = ends.sink
+    let source = ends.source
     g.start { -> let sent = sink.put(7) }
     g.start { ->
       let first = source.next()
