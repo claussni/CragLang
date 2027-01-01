@@ -2473,3 +2473,47 @@ Format:
 - Alternatives: the whole recursive group.
 - By: maintainer, 2026-12-28 (recorded by the session; §5.6.3 of the live
   specification, revision 1247)
+
+## 2026-12-28: How rulings 56 to 58 are built (step 1 of `resource-declaration`)
+- Context: rulings 56 to 58; §5.6.3, §8.3.1, §9.5, §9.6, §11.3, §13.1, §13.4.
+- Decision:
+  1. Ruling 56: a variable's old value ends by `Statement::End` at the
+     assignment. Only what the new value has in it, or what the call of
+     `v = f(v, …)` takes (§13.4), is handed on before, so that an update finds
+     it held once. A closure of a variable that is assigned again goes on the
+     heap if it captured something with a dispose handler: on the side stack it
+     would borrow that until the variable ends.
+  2. Ruling 57: where a trap lands, the code first asks for the kind, which says
+     what handler runs, and only then gives up what was left. The block's
+     signal handlers end there too, each value being heard by those of its
+     place, and are registered again for what the trap handler uses and for the
+     handler itself (§11.3). What an earlier trap handler of the block uses stays
+     as well, since it covers the later one. A last call in a trap handler is an
+     ordinary one while something waits for the handler to be done.
+  3. Ruling 58: one function, `last_call` in `build/scope.rs`, ends the scopes
+     before a call in tail position, whatever the call becomes: a tail call, one
+     whose result is converted, a lifted one, one of `std`'s operations, an access
+     to a ref or an `ext`, a consume call without other arguments. A value is
+     passed if it goes into an argument by the code of the call, as it is, in a
+     record, a list, a map or a closure, or in a list that it was appended to. What
+     else the call's code uses is only read. For function values whose type does
+     not say, the code still asks at run time (`ENV_DISPOSES`), but only for those
+     that the call reads and does not pass.
+  4. A parameter that a function ends before its last call is owned, not
+     borrowed from the caller.
+  5. The closure of `use` and `update` on an `ext` is computed before the lock is
+     taken, as the argument it is: the scopes end between the two.
+  6. The optimizer keeps a record's release where it is, past code with effects,
+     if a field of it may have a dispose handler to run. It went with the field's
+     last use before, against §13.1.
+- Open, as so far: where a call only reads one value, whether the others that it
+  doesn't use go before it. They stay, and `last_call` alone decides it. Whether
+  `x?.f()` and a consume call with further arguments are calls in tail position:
+  both are ordinary calls, and the scope ends after them.
+- Replaces: points 3 and 5 of "Scopes hold what may have a dispose handler until
+  their end".
+- Alternatives: 1: lengthening what a closure on the side stack borrows by
+  statement (rejected: liveness goes by locals). 2: one landing for all handlers
+  (rejected: what only another handler uses would go after the one that runs). 3:
+  an ordinary call for every held value (ruled out).
+- By: implementer, 2027-01-01

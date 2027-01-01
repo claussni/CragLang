@@ -74,15 +74,14 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let op = self.optional(expr);
                 self.finish_dest(op, self.ty(expr), dest);
             }
-            // A tail call would leave an `atomic` block's frame.
             Expr::Call { .. } | Expr::MethodCall { .. } | Expr::TypedCall { .. }
                 if matches!(dest, Dest::Return) =>
             {
-                let op = self.call(expr, self.leaves_frame_freely());
+                let op = self.call(expr, self.tail_start());
                 self.finish_dest(op, self.ty(expr), dest);
             }
             Expr::Field { .. } if matches!(dest, Dest::Return) && self.is_call(expr) => {
-                let op = self.call(expr, self.leaves_frame_freely());
+                let op = self.call(expr, self.tail_start());
                 self.finish_dest(op, self.ty(expr), dest);
             }
             _ => {
@@ -90,13 +89,6 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 self.finish_dest(op, self.ty(expr), dest);
             }
         }
-    }
-
-    /// Whether a tail call may leave the frame: not from an `atomic` block or
-    /// one with a trap handler. What the scopes hold decides too, once the
-    /// arguments are there (`held_on`).
-    fn leaves_frame_freely(&self) -> bool {
-        self.atomic.is_empty() && self.catches.is_empty()
     }
 
     /// The statements of a block from one on, then its tail, into `dest`.
@@ -147,22 +139,16 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let (db, program) = (self.db, self.program);
         let marks = self.marks();
         let (landing, join) = (self.new_block(), self.new_block());
-        // The block's scope ends on both ways out, each on its own. A trap
-        // gives up the block's values before the handler runs (§8.3.1), but
-        // for what a signal handler that is still there must not hear.
+        // The block's scope ends on both ways out, each on its own.
         let start = self.block_start;
-        let mut before = self.scope[start..].to_vec();
-        let last = before.iter().rposition(|h| matches!(h, Held::Handler(_)));
-        before.truncate(last.map_or(0, |at| at + 1));
+        let before = self.scope[start..].to_vec();
         self.catches.push(landing);
         self.block_rest(stmts, tail, dest, handlers);
         self.end_scope(start, dest);
         self.join(dest, join);
         self.catches.pop();
 
-        self.scope.extend(before);
         self.switch_to(landing);
-        self.landed(marks);
         let takes: Vec<(ExprId, Ty<'db>)> = handlers
             .iter()
             .filter_map(|&h| Some((h, self.subst(self.types.trap_handler(h)?))))
@@ -179,7 +165,16 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             });
             best.next().map(|&&handler| handler)
         };
-        self.each_trap(handler, |b, value, trap_ty, (handler, takes_ty)| {
+        // First the trap's kind, which says which handler runs, for the values of
+        // the block that it doesn't use go before it does. One that none takes
+        // leaves them all to where it lands next. The block's earlier handlers
+        // cover this one.
+        let earlier = &handlers[..handlers.len() - 1];
+        self.each_trap(handler, |b, trap_ty, (handler, takes_ty)| {
+            let around = b.trap_handler_holds;
+            let active = [earlier, &[handler]].concat();
+            b.keep_used(&active, before.clone(), &marks);
+            let value = b.trap_value(trap_ty);
             let value = b.coerce(value, trap_ty, takes_ty);
             let inside = b.scope.len();
             if let Expr::Closure { params, body } = b.body.expr(handler) {
@@ -190,13 +185,43 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 b.eval(body, dest);
             }
             b.end_scope(inside, dest);
-            if !matches!(dest, Dest::Return) {
-                b.end_held(start);
-            }
+            b.trap_handler_holds = around;
+            b.end_scope(start, dest);
             b.join(dest, join);
         });
-        self.scope.truncate(start);
         self.switch_to(join);
+    }
+
+    /// Where a trap landed that a handler takes, a closure of the block whose
+    /// scope held `before` at the `on`: gives up the block's other values, each
+    /// heard by the signal handlers of its place, and goes on holding what the
+    /// `active` handlers use, which goes once the one that runs is done (§8.3.1).
+    /// The block's signal handlers cover that too (§11.3), so they are registered
+    /// again.
+    fn keep_used(&mut self, active: &[ExprId], before: Vec<Held<'db>>, marks: &Marks<'db>) {
+        let captures = self.types.escapes.captures.iter();
+        let used: Vec<Local> = captures
+            .filter(|(frame, _)| active.contains(frame))
+            .flat_map(|(_, used)| used)
+            .filter_map(|binding| self.bindings.get(binding).copied())
+            .collect();
+        let first = before.iter().find_map(|held| match held {
+            Held::Handler([mark, _]) => Some(mark.clone()),
+            Held::Binding(_) => None,
+        });
+        self.landed(marks, first.clone());
+        for held in before {
+            match &held {
+                Held::Binding(local) if !used.contains(local) => continue,
+                Held::Binding(_) => self.trap_handler_holds = true,
+                Held::Handler([_, f]) => {
+                    let base = first.clone().expect("the first handler's mark");
+                    let on = Rvalue::Intrinsic(Intrinsic::SignalOn, vec![f.clone(), base]);
+                    self.assign(Ty::unit(self.db), on);
+                }
+            }
+            self.scope.push(held);
+        }
     }
 
     /// The state that `landed` goes back to when a trap leaves what follows.
@@ -211,22 +236,24 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     }
 
     /// Where a trap landed: gives up what it left behind, and goes back to
-    /// the state at the marks (§8.3.1).
-    pub(super) fn landed(&mut self, marks: Marks<'db>) {
+    /// the state at the marks (§8.3.1), or to that before the signal handler with
+    /// the mark `signals`.
+    pub(super) fn landed(&mut self, marks: &Marks<'db>, signals: Option<Operand<'db>>) {
         let unit = Ty::unit(self.db);
+        let signals = signals.unwrap_or_else(|| marks.signals.clone());
         let mut reset = |i, args| self.assign(unit, Rvalue::Intrinsic(i, args));
-        reset(Intrinsic::LeaveRegions, vec![marks.regions]);
-        reset(Intrinsic::Unwound { trapped: true }, vec![marks.signals]);
-        reset(Intrinsic::SideReset, marks.side.into());
+        reset(Intrinsic::LeaveRegions, vec![marks.regions.clone()]);
+        reset(Intrinsic::Unwound { trapped: true }, vec![signals]);
+        reset(Intrinsic::SideReset, marks.side.to_vec());
     }
 
-    /// Runs `arm` for the trap that this code or its caller took, made a
-    /// value of its type (§8.3), with what `pick` gives for the type. A trap
-    /// that it gives nothing for goes on. The arms end their blocks.
+    /// Runs `arm` for the trap that this code or its caller took, by its type
+    /// (§8.3), with what `pick` gives for the type. A trap that it gives nothing
+    /// for goes on. The arms end their blocks.
     pub(super) fn each_trap<H>(
         &mut self,
         pick: impl Fn(Ty<'db>) -> Option<H>,
-        mut arm: impl FnMut(&mut Self, Operand<'db>, Ty<'db>, H),
+        mut arm: impl FnMut(&mut Self, Ty<'db>, H),
     ) {
         let (db, program) = (self.db, self.program);
         let caught = Rvalue::Intrinsic(Intrinsic::TrapCaught(0), Vec::new());
@@ -248,8 +275,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 otherwise: next,
             });
             self.switch_to(this);
-            let value = self.trap_value(trap_ty);
-            arm(self, value, trap_ty, picked);
+            arm(self, trap_ty, picked);
             self.switch_to(next);
         }
         self.terminate(Terminator::Trap {
@@ -271,7 +297,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
 
     /// The value of a trap a handler took, of the prelude's type for its
     /// kind (§8.3): its message, origin, and the detail some name.
-    fn trap_value(&mut self, ty: Ty<'db>) -> Operand<'db> {
+    pub(super) fn trap_value(&mut self, ty: Ty<'db>) -> Operand<'db> {
         let (db, program) = (self.db, self.program);
         let (int, text) = (self.int(), Ty::builtin(db, Builtin::Str));
         let Some(fields) = fields_of(db, program, ty) else {
@@ -442,9 +468,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             }
             Expr::Name { local, item, .. } => self.name(expr, *local, item.as_ref()),
             Expr::Call { .. } | Expr::MethodCall { .. } | Expr::TypedCall { .. } => {
-                self.call(expr, false)
+                self.call(expr, None)
             }
-            Expr::Field { .. } if self.is_call(expr) => self.call(expr, false),
+            Expr::Field { .. } if self.is_call(expr) => self.call(expr, None),
             Expr::Field { receiver, name, .. } => {
                 let local = self.place_of(*receiver);
                 let place = Place {

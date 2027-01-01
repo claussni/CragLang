@@ -22,6 +22,7 @@
 //! (`Statement::Leave`). Any other binding goes after its last use.
 
 use super::*;
+use crate::liveness::LocalSet;
 
 impl<'a, 'db> MirBuilder<'a, 'db> {
     /// Holds a binding that has its value until the scope around it ends.
@@ -121,68 +122,183 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
     }
 
-    /// What the scopes hold that a tail call does not take along, if it may end
-    /// the frame before its callee's (§5.6.3): nothing with a dispose handler
-    /// may go before the callee is through. What goes along, the callee's
-    /// parameters hold as long, and must give up in the order the scopes would:
-    /// the callee ends its first parameter last, the function value called
-    /// before that. The order among this code's own parameters is not fixed.
-    /// Of the rest, all are function values or the environment, which say
-    /// themselves whether they hold such a value.
-    pub(super) fn held_on(
-        &self,
-        callee: Option<&Operand<'db>>,
-        args: &[Operand<'db>],
-    ) -> Option<Vec<Local>> {
-        let given: Vec<Option<Local>> = callee
-            .into_iter()
-            .chain(args)
-            .map(|op| self.given_binding(op))
-            .collect();
-        let at = |local: Local| given.iter().position(|g| *g == Some(local));
-        let mut rest = Vec::new();
-        let mut params = None;
-        let mut last = None;
-        for held in &self.scope {
-            let Held::Binding(local) = held else {
-                return None;
-            };
-            let env = self.env_parts.as_ref().filter(|(env, _)| env == local);
-            let own = self.own.filter(|_| env.is_some()).and_then(at);
-            let place = match (at(*local).or(own), env) {
-                (Some(at), _) => at,
-                // It goes along when all goes that it was made of.
-                (None, Some((_, parts))) => {
-                    let mut parts = parts.iter().filter(|&&l| !self.harmless(l));
-                    if !parts.all(|&l| at(l).is_some()) {
-                        rest.push(*local);
-                    }
-                    continue;
-                }
-                (None, None) if self.locals[local.index()].ty.is_fn(self.db) => {
-                    rest.push(*local);
-                    continue;
-                }
-                (None, None) => return None,
-            };
-            if local.index() < self.params {
-                params = params.max(Some(place));
-            } else if Some(place) <= last.max(params) {
-                return None;
-            } else {
-                last = Some(place);
-            }
+    /// Where the code of an expression starts that is evaluated next.
+    pub(super) fn code_start(&self) -> CodeStart {
+        CodeStart {
+            block: self.current,
+            statement: self.blocks[self.current.index()].0.len(),
+            new_blocks: self.blocks.len(),
         }
-        Some(rest)
     }
 
-    /// Ends the code with a tail call where none of `held` may run a dispose
-    /// handler as it goes: always, or the code goes on where one may.
-    pub(super) fn leave_by(&mut self, tail_call: Terminator<'db>, held: Vec<Local>) -> bool {
-        let always = held.is_empty();
-        let stays = self.new_block();
+    /// The statements built since.
+    fn statements_since(&self, start: CodeStart) -> impl Iterator<Item = &Statement<'db>> {
+        let first = &self.blocks[start.block.index()].0[start.statement..];
+        let others = &self.blocks[start.new_blocks..];
+        first.iter().chain(others.iter().flat_map(|b| &b.0))
+    }
+
+    /// The ends of blocks built since.
+    fn terminators_since(&self, start: CodeStart) -> impl Iterator<Item = &Terminator<'db>> {
+        let first = &self.blocks[start.block.index()];
+        let others = &self.blocks[start.new_blocks..];
+        let blocks = std::iter::once(first).chain(others);
+        blocks.filter_map(|b| b.1.as_ref())
+    }
+
+    /// Whether the code built since uses a local. That a way out of the scope
+    /// ends it is no use.
+    fn used_since(&self, start: CodeStart, local: Local) -> bool {
+        let mut statements = self.statements_since(start);
+        let mut terminators = self.terminators_since(start);
+        statements.any(|s| {
+            !matches!(s, Statement::Step { .. } | Statement::End(_))
+                && s.clone().locals_mut().iter().any(|l| **l == local)
+        }) || terminators.any(|t| t.clone().locals_mut().iter().any(|l| **l == local))
+    }
+
+    /// The locals whose values go into the operands, as they are or as a part,
+    /// by the code built since. That `goes_on` of an operation says whether its
+    /// result has what it consumes.
+    fn given_since(
+        &self,
+        start: CodeStart,
+        operands: &[Operand<'db>],
+        goes_on: impl Fn(Intrinsic<'db>) -> bool,
+    ) -> LocalSet {
+        let mut given = LocalSet::new();
+        let mut pending: Vec<&Operand<'db>> = operands.iter().collect();
+        while let Some(op) = pending.pop() {
+            let Operand::Local(local) = op else {
+                continue;
+            };
+            if !given.insert(*local) {
+                continue;
+            }
+            let mut statements = self.statements_since(start).peekable();
+            while let Some(statement) = statements.next() {
+                let Statement::Assign(dst, rvalue) = statement else {
+                    continue;
+                };
+                if dst != local {
+                    continue;
+                }
+                match rvalue {
+                    Rvalue::Use(op) | Rvalue::Convert(op) | Rvalue::FnValue { env: op, .. } => {
+                        pending.push(op)
+                    }
+                    Rvalue::Closure { captures: ops, .. } | Rvalue::List(ops) => {
+                        pending.extend(ops)
+                    }
+                    Rvalue::Record { fields, .. } => {
+                        pending.extend(fields.iter().map(|(_, op)| op))
+                    }
+                    Rvalue::Map(entries) => {
+                        pending.extend(entries.iter().flat_map(|(k, v)| [k, v]))
+                    }
+                    // The value of a variable that lives in a cell (`ref_get`).
+                    Rvalue::Intrinsic(Intrinsic::RefValue, _) => {
+                        if let Some(Statement::Assign(_, Rvalue::Intrinsic(_, cell))) =
+                            statements.peek()
+                        {
+                            pending.extend(cell.iter().filter(|cell| self.is_variable(cell)));
+                        }
+                    }
+                    Rvalue::Intrinsic(op, args) if goes_on(*op) => {
+                        let consumed = |(k, arg)| op.consumes(k).then_some(arg);
+                        pending.extend(args.iter().enumerate().filter_map(consumed));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        given
+    }
+
+    /// Whether an operand is the local of a `var`.
+    fn is_variable(&self, op: &Operand<'db>) -> bool {
+        let Operand::Local(local) = op else {
+            return false;
+        };
+        let binding = self.locals[local.index()].binding;
+        binding.is_some_and(|(b, _)| self.body.binding(b).kind == BindingKind::Var)
+    }
+
+    /// Lets the old value of a variable go where `value` replaces it (§13.1),
+    /// whose code starts at `start`: not with its last use there, so what the
+    /// code does comes first. Only a value that is handed on goes with what has
+    /// it then, so that an update finds it held once: with the new value, or
+    /// with the call of `v = f(v, …)` (§13.4).
+    pub(super) fn drop_replaced(&mut self, var: Local, value: &Operand<'db>, start: CodeStart) {
+        let decl = &self.locals[var.index()];
+        if !decl.counted || !crag_types::may_dispose(self.db, self.program, decl.ty) {
+            return;
+        }
+        let has_it = |operands: &[Operand<'db>]| self.given_since(start, operands, |_| true);
+        let value = has_it(std::slice::from_ref(value));
+        let called = self.terminators_since(start).any(|t| match t {
+            Terminator::Call { args, dst, .. } | Terminator::CallValue { args, dst, .. } => {
+                value.contains(dst) && has_it(args).contains(&var)
+            }
+            _ => false,
+        });
+        if !value.contains(&var) && !called {
+            self.push(Statement::End(var));
+        }
+    }
+
+    /// Whether a call whose value the code gives ends its scopes before it
+    /// starts (§5.6.3): not in an `atomic` block, nor in the closure of an
+    /// update or an access to an `ext`, nor where a trap handler or a signal
+    /// handler of the code is active or something waits for a trap handler to be
+    /// done.
+    fn in_tail_position(&self) -> bool {
+        let handler = |held: &Held<'db>| matches!(held, Held::Handler(_));
+        self.atomic.is_empty()
+            && self.catches.is_empty()
+            && !self.access_closure
+            && !self.trap_handler_holds
+            && !self.scope.iter().any(handler)
+    }
+
+    /// Where the code starts of a call whose value this code gives, if it is in
+    /// tail position.
+    pub(super) fn tail_start(&self) -> Option<CodeStart> {
+        self.in_tail_position().then(|| self.code_start())
+    }
+
+    /// A call whose arguments are there, made by `call`, which gives its value
+    /// of type `ty`, or may leave by a tail call when told that the scopes ended.
+    /// One in tail position, whose code starts at `start`, ends the scopes first,
+    /// the last value before the others (§5.6.3 rule 1, §13.1). What it passes,
+    /// `given`, goes along: the operands have references of their own.
+    ///
+    /// A call that only reads a value with a dispose handler is an ordinary one,
+    /// as that value stays until it returns, unless the function calls itself
+    /// (`recursive`). Then all others that the scopes hold stay too. Whether those
+    /// that the call doesn't use should go before it is open in the specification,
+    /// and decided only here, where `only_read` gives none.
+    pub(super) fn last_call(
+        &mut self,
+        start: Option<CodeStart>,
+        given: &[Operand<'db>],
+        recursive: bool,
+        ty: Ty<'db>,
+        call: impl Fn(&mut Self, bool) -> Operand<'db>,
+    ) -> Operand<'db> {
+        let Some(start) = start else {
+            return call(self, false);
+        };
+        let asked = match recursive {
+            true => Some(Vec::new()),
+            false => self.only_read(start, given),
+        };
+        let Some(asked) = asked else {
+            return call(self, false);
+        };
+        let stays = (!asked.is_empty()).then(|| self.new_block());
         let int = self.int();
-        for local in held {
+        for local in asked {
             let asks = Rvalue::Intrinsic(Intrinsic::Disposes, vec![Operand::Local(local)]);
             let disposes = self.assign(int, asks);
             let quiet = self.is_zero(disposes);
@@ -190,33 +306,121 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             self.terminate(Terminator::Branch {
                 cond: quiet,
                 then: next,
-                otherwise: stays,
+                otherwise: stays.expect("something is asked"),
             });
             self.switch_to(next);
         }
-        self.terminate(tail_call);
-        if !always {
-            self.switch_to(stays);
+        self.end_held(0);
+        let scope = std::mem::take(&mut self.scope);
+        let op = call(self, true);
+        self.finish_dest(op, ty, Dest::Return);
+        self.scope = scope;
+        match stays {
+            Some(stays) => {
+                self.switch_to(stays);
+                call(self, false)
+            }
+            None => self.unit(),
         }
-        always
     }
 
-    /// The local whose value an operand has, through the conversions right
-    /// before.
-    fn given_binding(&self, op: &Operand<'db>) -> Option<Local> {
-        let Operand::Local(mut local) = *op else {
-            return None;
-        };
-        for statement in self.blocks[self.current.index()].0.iter().rev() {
-            if let Statement::Assign(
-                dst,
-                Rvalue::Use(Operand::Local(from)) | Rvalue::Convert(Operand::Local(from)),
-            ) = statement
-                && *dst == local
-            {
-                local = *from;
+    /// Of the values with a dispose handler that the scopes hold, those that the
+    /// code since `start` uses, but doesn't pass: none where one has a handler for
+    /// sure, or else the function values that may hold one, which say so
+    /// themselves when the code runs.
+    fn only_read(&self, start: CodeStart, given: &[Operand<'db>]) -> Option<Vec<Local>> {
+        // A list that grew has all that the one before had.
+        let grows = |op| matches!(op, Intrinsic::ListAppend);
+        let given = self.given_since(start, given, grows);
+        let mut asked = Vec::new();
+        for held in &self.scope {
+            let Held::Binding(local) = held else {
+                continue;
+            };
+            // The code of a closure uses its environment by what it read out of it
+            // at its start, and a local function by its own name too.
+            let env = self.env_parts.as_ref().filter(|(env, _)| env == local);
+            let own = self.own.filter(|_| env.is_some());
+            if own.is_some_and(|own| given.contains(&own)) {
+                continue;
+            }
+            let parts = env.map_or(std::slice::from_ref(local), |(_, parts)| parts);
+            for &part in parts.iter().chain(&own) {
+                if given.contains(&part) || self.harmless(part) || !self.used_since(start, part) {
+                    continue;
+                }
+                if !self.locals[part.index()].ty.is_fn(self.db) {
+                    return None;
+                }
+                asked.push(part);
             }
         }
-        Some(local)
+        Some(asked)
+    }
+
+    /// Whether the code calls itself directly: its function, or as a local
+    /// function its own name.
+    pub(super) fn calls_itself(&self, target: &CallTarget<'db>) -> bool {
+        let (db, own) = (self.db, self.own);
+        match target {
+            CallTarget::Code(func) => {
+                let body = |key: InstanceKey<'db>| (*key.owner(db), *key.entry(db));
+                self.instance.entry(db) == &Entry::Body && body(*func) == body(self.instance)
+            }
+            CallTarget::Value(callee) => own.is_some_and(|own| *callee == Operand::Local(own)),
+        }
+    }
+
+    /// A call with its arguments, whose result has the type `ty`: in tail
+    /// position, where its code starts at `start`, a tail call, unless the value
+    /// must be converted or stays until the call returns.
+    pub(super) fn call_target(
+        &mut self,
+        target: CallTarget<'db>,
+        args: Vec<Operand<'db>>,
+        ty: Ty<'db>,
+        site: ExprId,
+        start: Option<CodeStart>,
+    ) -> Operand<'db> {
+        let recursive = self.calls_itself(&target);
+        let mut given = args.clone();
+        if let CallTarget::Value(callee) = &target {
+            given.push(callee.clone());
+        }
+        let jumps = ty == self.result;
+        self.last_call(start, &given, recursive, ty, |b, ended| {
+            let args = args.clone();
+            if jumps && ended {
+                b.terminate(match target.clone() {
+                    CallTarget::Code(func) => Terminator::TailCall { func, args, site },
+                    CallTarget::Value(callee) => Terminator::TailCallValue { callee, args, site },
+                });
+                return b.unit();
+            }
+            let dst = b.temp(ty);
+            let after = b.new_block();
+            b.terminate(match target.clone() {
+                CallTarget::Code(func) => Terminator::Call {
+                    func,
+                    args,
+                    dst,
+                    target: after,
+                    site,
+                    unwind: None,
+                    catch: None,
+                },
+                CallTarget::Value(callee) => Terminator::CallValue {
+                    callee,
+                    args,
+                    dst,
+                    target: after,
+                    site,
+                    unwind: None,
+                    catch: None,
+                },
+            });
+            b.switch_to(after);
+            Operand::Local(dst)
+        })
     }
 }

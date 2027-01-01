@@ -34,6 +34,9 @@
 //! its group that would lend an owned value becomes an ordinary call. The
 //! members of a group are solved together, all borrowed at first, until
 //! no more become owned.
+//!
+//! What a function gives up before its last call is owned too, if it may have
+//! a dispose handler (Specification §5.6.3 rule 1).
 
 use crag_db::Db;
 use crag_hir::{ItemKind, Owner, Program, c_function};
@@ -194,6 +197,7 @@ fn solve<'db>(db: &'db dyn Db, program: Program, group: &[InstanceKey<'db>]) -> 
             let param = |l: Local| (l.index() < body.params).then_some((k, l.index()));
             let no_holds = vec![LocalSet::new(); body.locals.len()];
             for block in &body.blocks {
+                owned.extend(ended_by_call(block).filter_map(param));
                 for statement in &block.statements {
                     let uses = statement_uses(body, &no_holds, statement);
                     owned.extend(uses.consumed.into_iter().filter_map(param));
@@ -254,6 +258,24 @@ fn solve<'db>(db: &'db dyn Db, program: Program, group: &[InstanceKey<'db>]) -> 
             return borrowed;
         }
     }
+}
+
+/// What a last call ends before it starts (Specification §5.6.3 rule 1), which
+/// the code must hold itself for that. What it passes goes along.
+fn ended_by_call(block: &Block<'_>) -> impl Iterator<Item = Local> {
+    let passed = match &block.terminator {
+        Terminator::TailCall { args, .. }
+        | Terminator::Call { args, .. }
+        | Terminator::TailCallValue { args, .. }
+        | Terminator::CallValue { args, .. } => Some(args),
+        _ => None,
+    };
+    passed.into_iter().flat_map(|args| {
+        block.statements.iter().filter_map(move |s| match s {
+            Statement::End(l) if !args.contains(&Operand::Local(*l)) => Some(*l),
+            _ => None,
+        })
+    })
 }
 
 /// Whether the body assigns the local anywhere.

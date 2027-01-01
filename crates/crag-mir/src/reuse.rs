@@ -36,7 +36,9 @@
 //! Moved past code with effects, a release could run a dispose handler
 //! earlier than it would have. It moves only past code without effects,
 //! then, unless it frees nothing but the box: the record's type has no
-//! dispose handler and no subtypes, and every counted field is kept.
+//! dispose handler and no subtypes, and every counted field is kept, none
+//! of which holds a value with one: that would go with the last use of the
+//! field's local then, not where the record does (Specification §13.1).
 //!
 //! From the read of a kept field to the reclaim, its local and the box share
 //! one reference. So nothing in between may leave the code (`Points`), since
@@ -54,7 +56,8 @@ use std::collections::HashSet;
 use crag_db::Db;
 use crag_hir::{Name, Program};
 use crag_types::{
-    Step, Ty, TyKind, TypeDefKind, dispose_handler, fields_of, record_subtypes, type_def,
+    Step, Ty, TyKind, TypeDefKind, dispose_handler, fields_of, may_dispose, record_subtypes,
+    type_def,
 };
 
 use crate::build::counted;
@@ -424,7 +427,8 @@ fn strip(statements: &mut [Statement<'_>], local: Local) {
 
 /// Whether releasing the record frees nothing but its box, with the fields
 /// kept: its type has no dispose handler and no subtypes, whose boxes it
-/// may hold, and every counted field is kept.
+/// may hold, and every counted field is kept. Nor may a field have a dispose
+/// handler to run, which would be due with its local instead.
 fn silent<'db>(
     db: &'db dyn Db,
     program: Program,
@@ -440,9 +444,10 @@ fn silent<'db>(
     args.is_empty()
         && dispose_handler(db, program, ty).is_none()
         && record_subtypes(db, program, ty).is_empty()
-        && fields
-            .iter()
-            .all(|&(name, t)| !counted(db, program, t) || kept.iter().any(|k| k.0 == name))
+        && fields.iter().all(|&(name, t)| {
+            let keeps = || kept.iter().any(|k| k.0 == name);
+            !counted(db, program, t) || keeps() && !may_dispose(db, program, t)
+        })
 }
 
 /// The statements of a block with the release of `local` at `at` moved up,

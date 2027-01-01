@@ -240,6 +240,22 @@ enum Dest {
     Return,
 }
 
+/// A place in the code being built: the block, how many statements it has, and
+/// the number that the next new block gets.
+#[derive(Clone, Copy)]
+struct CodeStart {
+    block: BlockId,
+    statement: usize,
+    new_blocks: usize,
+}
+
+/// What a call calls: the code of an instance or a function value.
+#[derive(Clone)]
+enum CallTarget<'db> {
+    Code(InstanceKey<'db>),
+    Value(Operand<'db>),
+}
+
 /// The qualifiers of `crag_abi::RuntimeFn::SignalEmit`, which MIR names
 /// without depending on the ABI.
 mod qualifier {
@@ -449,6 +465,12 @@ pub struct MirBuilder<'a, 'db> {
     env_parts: Option<(Local, Vec<Local>)>,
     /// In the code of a local function, the local it names itself by.
     own: Option<Local>,
+    /// Whether the code is a closure that an update or an access to an `ext`
+    /// runs (§9.3, §9.6).
+    access_closure: bool,
+    /// In the code of a trap handler, whether something that the handler uses
+    /// waits for its end (§8.3.1).
+    trap_handler_holds: bool,
     bool_ty: Ty<'db>,
     true_ty: Ty<'db>,
     false_ty: Ty<'db>,
@@ -518,6 +540,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             block_start: 0,
             env_parts: None,
             own: None,
+            access_closure: false,
+            trap_handler_holds: false,
             bool_ty,
             true_ty,
             false_ty,

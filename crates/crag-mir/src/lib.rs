@@ -300,7 +300,10 @@ fn built<'db>(
     instance: InstanceKey<'db>,
 ) -> Option<MirBody<'db>> {
     let mut body = build::build(db, program, instance)?;
-    tail::place_tail_closures(&mut body);
+    let types: Vec<_> = body.locals.iter().map(|l| l.ty).collect();
+    tail::place_closures(&mut body, &|l| {
+        crag_types::may_dispose(db, program, types[l.index()])
+    });
     insert_overflow_checks(&mut body);
     Some(body)
 }

@@ -73,7 +73,7 @@ pub struct Liveness<'db> {
     /// of a signal handler count too.
     pub holds: Vec<LocalSet>,
     /// The function values of the signal handlers registered at the end of
-    /// each block.
+    /// each block, but for one that only leaves the code.
     pub registered: Vec<LocalSet>,
     /// The parameters the callees borrow.
     pub lent: Lent<'db>,
@@ -323,7 +323,16 @@ impl<'db> Liveness<'db> {
 }
 
 pub fn compute_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'db> {
-    solve(body, holds(body), Handlers::of(body).ends, lent)
+    // Code that only leaves gives up the function values too: where a trap
+    // landed, not every path there has registered them.
+    let mut registered = Handlers::of(body).ends;
+    let leaving = Leaving::of(body);
+    for (registered, &leaves) in registered.iter_mut().zip(&leaving.start) {
+        if leaves {
+            registered.clear();
+        }
+    }
+    solve(body, holds(body), registered, lent)
 }
 
 /// The liveness by the locals that the code names alone, as code generation
@@ -449,7 +458,8 @@ impl Leaving {
         match statement {
             Statement::Assign(_, Rvalue::Intrinsic(op, _)) => match op {
                 Intrinsic::Unwound { .. } | Intrinsic::TxThrow => true,
-                Intrinsic::LeaveRegions => after,
+                // The kind of a trap says which landing's code gives up what.
+                Intrinsic::LeaveRegions | Intrinsic::TrapCaught(_) => after,
                 op => after && op.is_pure(),
             },
             Statement::Assign(..)
@@ -593,9 +603,12 @@ fn insert_rc_ops<'db>(
             {
                 after.push(Statement::Retain(def));
             }
-            if registers(statement).is_some() {
+            // What was created after the handler is there already where it is
+            // registered again once a trap landed.
+            if let Some(handler) = registers(statement) {
                 let lives_on = noted.intersection(&set).copied();
-                after.extend(lives_on.map(Statement::Outlive));
+                let before = lives_on.filter(|&l| l <= handler);
+                after.extend(before.map(Statement::Outlive));
             }
             // What dies here goes in the reverse order of creation (§13.1), so
             // a signal handler before what it holds.

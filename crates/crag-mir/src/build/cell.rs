@@ -165,6 +165,41 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         )
     }
 
+    /// Whether a closure is written as the one that an update or an access to an
+    /// `ext` runs (§9.3, §9.6).
+    pub(super) fn is_access_closure(&self, closure: ExprId) -> bool {
+        let calls = (0..self.body.exprs.len()).map(|i| ExprId(i as u32));
+        let mut around = calls.filter(|&call| {
+            let (args, fields) = match self.body.expr(call) {
+                Expr::Call { args, fields, .. }
+                | Expr::TypedCall { args, fields, .. }
+                | Expr::MethodCall { args, fields, .. } => (args, fields),
+                _ => return false,
+            };
+            let named =
+                |f: &FieldArg<'db>| matches!(f, FieldArg::Field { value, .. } if *value == closure);
+            args.contains(&closure) || fields.iter().flatten().any(named)
+        });
+        let Some(callee) = around.next().and_then(|call| self.types.callee(call)) else {
+            return false;
+        };
+        let (Callee::Function(_) | Callee::Instance(_)) = callee else {
+            return false;
+        };
+        self.callee_instance(callee).is_some_and(|instance| {
+            let on_ext = || {
+                let params = self.instance_signature(&instance).params;
+                let cell = params.first().and_then(|p| p.ty.as_builtin(self.db));
+                matches!(cell, Some((Builtin::Ext, _)))
+            };
+            match self.cell_access(&instance) {
+                Some(Access::Update) => true,
+                Some(Access::Use) => on_ext(),
+                _ => false,
+            }
+        })
+    }
+
     /// The arguments of a call of an access function in the order of its
     /// parameters: the positional ones, then those passed by name, as
     /// `r.use(f: { h -> … })` (§5.6.2). None when a named argument names
@@ -202,6 +237,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         access: Access,
         instance: &Instance<'db>,
         positional: &[ExprId],
+        tail: Option<CodeStart>,
     ) -> Operand<'db> {
         let db = self.db;
         let sig = self.instance_signature(instance);
@@ -223,31 +259,23 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let cell = self.expr(positional[0]);
         let cell = Operand::Local(self.materialize(cell, cell_ty));
         if builtin == Builtin::Ext {
-            return self.ext_access(expr, access, cell, ty, positional);
+            return self.ext_access(expr, access, cell, ty, positional, tail);
         }
         match access {
             Access::Get => self.ref_get(cell, ty),
             Access::Use => {
-                let value = self.ref_get(cell, ty);
+                let value = self.ref_get(cell.clone(), ty);
                 let f = self.expr(positional[1]);
                 let f_ty = self.ty(positional[1]);
                 let f = self.typed(f, f_ty);
                 let Some((_, result, _)) = f_ty.as_fn(db) else {
                     return self.trap(TrapKind::Error, Some(expr));
                 };
-                let dst = self.temp(result);
-                let target = self.new_block();
-                self.terminate(Terminator::CallValue {
-                    callee: f,
-                    args: vec![value],
-                    dst,
-                    target,
-                    site: expr,
-                    unwind: None,
-                    catch: None,
-                });
-                self.switch_to(target);
-                Operand::Local(dst)
+                let given = [cell, f.clone(), value.clone()];
+                self.last_call(tail, &given, false, result, |b, _| {
+                    let callee = CallTarget::Value(f.clone());
+                    b.call_target(callee, vec![value.clone()], result, expr, None)
+                })
             }
             Access::Swap => {
                 let new = self.expr(positional[1]);
@@ -268,7 +296,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 self.leave_on_conflict();
                 old
             }
-            Access::Update => self.ref_update(expr, cell, ty, positional[1]),
+            Access::Update => self.ref_update(expr, cell, ty, positional[1], tail),
         }
     }
 
@@ -454,8 +482,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         )
     }
 
-    /// A call of an access function of an `ext`: its closure runs once,
-    /// while the task holds the lock (§9.6).
+    /// A call of an access function of an `ext`: its closure, an argument like
+    /// any other, is there before the task takes the lock.
     fn ext_access(
         &mut self,
         expr: ExprId,
@@ -463,41 +491,48 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         cell: Operand<'db>,
         ty: Ty<'db>,
         positional: &[ExprId],
+        tail: Option<CodeStart>,
+    ) -> Operand<'db> {
+        if !matches!(access, Access::Use | Access::Update) {
+            return self.ext_locked(expr, access, cell, ty, positional, None);
+        }
+        let f = self.expr(positional[1]);
+        let f_ty = self.ty(positional[1]);
+        let f = self.typed(f, f_ty);
+        let Some((_, result, _)) = f_ty.as_fn(self.db) else {
+            return self.trap(TrapKind::Error, Some(expr));
+        };
+        let given = [cell.clone(), f.clone()];
+        self.last_call(tail, &given, false, self.ty(expr), |b, _| {
+            let closure = Some((f.clone(), result));
+            b.ext_locked(expr, access, cell.clone(), ty, positional, closure)
+        })
+    }
+
+    /// An access to an `ext`: its closure, given with its result's type, runs
+    /// once, while the task holds the lock (§9.6).
+    fn ext_locked(
+        &mut self,
+        expr: ExprId,
+        access: Access,
+        cell: Operand<'db>,
+        ty: Ty<'db>,
+        positional: &[ExprId],
+        closure: Option<(Operand<'db>, Ty<'db>)>,
     ) -> Operand<'db> {
         let (db, program) = (self.db, self.program);
         let unit = Ty::unit(db);
         let call = |b: &mut Self, f: Operand<'db>, result: Ty<'db>, arg: Operand<'db>| {
-            let dst = b.temp(result);
-            let target = b.new_block();
-            b.terminate(Terminator::CallValue {
-                callee: f,
-                args: vec![arg],
-                dst,
-                target,
-                site: expr,
-                unwind: None,
-                catch: None,
-            });
-            b.switch_to(target);
-            dst
-        };
-        let closure = |b: &mut Self| {
-            let f = b.expr(positional[1]);
-            let f_ty = b.ty(positional[1]);
-            let result = f_ty.as_fn(db).map(|(_, result, _)| result);
-            (b.typed(f, f_ty), result)
+            b.call_target(CallTarget::Value(f), vec![arg], result, expr, None)
         };
         self.ext_lock(&cell);
         let value = |b: &mut Self| b.ext_value(&cell, ty);
         let result = match access {
             Access::Get => value(self),
             Access::Use => {
-                let (f, result) = closure(self);
-                let Some(result) = result else {
-                    return self.trap(TrapKind::Error, Some(expr));
-                };
+                let (f, result) = closure.expect("a use with a closure");
                 let v = value(self);
-                Operand::Local(call(self, f, result, v))
+                call(self, f, result, v)
             }
             Access::Swap | Access::Empty => {
                 let new = match access {
@@ -523,13 +558,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 old
             }
             Access::Update => {
-                let (f, result) = closure(self);
-                let Some(result_ty) = result else {
-                    return self.trap(TrapKind::Error, Some(expr));
-                };
+                let (f, result_ty) = closure.expect("an update with a closure");
                 let out = self.temp(self.ty(expr));
                 let v = value(self);
                 let new = call(self, f, result_ty, v);
+                let new = self.materialize(new, result_ty);
                 let join = self.new_block();
                 let errors = crag_types::error_members(db, program, result_ty);
                 if !errors.is_never(db) {
@@ -591,16 +624,39 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// binding's lock, marks the resource released, so that `Dispose`
     /// never runs for it, also when the function traps (§23.2 rule 5),
     /// and calls the function on the resource. The cell is freed with its
-    /// binding.
-    pub(super) fn release(&mut self, expr: ExprId, binding: ExprId) -> Operand<'db> {
+    /// binding. In tail position it ends the scopes first, as any call, if it is
+    /// `alone`: only without other arguments is everything there before the lock.
+    pub(super) fn release(
+        &mut self,
+        expr: ExprId,
+        binding: ExprId,
+        alone: bool,
+        tail: Option<CodeStart>,
+    ) -> Operand<'db> {
         let db = self.db;
         let cell_ty = self.ty(binding);
         let Some((Builtin::Ext, &[ty])) = cell_ty.as_builtin(db) else {
             return self.trap(TrapKind::Error, Some(expr));
         };
-        let unit = Ty::unit(db);
         let cell = self.expr(binding);
         let cell = Operand::Local(self.materialize(cell, cell_ty));
+        let given = [cell.clone()];
+        let tail = tail.filter(|_| alone);
+        self.last_call(tail, &given, false, self.ty(expr), |b, _| {
+            b.consume(expr, binding, cell.clone(), ty)
+        })
+    }
+
+    /// The consume call itself, on what the cell holds.
+    fn consume(
+        &mut self,
+        expr: ExprId,
+        binding: ExprId,
+        cell: Operand<'db>,
+        ty: Ty<'db>,
+    ) -> Operand<'db> {
+        let db = self.db;
+        let unit = Ty::unit(db);
         self.ext_lock(&cell);
         let value = self.ext_value(&cell, ty);
         let value = self.materialize(value, ty);
@@ -612,7 +668,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
         // The call sees the resource where the binding is written.
         self.given.insert(binding, (Some(value), ty));
-        let result = self.call(expr, false);
+        let result = self.call(expr, None);
         self.given.remove(&binding);
         let result_ty = self.ty(expr);
         let result = Operand::Local(self.materialize(result, result_ty));
@@ -647,8 +703,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         cell: Operand<'db>,
         ty: Ty<'db>,
         closure: ExprId,
+        tail: Option<CodeStart>,
     ) -> Operand<'db> {
-        let (db, program) = (self.db, self.program);
+        let db = self.db;
         if let Some((op, k)) = self.commutative(closure, ty) {
             let Some((builtin, _)) = ty.as_builtin(db) else {
                 return self.trap(TrapKind::Error, Some(expr));
@@ -685,6 +742,22 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         let Some((_, result_ty, _)) = f_ty.as_fn(db) else {
             return self.trap(TrapKind::Error, Some(expr));
         };
+        let given = [cell.clone(), f.clone()];
+        self.last_call(tail, &given, false, self.ty(expr), |b, _| {
+            b.ref_rounds(expr, cell.clone(), ty, f.clone(), result_ty)
+        })
+    }
+
+    /// The rounds of an update whose closure `f` gives a `result_ty`.
+    fn ref_rounds(
+        &mut self,
+        expr: ExprId,
+        cell: Operand<'db>,
+        ty: Ty<'db>,
+        f: Operand<'db>,
+        result_ty: Ty<'db>,
+    ) -> Operand<'db> {
+        let (db, program) = (self.db, self.program);
         let value = self.temp(self.ty(expr));
         let (head, join) = (self.new_block(), self.new_block());
         self.terminate(Terminator::Jump(head));

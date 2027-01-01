@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License along with
 // Crag. If not, see <https://www.gnu.org/licenses/>.
 
-//! Tail calls and the side stack (Implementation Plan §11.5.11).
+//! Closures that the side stack cannot hold (Implementation Plan §11.5.11).
 //!
 //! A tail call pops the caller's part of the side stack before it jumps,
 //! so a closure whose environment is there cannot go along: neither as an
@@ -24,17 +24,41 @@
 //! with the caller. Such a closure is placed on the heap instead, with
 //! every side-stack closure it captures, so its environment holds its own
 //! references and is released like any box.
+//!
+//! Nor can it hold a closure that a variable loses to another value, if it
+//! captured something with a dispose handler: what it borrows would stay until
+//! the variable ends, but goes at the assignment (Specification §13.1).
 
-use crate::ir::{ClosurePlacement, MirBody, Operand, Rvalue, Statement, Terminator};
+use crate::ir::{ClosurePlacement, Local, MirBody, Operand, Rvalue, Statement, Terminator};
 
 /// Where a closure is made: a block and a statement in it.
 type Site = (usize, usize);
 
 /// Places on the heap every side-stack closure that a tail call passes or
-/// calls, directly or captured by one that does.
-pub fn place_tail_closures(body: &mut MirBody<'_>) {
+/// calls, or that a variable holds which is assigned again, directly or
+/// captured by one that does. Of a variable's closures, only those that hold a
+/// local that `disposes` names.
+pub fn place_closures(body: &mut MirBody<'_>, disposes: &dyn Fn(Local) -> bool) {
     let origins = origins(body);
     let mut pending: Vec<Site> = Vec::new();
+    for (l, sites) in origins.iter().enumerate() {
+        if sites.is_empty() || body.locals[l].binding.is_none() {
+            continue;
+        }
+        let assigns =
+            |s: &&Statement<'_>| matches!(s, Statement::Assign(dst, _) if dst.index() == l);
+        let statements = body.blocks.iter().flat_map(|b| &b.statements);
+        if statements.filter(assigns).count() < 2 {
+            continue;
+        }
+        let holds = |&&(b, s): &&Site| match &body.blocks[b].statements[s] {
+            Statement::Assign(_, Rvalue::Closure { captures, .. }) => captures
+                .iter()
+                .any(|c| matches!(c, Operand::Local(l) if disposes(*l))),
+            _ => false,
+        };
+        pending.extend(sites.iter().filter(holds));
+    }
     for block in &body.blocks {
         let operands = match &block.terminator {
             Terminator::TailCall { args, .. } => args.iter().collect::<Vec<_>>(),

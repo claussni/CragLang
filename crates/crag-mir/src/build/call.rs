@@ -315,8 +315,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         )
     }
 
-    /// A call, a method call, or a field access that calls a function.
-    pub(super) fn call(&mut self, expr: ExprId, tail: bool) -> Operand<'db> {
+    /// A call, a method call, or a field access that calls a function: in tail
+    /// position, where its code starts at `tail`.
+    pub(super) fn call(&mut self, expr: ExprId, tail: Option<CodeStart>) -> Operand<'db> {
         let body = self.body;
         let (receiver, args, fields): (Option<ExprId>, &[ExprId], Option<&[FieldArg<'db>]>) =
             match body.expr(expr) {
@@ -336,7 +337,12 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         if let Some(binding) = receiver.filter(|_| self.types.consumes(expr))
             && !self.given.contains_key(&binding)
         {
-            return self.release(expr, binding);
+            return self.release(
+                expr,
+                binding,
+                positional.len() == 1 && fields.is_none(),
+                tail,
+            );
         }
         match self.types.callee(expr).cloned() {
             Some(callee @ (Callee::Function(_) | Callee::Instance(_) | Callee::Slot(_))) => {
@@ -355,7 +361,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 // §3.13.3; ruling 48 of 2026-12-26): the call has the type
                 // of the function, and its value is converted.
                 let outer = self.given.insert(expr, (None, given));
-                let op = self.call_function(expr, &instance, &positional, fields, false);
+                let op = self.call_function(expr, &instance, &positional, fields, tail);
                 match outer {
                     Some(outer) => self.given.insert(expr, outer),
                     None => self.given.remove(&expr),
@@ -380,7 +386,9 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 let ty = self.subst(ty);
                 self.refine(expr, ty, positional[0])
             }
-            Some(Callee::Dispatch(dispatch)) => self.dispatch(expr, &dispatch, &positional, fields),
+            Some(Callee::Dispatch(dispatch)) => {
+                self.dispatch(expr, &dispatch, &positional, fields, tail)
+            }
             Some(Callee::Value) => self.call_value(expr, tail),
             None => self.trap(TrapKind::Error, Some(expr)),
         }
@@ -388,7 +396,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
 
     /// A call of a function value: a closure, a local function, a
     /// parameter or a field.
-    fn call_value(&mut self, expr: ExprId, tail: bool) -> Operand<'db> {
+    fn call_value(&mut self, expr: ExprId, tail: Option<CodeStart>) -> Operand<'db> {
         let db = self.db;
         let body = self.body;
         let (callee, fn_ty, args, fields) = match body.expr(expr) {
@@ -435,32 +443,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         if let (Some(fields), Some(&record)) = (fields, params.get(args.len())) {
             ops.push(self.record_value(expr, record, &[], fields));
         }
-        if tail
-            && result == self.result
-            && let Some(held) = self.held_on(Some(&callee), &ops)
-        {
-            let tail_call = Terminator::TailCallValue {
-                callee: callee.clone(),
-                args: ops.clone(),
-                site: expr,
-            };
-            if self.leave_by(tail_call, held) {
-                return self.unit();
-            }
-        }
-        let dst = self.temp(result);
-        let target = self.new_block();
-        self.terminate(Terminator::CallValue {
-            callee,
-            args: ops,
-            dst,
-            target,
-            site: expr,
-            unwind: None,
-            catch: None,
-        });
-        self.switch_to(target);
-        Operand::Local(dst)
+        self.call_target(CallTarget::Value(callee), ops, result, expr, tail)
     }
 
     /// A lifted call (§4.6.1): the arguments are evaluated once, then a
@@ -472,6 +455,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         dispatch: &Dispatch<'db>,
         positional: &[ExprId],
         fields: Option<&[FieldArg<'db>]>,
+        tail: Option<CodeStart>,
     ) -> Operand<'db> {
         let functions = match self.dispatch_functions(expr, dispatch, positional) {
             Ok(functions) => functions,
@@ -531,8 +515,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             &functions,
             (&args, &named),
             &mut Vec::new(),
-            dst,
-            join,
+            (dst, join, tail),
         );
         self.switch_to(join);
         Operand::Local(dst)
@@ -560,7 +543,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     }
 
     /// The switch on the split argument at `indices.len()`, or the call
-    /// for the members at `indices`.
+    /// for the members at `indices`, whose value goes to a local and the code
+    /// on to a block, unless the calls are in tail position.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_arms(
         &mut self,
@@ -569,8 +553,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         functions: &[Instance<'db>],
         (args, named): (&[(Local, Ty<'db>)], &Named<'db>),
         indices: &mut Vec<usize>,
-        dst: Local,
-        join: BlockId,
+        (dst, join, tail): (Local, BlockId, Option<CodeStart>),
     ) {
         let level = indices.len();
         if level < dispatch.args.len() {
@@ -590,7 +573,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             for (i, block) in blocks.into_iter().enumerate() {
                 self.switch_to(block);
                 indices.push(i);
-                self.dispatch_arms(expr, dispatch, functions, (args, named), indices, dst, join);
+                let to = (dst, join, tail);
+                self.dispatch_arms(expr, dispatch, functions, (args, named), indices, to);
                 indices.pop();
             }
             return;
@@ -654,19 +638,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     return;
                 }
                 let ops = given.into_iter().flatten().collect();
-                let out = self.temp(result);
-                let target = self.new_block();
-                self.terminate(Terminator::Call {
-                    func,
-                    args: ops,
-                    dst: out,
-                    target,
-                    site: expr,
-                    unwind: None,
-                    catch: None,
-                });
-                self.switch_to(target);
-                Operand::Local(out)
+                self.call_target(CallTarget::Code(func), ops, result, expr, tail)
             }
         };
         self.assign_to(dst, op, result);
@@ -681,7 +653,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         instance: &Instance<'db>,
         positional: &[ExprId],
         fields: Option<&[FieldArg<'db>]>,
-        tail: bool,
+        tail: Option<CodeStart>,
     ) -> Operand<'db> {
         if fields.is_none()
             && let Some(primitive) = self.primitive_of(instance)
@@ -695,12 +667,15 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let op = self.expr(*lazy);
             let ty = self.ty(*lazy);
             let lazy = Operand::Local(self.materialize(op, ty));
-            return self.lazy_value(expr, lazy, value);
+            let given = [lazy.clone()];
+            return self.last_call(tail, &given, false, value, |b, _| {
+                b.lazy_value(expr, lazy.clone(), value)
+            });
         }
         if let Some(access) = self.cell_access(instance)
             && let Some(ordered) = self.access_args(instance, positional, fields)
         {
-            return self.ref_access(expr, access, instance, &ordered);
+            return self.ref_access(expr, access, instance, &ordered, tail);
         }
         if fields.is_none()
             && let [value] = positional
@@ -717,14 +692,22 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             && let Some(&ty) = instance.args.first()
             && self.reaches(op, ty)
         {
-            let ops = positional.iter().map(|&arg| self.expr(arg)).collect();
-            return self.derived(op, ty, ops);
+            let ops: Vec<_> = positional.iter().map(|&arg| self.expr(arg)).collect();
+            let result = self.ty(expr);
+            return self.last_call(tail, &ops, false, result, |b, _| {
+                b.derived(op, ty, ops.clone())
+            });
         }
         if fields.is_none()
             && let Some(intrinsic) = self.intrinsic(instance)
         {
-            let ops = positional.iter().map(|&arg| self.expr(arg)).collect();
-            return self.assign(self.ty(expr), Rvalue::Intrinsic(intrinsic, ops));
+            // In tail position, a parameter of `std`'s own functions goes along,
+            // so that an update finds the value held once (§13.4).
+            let ops: Vec<_> = positional.iter().map(|&arg| self.expr(arg)).collect();
+            let ty = self.ty(expr);
+            return self.last_call(tail, &ops, false, ty, |b, _| {
+                b.assign(ty, Rvalue::Intrinsic(intrinsic, ops.clone()))
+            });
         }
         let Some(func) = self.callable(expr, instance) else {
             return self.unit();
@@ -734,29 +717,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             return self.trap(TrapKind::Error, Some(expr));
         };
         let ty = self.ty(expr);
-        if tail
-            && ty == self.result
-            && let Some(held) = self.held_on(None, &args)
-        {
-            let args = args.clone();
-            let site = expr;
-            if self.leave_by(Terminator::TailCall { func, args, site }, held) {
-                return self.unit();
-            }
-        }
-        let dst = self.temp(ty);
-        let target = self.new_block();
-        self.terminate(Terminator::Call {
-            func,
-            args,
-            dst,
-            target,
-            site: expr,
-            unwind: None,
-            catch: None,
-        });
-        self.switch_to(target);
-        Operand::Local(dst)
+        self.call_target(CallTarget::Code(func), args, ty, expr, tail)
     }
 
     /// The arguments for the parameters of the code `func`, in the order

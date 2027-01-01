@@ -549,6 +549,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         };
         let param_tys = &param_tys;
         self.result = result;
+        self.access_closure = self.is_access_closure(frame);
         let (captures, env_ty) = self.environment(frame, own);
         // The code reads its captures out of the environment as it is
         // made, an `Expr`'s tree before them and its module values after.
@@ -767,7 +768,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             b.terminate(Terminator::Return(b.unit()));
             if let Some((emits, marks, landing)) = covered {
                 b.switch_to(landing);
-                b.landed(marks);
+                b.landed(&marks, None);
                 b.call_code(emits, Vec::new(), Ty::unit(db), site);
                 b.terminate(Terminator::Return(b.unit()));
             }
@@ -789,7 +790,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let taken = b.temp(trap);
             let join = b.new_block();
             let fits = |ty| crag_types::is_subtype(db, program, ty, trap).then_some(());
-            b.each_trap(fits, |b, value, ty, ()| {
+            b.each_trap(fits, |b, ty, ()| {
+                let value = b.trap_value(ty);
                 b.assign_to(taken, value, ty);
                 b.terminate(Terminator::Jump(join));
             });
@@ -877,8 +879,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     &functions,
                     (&args, &Named::Params(Vec::new())),
                     &mut Vec::new(),
-                    dst,
-                    join,
+                    (dst, join, None),
                 );
                 b.switch_to(join);
                 let result = b.result;
