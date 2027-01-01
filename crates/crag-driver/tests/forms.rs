@@ -27,6 +27,7 @@
 mod common;
 
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::modes::{ALL_MODES, child};
 
@@ -2372,4 +2373,364 @@ fn an_argument_that_is_not_defined_makes_no_function_recursive() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_circle_is_not_reported_beside_the_mistake_that_hides_the_argument() {
+    // Ruling 25: "one mistake gives one error". §3.13.1 makes two functions a recursive
+    // group where inference must compare an overload, and §5.6.1 resolves a call "from
+    // argument types", so nothing says that `step` needs the `size` of a `K` while the
+    // type of the argument is not known. With a `Str` it does not. The same programs in
+    // one module each, as `each_mistake_beside_an_overload_set_gives_its_one_error` has
+    // many cases in one.
+    let k = "type K(n: Int)\n\nfn size(s: Str) -> Int { s.byteCount() }\n\n";
+    let mut wrong = Vec::new();
+    for (name, circle, step) in [
+        (
+            "control",
+            " -> Int",
+            "fn step(n: Int) { Int.size(\"ab\") }\n",
+        ),
+        (
+            "qualified",
+            " -> Int",
+            "fn step(n: Int) { Int.size(nope) } // !E0201\n",
+        ),
+        (
+            "expected",
+            " -> Int",
+            "fn step(n: Int) {\n  let r: Int = size(nope) // !E0201\n  r\n}\n",
+        ),
+        (
+            "value",
+            "",
+            "fn step(n: Int) {\n  let f: (Nope) -> Int = size // !E0202\n  1\n}\n",
+        ),
+    ] {
+        let app = format!("{k}fn size(k: K){circle} {{ step(k.n) }}\n\n{step}");
+        let name = format!("hidden-{name}");
+        wrong.extend(wrong_places(&name, &[("app.crag", &app)], &[]));
+    }
+
+    // `pick` is recursive and states no result: its own error, which names only it.
+    let app = format!(
+        "{k}fn size(k: K) -> Int {{ step(k.n) }}\n\n\
+         fn pick(n: Int) {{ if n > 0 {{ pick(n - 1) }} else {{ \"ab\" }} }} // @link\n\n\
+         fn step(n: Int) {{ Int.size(pick(n)) }}\n"
+    );
+    wrong.extend(wrong_group("hidden-failed", &app, &["pick"]));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_named_argument_hides_no_more_than_a_positional_one() {
+    // §6.6 names the arguments of an ordinary function ("clamp(_, min: 0, max: 100)"),
+    // which says nothing else than their order does. So both calls have the same errors.
+    // `nope` is the one mistake (ruling 25), also where `size` is overloaded: that the
+    // `T` of `apply` is not known follows from it, and is not reported with one `size`.
+    let head = "type K(n: Int)\n\nfn apply[T](v: T, f: (T) -> Int) -> Int { f(v) }\n\n\
+                fn size(s: Str) -> Int { s.byteCount() }\n\n";
+    let circle = "fn size(k: K) { step(k.n) }\n";
+    let none = "fn other(k: K) { step(k.n) }\n";
+    let codes = |name: &str, other: &str, call: &str| {
+        let app = format!("{head}{other}\nfn step(n: Int) {{ {call} }}\n");
+        let found = places(&format!("naming-{name}"), &[("app.crag", &app)]).unwrap();
+        let mut codes: Vec<_> = found
+            .into_iter()
+            .map(|(_, at, code, _)| (at, code))
+            .collect();
+        codes.sort();
+        codes
+    };
+    let mut wrong = Vec::new();
+    for (value, expected) in [("\"ab\"", &[][..]), ("nope", &[(9, "E0201".to_string())])] {
+        let positional = format!("apply({value}, size)");
+        let named = format!("apply(v: {value}, f: size)");
+        for (name, other, call) in [
+            ("single", none, &positional),
+            ("single-named", none, &named),
+            ("overloaded", circle, &positional),
+            ("overloaded-named", circle, &named),
+        ] {
+            let found = codes(name, other, call);
+            if found != expected {
+                wrong.push(format!("{name}: {call}: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The ways `step` uses the overloaded `size`. In place of `$V` is the argument, and the
+/// mark of its line is at its end.
+const USES: [(&str, &str); 11] = [
+    ("positional", "size#($V)"),
+    ("named", "size#(x: $V)"),
+    ("method", "$V.size#()"),
+    ("qualified", "Int.size#($V)"),
+    ("qualified named", "Int.size#(x: $V)"),
+    ("expected", "let r: Int = size#($V)"),
+    ("expected named", "let r: Int = size#(x: $V)"),
+    ("expected method", "let r: Int = $V.size#()"),
+    ("bound", "let v = $V$M\n  Int.size#(v)"),
+    ("passed on", "apply($V, size#)"),
+    ("value", "let f: ($V) -> Int = size#"),
+];
+
+/// What `size` is given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Given {
+    /// What the overload that ends the circle takes.
+    Text,
+    /// What the overload on the circle takes.
+    Own,
+    UndefinedName,
+    UnknownType,
+    /// The result of a function that is recursive and states none.
+    Recursive,
+    /// The result of a function whose body has the mistake.
+    Failed,
+}
+
+/// The functions of one case, their names ending in `at`, and the names E0472 asks to
+/// state their types, if `step` and `size` are a circle. `written` are the results of the
+/// two `size`, the one on the circle second. None where there is no such case.
+fn overload_case(
+    at: usize,
+    (way, call): (&str, &str),
+    given: Given,
+    written: [bool; 2],
+    circle_first: bool,
+) -> Option<(String, Vec<String>)> {
+    // `mark` is that of the line with the argument.
+    let (value, mark, before, function) = match given {
+        Given::Text => ("\"ab\"", "", "", ""),
+        Given::Own => ("K(n: n)", "", "", ""),
+        Given::UndefinedName => ("nope", " // !E0201", "", ""),
+        Given::UnknownType => ("u", "", "  let u: Nope = n // !E0202\n", ""),
+        Given::Recursive => (
+            "pick#(n)",
+            "",
+            "",
+            "fn pick#(n: Int) { if n > 0 { pick#(n - 1) } else { \"ab\" } } // !E0472\n",
+        ),
+        Given::Failed => (
+            "bad#(n)",
+            "",
+            "",
+            "fn bad#(n: Int) {\n  nope // !E0201\n}\n",
+        ),
+    };
+    let (value, mark, before) = match (way, given) {
+        // A type is named here. Whether `step` is in a circle with a function that is only
+        // named, with the type of the value written, is not said.
+        ("value", Given::Text) => ("Str", "", ""),
+        ("value", Given::UnknownType) => ("Nope", " // !E0202", ""),
+        ("value", _) => return None,
+        // `apply` takes a `Str`.
+        ("passed on", Given::Own) => return None,
+        _ => (value, mark, before),
+    };
+    let body = call.replace("$V", value);
+    let body = match body.contains("$M") {
+        true => body.replace("$M", mark),
+        false => format!("{body}{mark}"),
+    };
+    let last = match call.split_whitespace().nth(1) {
+        Some("r:") => "\n  r",
+        Some("f:") => "\n  1",
+        _ => "",
+    };
+    let results = written.map(|written| if written { " -> Int" } else { "" });
+    let text = format!("fn size#(x: Str){} {{ x.byteCount() }}\n", results[0]);
+    let own = format!("fn size#(x: K){} {{ step#(x.n) }}\n", results[1]);
+    let sizes = match circle_first {
+        true => [own, text],
+        false => [text, own],
+    };
+    let case = format!(
+        "{}{function}fn step#(n: Int) {{\n{before}  {body}{last}\n}}\n\n",
+        sizes.concat()
+    );
+    let mut missing = Vec::new();
+    if given == Given::Own {
+        missing.push(format!("step{at}"));
+        if !written[1] {
+            missing.push(format!("size{at}"));
+        }
+    }
+    if given == Given::Recursive {
+        missing.push(format!("pick{at}"));
+    }
+    Some((case.replace('#', &at.to_string()), missing))
+}
+
+#[test]
+fn each_mistake_beside_an_overload_set_gives_its_one_error() {
+    // Ruling 25, §3.13.1 and §5.6.1, as in the single programs above, over what an
+    // overload set can look like and how a function of it can be used. `size(x: K)` and
+    // `step` call each other. With a `K` they are a recursive group, and "each member
+    // states its success type, even where one written type would already break the cycle;
+    // the diagnostic names every member missing one". With a `Str` they are none, and the
+    // program is correct. With an argument whose type a mistake hides, the mistake is the
+    // one error. The cases of a module share nothing but `K` and `apply`.
+    let head = "type K(n: Int)\n\nfn apply(v: Str, f: (Str) -> Int) -> Int { f(v) }\n\n";
+    let mut wrong = Vec::new();
+    for given in [
+        Given::Text,
+        Given::Own,
+        Given::UndefinedName,
+        Given::UnknownType,
+        Given::Recursive,
+        Given::Failed,
+    ] {
+        let mut app = head.to_string();
+        // Of each case: what it is, its lines, and whom E0472 should name.
+        let mut cases = Vec::new();
+        for way in USES {
+            for written in [[true, true], [true, false], [false, true], [false, false]] {
+                for circle_first in [false, true] {
+                    let at = cases.len();
+                    let Some((text, missing)) =
+                        overload_case(at, way, given, written, circle_first)
+                    else {
+                        continue;
+                    };
+                    let start = app.lines().count() + 1;
+                    app.push_str(&text);
+                    let lines = start..app.lines().count() + 1;
+                    let what = format!("{given:?}, {}, {written:?}, {circle_first}", way.0);
+                    cases.push((what, lines, missing, text));
+                }
+            }
+        }
+        let found = match places(&format!("sets-{given:?}"), &[("app.crag", &app)]) {
+            Ok(found) => found,
+            Err(message) => {
+                wrong.push(message);
+                continue;
+            }
+        };
+        let marked = stated(&[("app.crag", &app)]);
+        let mut placed = 0;
+        for (what, lines, missing, text) in cases {
+            let own: Vec<_> = found.iter().filter(|d| lines.contains(&d.1)).collect();
+            placed += own.len();
+            let codes: Vec<_> = own.iter().map(|d| (d.1, d.2.as_str())).collect();
+            let expected: Vec<_> = marked
+                .iter()
+                .filter(|(_, line, _)| lines.contains(line))
+                .map(|(_, line, code)| (*line, code.as_str()))
+                .collect();
+            // Which call of a circle is named is not said.
+            let right = match given {
+                Given::Own => codes.len() == 1 && codes[0].1 == "E0472",
+                _ => codes == expected,
+            };
+            let named = own.iter().filter(|d| d.2 == "E0472").all(|d| {
+                let mut asked = asked_to_state(&d.3);
+                let mut missing: Vec<_> = missing.iter().map(String::as_str).collect();
+                asked.sort();
+                missing.sort();
+                asked == missing
+            });
+            if !right || !named {
+                wrong.push(format!("{what}:\n{text}  found {own:?}"));
+            }
+        }
+        assert_eq!(
+            placed,
+            found.len(),
+            "{given:?}: beside the cases: {found:?}"
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn errors_that_nest_settle_at_the_depth_the_program_stops_them() {
+    // §3.13.2: the errors "grow by the errors the bodies produce until nothing changes".
+    // `up[T]` gives an `E` of what it takes, so each time around nests one `E` more, until
+    // `x` is a `U` of the last size. Then the other `up` takes it, and "a concrete type
+    // beats a type parameter" (§5.6.1, specificity, item 1), and it gives back only what
+    // it got. Before that it takes neither `x` nor `f` (§3.13.3). `r(0)` gives an `E`.
+    let mut programs = Vec::new();
+    for size in [3, 12, 20, 30] {
+        let mut app = String::from("import std.io\n\ntype E[T](..Error, v: T)\n");
+        for at in 1..=size {
+            let held = match at {
+                1 => "Int".to_string(),
+                _ => format!("U{}", at - 1),
+            };
+            app.push_str(&format!("type U{at} = Int | E[{held}]\n"));
+        }
+        app.push_str(&format!(
+            "\nfn skip[T](x: T) -> (T) -> Int {{ {{ y -> 0 }} }}\n\n\
+             fn up[T](x: T, f: (T) -> Int) -> Int {{ return E(v: x) }}\n\n\
+             fn up(x: U{size}, f: (U{size}) -> Int) -> Int {{\n  \
+             let v = x else e {{ return e }}\n  v\n}}\n\n\
+             fn r(n: Int) -> Int {{\n  if n == 0 {{ return E(v: 1) }}\n  \
+             let x = r(n - 1)\n  up(x, skip(x))\n}}\n\n\
+             fn main() -> () {{\n  case r(0) {{\n    v: Int -> printLine(\"{{v}}\")\n    \
+             _ -> printLine(\"failed\")\n  }}\n}}\n"
+        ));
+        programs.push((format!("nested-{size}"), app));
+    }
+    all_print(&programs, "failed\n");
+}
+
+#[test]
+fn errors_that_nest_without_end_are_refused_soon() {
+    // §3.13.2: what the errors of a group gather comes "from a finite set of declared
+    // types, so this terminates". Here each function gives an `E` or an `F` of what the
+    // next one gives, so no finite union holds the errors of `r0`, and the program can't
+    // be accepted. Which error it is, is not said. It runs in a process of its own, as it
+    // may have to be killed. The time is many times what other programs of this size take.
+    const LIMIT: Duration = Duration::from_secs(20);
+    let mut app = String::from("type E[T](..Error, v: T)\n\ntype F[T](..Error, v: T)\n\n");
+    for at in 0..8 {
+        let next = (at + 1) % 8;
+        let error = ["F", "E"][at % 2];
+        app.push_str(&format!(
+            "fn r{at}(n: Int) -> Int {{\n  let x = r{next}(n)\n  \
+             if n == 3 {{ return {error}(v: x) }}\n  x\n}}\n\n"
+        ));
+    }
+    app.push_str("fn main() -> () { }\n");
+    let dir = common::project("forms-endless", &files(&[("app.crag", &app)]));
+    let [out, err] = ["stdout", "stderr"].map(|name| dir.join(name));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crag"))
+        .arg("run")
+        .current_dir(&dir)
+        .env("CRAG_HOME", dir.join("home"))
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() >= LIMIT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = [out, err].map(|path| std::fs::read_to_string(path).unwrap());
+    let text = text.concat();
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = status.unwrap_or_else(|| panic!("still checking after {LIMIT:?}"));
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("error[E") && !text.contains("E0901") && !text.contains("panicked"),
+        "{text}"
+    );
 }
