@@ -477,10 +477,13 @@ fn several() -> () {
     for i in 8..10 { let d = drops("several: {i}") }
   }
   printLine("several: after {x.use()}")
+  ()
 }
 "#,
             // The old value of `out` goes when the outermost block commits, what a later
-            // update of the block replaces before that, and the last with the ref.
+            // update of the block replaces before that, and the last with the ref, at the
+            // end of its scope. "A call in tail position ends the scope before it starts"
+            // (§13.1, §5.6.3 rule 1), so `()` comes after the last call.
             &[
                 "1 disposed",
                 "2 disposed",
@@ -967,8 +970,9 @@ fn a_replaced_value_is_disposed_of_at_the_update_where_no_transaction_is() {
     // §13.3: "At the drop". The update of a dispose handler is in no transaction, as
     // that "is over" (§9.5), and that of a task beside a block never was in it. So
     // `old` goes before the code after the update, and `new` with the ref, at the end of
-    // its scope (§13.1). These are the review's `replaced_in_handler` and
-    // `replaced_beside_block`.
+    // its scope (§13.1). "A call in tail position ends the scope before it starts"
+    // (§13.1, §5.6.3 rule 1), so in `changes` a `()` comes after the last call. These
+    // are the review's `replaced_in_handler` and `replaced_beside_block`.
     let cases = [
         case(
             "within",
@@ -1002,6 +1006,7 @@ fn changes() -> () {
   ref r = Loud(name: "beside: old")
   renew(r, "beside: new")
   printLine("beside: after the update")
+  ()
 }
 
 fn beside() -> () {
@@ -1799,7 +1804,9 @@ fn a_trap_in_a_signal_handler_of_a_block_is_taken_around_the_block() {
     // the end of the block or closure (§11.2, ruling 54), so its trap is covered there.
     // `outer` belongs to the block around that of the trap handler, so it is held until
     // the end of that one: "Optimization never changes when a dispose handler (§13.3)
-    // runs" (§13.1), also not for its last use, which is in the inner block.
+    // runs" (§13.1), also not for its last use, which is in the inner block. "A call in
+    // tail position ends the scope before it starts" (§13.1, §5.6.3 rule 1), so the
+    // outer block ends with `()` and not with the call that prints.
     let ways = [
         (
             "commit",
@@ -1858,6 +1865,7 @@ fn {name}In(ms: Int) -> Bool {{
       {block}
     }}
     printLine("{name}: went on {{r}}")
+    ()
   }}
   heard.use()
 }}

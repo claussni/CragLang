@@ -6927,7 +6927,9 @@ fn main() {
 
 /// Updates that replace a value with a dispose handler. Each prints when the old
 /// value goes and when the code after the update runs. The value the ref has in the
-/// end is called `new` and goes with the ref, at the end of its scope (§13.1).
+/// end is called `new` and goes with the ref, at the end of its scope (§13.1). "A call
+/// in tail position ends the scope before it starts" (§13.1, §5.6.3 rule 1), so a scope
+/// that holds a ref does not end with the call that prints, but with `()`.
 const REPLACED: [Lived; 5] = [
     (
         "update",
@@ -6936,6 +6938,7 @@ fn update() -> () {
   ref l = Loud(name: "update: 1 old")
   l.update { old -> Loud(name: "update: new") }
   printLine("update: 2 after")
+  ()
 }
 "#,
         &["1 old", "2 after", "new"],
@@ -6966,6 +6969,7 @@ fn part() -> () {
   ref h = Held(l: Loud(name: "part: 1 old"), n: 1)
   h.update { old -> Held(l: Loud(name: "part: new"), n: old.n + 1) }
   printLine("part: 2 after")
+  ()
 }
 "#,
         &["1 old", "2 after", "new"],
@@ -6978,6 +6982,7 @@ fn read() -> () {
   ref l = Loud(name: "read: 1 old")
   l.update { old -> Loud(name: "{old.name.replace("1 old", "")}new") }
   printLine("read: 2 after")
+  ()
 }
 "#,
         &["1 old", "2 after", "new"],
@@ -6995,6 +7000,7 @@ fn given() -> () {
   ref l = Loud(name: "given: 1 old")
   renew(l)
   printLine("given: 3 returned")
+  ()
 }
 "#,
         &["1 old", "2 after", "3 returned", "new"],
