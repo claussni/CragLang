@@ -26,7 +26,7 @@ use crag_syntax::{LeafKind, SyntaxKind as S, SyntaxNode, TokenKind as T};
 
 use crate::hir::Body;
 use crate::input::{ModuleId, Program, parse};
-use crate::items::{Import, ItemId, ItemKind, TestId, item_tree};
+use crate::items::{Import, ItemId, ItemKind, TestId, Threading, item_tree};
 use crate::literal;
 use crate::lower::{BodySourceMap, LowerError, Lowerer, let_parts};
 use crate::scope::{Resolution, module_scope};
@@ -132,6 +132,17 @@ pub fn lower_body<'db>(db: &'db dyn Db, program: Program, owner: Owner<'db>) -> 
                 .skip_while(|n| n.kind() != S::ParamList)
                 .nth(1)
                 .map(|t| lower.type_node(&t));
+            lower.c_markers(&node, &["Errno"], "only `Errno` marks a C function");
+            // The library's marker is reported once, with the first
+            // function of its import.
+            let first = c.is_some_and(|(_, index)| index == 0);
+            if let Some(import) = node.parent().filter(|_| first) {
+                lower.c_markers(
+                    &import,
+                    &[Threading::Safe, Threading::Unsafe, Threading::Bound].map(Threading::name),
+                    "only `ThreadSafe`, `ThreadUnsafe` or `ThreadBound` marks a C library",
+                );
+            }
         }
         S::LetDecl => {
             let parts = let_parts(&node);

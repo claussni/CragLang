@@ -155,6 +155,9 @@ pub enum Import<'db> {
         errno: Vec<bool>,
         /// The library's thread-safety marker (§16.4).
         threading: Threading,
+        /// Whether the library's clause names no thread-safety marker,
+        /// which is reported.
+        unknown_marker: bool,
         decl: u32,
     },
 }
@@ -321,20 +324,19 @@ impl<'db> Collector<'db> {
                         Some(item)
                     })
                     .collect();
-                let threading = marker_names(node)
-                    .iter()
-                    .find_map(|m| match m.as_str() {
-                        "ThreadSafe" => Some(Threading::Safe),
-                        "ThreadBound" => Some(Threading::Bound),
-                        "ThreadUnsafe" => Some(Threading::Unsafe),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let markers = marker_names(node);
+                let threading = markers.iter().find_map(|m| match m.as_str() {
+                    "ThreadSafe" => Some(Threading::Safe),
+                    "ThreadBound" => Some(Threading::Bound),
+                    "ThreadUnsafe" => Some(Threading::Unsafe),
+                    _ => None,
+                });
                 self.tree.imports.push(Import::C {
                     library,
                     functions,
                     errno,
-                    threading,
+                    threading: threading.unwrap_or_default(),
+                    unknown_marker: threading.is_none() && !markers.is_empty(),
                     decl,
                 });
             }

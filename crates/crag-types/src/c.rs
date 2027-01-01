@@ -140,6 +140,7 @@ pub fn c_errors<'db>(
             library,
             functions,
             threading,
+            unknown_marker,
             ..
         } = import
         else {
@@ -151,7 +152,10 @@ pub fn c_errors<'db>(
         let Some(first) = functions.first() else {
             continue;
         };
-        if let Some((there, other)) = other_threading(db, program, library, *threading) {
+        // An unknown marker is reported, and says nothing of the library.
+        if !unknown_marker
+            && let Some((there, other)) = other_threading(db, program, library, *threading)
+        {
             let kind = ErrorKind::ThreadingMismatch {
                 library: library.clone(),
                 here: threading.name(),
@@ -240,6 +244,7 @@ fn other_threading(
                 Import::C {
                     library: l,
                     threading: t,
+                    unknown_marker: false,
                     ..
                 } if l == library && *t != threading => Some((*t, other)),
                 _ => None,

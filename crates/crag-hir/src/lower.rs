@@ -126,6 +126,12 @@ pub enum LowerError<'db> {
     Marker {
         range: Range<u32>,
     },
+    /// A name in an `is` clause that is no marker of its place (§3.11,
+    /// §16.3, §16.4).
+    NotAMarker {
+        message: String,
+        range: Range<u32>,
+    },
     /// An `else` part on a binding that takes none, a `var` or a `ref`:
     /// only `dur` and `ext` initializers have one (§21.2, §23.3.1).
     BindElse {
@@ -572,15 +578,7 @@ impl<'a, 'db> Lowerer<'a, 'db> {
             match clause.kind() {
                 S::IsClause => {
                     for marker in clause.children().filter(|n| n.kind() == S::Marker) {
-                        let negated = marker.tokens().any(|t| t.kind() == LeafKind::Token(T::Not));
-                        let name = marker
-                            .children()
-                            .next()
-                            .filter(|t| t.kind() == S::NamedType)
-                            .and_then(|t| first_token(&t));
-                        if let Some(name) = name {
-                            decl.markers.push((self.name(name.text()), negated));
-                        }
+                        self.type_marker(&marker, &mut decl);
                     }
                 }
                 S::OnClause => {
@@ -713,6 +711,106 @@ impl<'a, 'db> Lowerer<'a, 'db> {
             }
         }
         pure
+    }
+
+    /// One marker of a type's `is` clause: a marker that describes types,
+    /// a resource form that the type names, or a form that it forbids
+    /// (§3.10, §3.11, §23.2). Any other name is an error and no marker of
+    /// the type (ruling 59).
+    fn type_marker(&mut self, marker: &SyntaxNode, decl: &mut TypeDecl<'db>) {
+        // The parser reported a missing type.
+        let Some(ty) = marker.children().next().filter(|t| t.kind() != S::Error) else {
+            return;
+        };
+        let negated = marker.tokens().any(|t| t.kind() == LeafKind::Token(T::Not));
+        let plain = child(&ty, S::TypeArgs).is_none();
+        let another_kind = || {
+            let text = ty.text();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            Err(match negated {
+                true => forbids_nothing(&text),
+                false => format!("`{text}` is no marker for types and no resource form"),
+            })
+        };
+        let meaning = match ident(&ty).filter(|_| ty.kind() == S::NamedType) {
+            None => another_kind(),
+            Some(token) => {
+                let text = token.text();
+                let name = self.name(text);
+                // The order of `named_type`: a type parameter, the scope,
+                // a marker.
+                let param = self.type_scopes.iter().any(|(n, _)| *n == name);
+                match self.scope.resolve(name) {
+                    _ if param => another_kind(),
+                    Some(Resolution::Form(form)) => match (self.resource_form(*form), negated) {
+                        (false, true) => Ok(name),
+                        (true, false) if plain => Ok(name),
+                        (true, false) => another_kind(),
+                        (false, false) => Err(format!(
+                            "`{text}` is a form, which a type fits by its structure; `is` names \
+                             a form only to forbid it, as in `is not {text}`"
+                        )),
+                        (true, true) => Err(format!(
+                            "`{text}` is a resource form, which a type has only by naming it, \
+                             so `is not` forbids nothing"
+                        )),
+                    },
+                    Some(_) => another_kind(),
+                    // `Flat` is the layout's marker (A11.4).
+                    None if Marker::from_name(text).is_some() || text == "Flat" => match plain {
+                        true => Ok(name),
+                        false => another_kind(),
+                    },
+                    None => {
+                        decl.unknown_marker = true;
+                        Err(match negated {
+                            true => forbids_nothing(text),
+                            false => format!(
+                                "`{text}` is no marker for types and no resource form in scope; \
+                                 the markers are {}",
+                                Marker::ALL.map(|m| format!("`{}`", m.name())).join(", ")
+                            ),
+                        })
+                    }
+                }
+            }
+        };
+        match meaning {
+            Ok(name) => decl.markers.push((name, negated)),
+            Err(message) => self.errors.push(LowerError::NotAMarker {
+                message,
+                range: marker.range(),
+            }),
+        }
+    }
+
+    /// Whether one of a form's functions is marked `consume` (§23.2).
+    fn resource_form(&self, form: ItemId<'db>) -> bool {
+        crate::body::hir_body(self.db, self.program, Owner::Item(form))
+            .form
+            .as_ref()
+            .is_some_and(|f| f.slots.iter().any(|s| s.consume))
+    }
+
+    /// The `is` clause of a C signature or a `cLib` import, which takes
+    /// only the markers given (§16.3, §16.4).
+    pub(crate) fn c_markers(&mut self, node: &SyntaxNode, allowed: &[&str], message: &str) {
+        let Some(clause) = child(node, S::IsClause) else {
+            return;
+        };
+        for marker in clause.children().filter(|n| n.kind() == S::Marker) {
+            // The parser reported a missing type.
+            let missing = marker
+                .children()
+                .next()
+                .is_none_or(|t| t.kind() == S::Error);
+            if !missing && !allowed.contains(&marker.text().trim()) {
+                self.errors.push(LowerError::NotAMarker {
+                    message: message.to_string(),
+                    range: marker.range(),
+                });
+            }
+        }
     }
 
     pub fn function(
@@ -2209,6 +2307,11 @@ fn optional(field: &SyntaxNode) -> bool {
     field
         .tokens()
         .any(|t| t.kind() == LeafKind::Token(T::QuestionDot))
+}
+
+/// The message of a negated marker that names no form and no marker.
+fn forbids_nothing(text: &str) -> String {
+    format!("`{text}` is no form in scope and no marker for types, so `is not` forbids nothing")
 }
 
 fn child(node: &SyntaxNode, kind: S) -> Option<SyntaxNode> {

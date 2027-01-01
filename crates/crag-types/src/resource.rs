@@ -936,6 +936,12 @@ pub(crate) fn resource_errors<'db>(
                 // nothing of it here.
                 let forms = resource_forms(db, program, item);
                 let Some(&first) = forms.first() else {
+                    // An unknown name in the clause may be the form's,
+                    // misspelt, and is reported already (ruling 25).
+                    let decl = hir_body(db, program, Owner::Item(item)).type_decl.as_ref();
+                    if decl.is_some_and(|d| d.unknown_marker) {
+                        continue;
+                    }
                     // A type that holds a resource and names no form is
                     // reported for that alone (§23.5.4).
                     if let Some(held) = held_resource(db, program, item) {
