@@ -93,20 +93,21 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
 
     /// The statements of a block from one on, then its tail, into `dest`.
     /// A trap handler takes the rest after it (§8.3.1); `siblings` are the
-    /// trap handlers of the block before.
+    /// trap handlers of the block before, each with how much the scopes held at
+    /// its `on`.
     fn block_rest(
         &mut self,
         stmts: &[Stmt],
         tail: Option<ExprId>,
         dest: Dest,
-        siblings: &[ExprId],
+        siblings: &[(ExprId, usize)],
     ) {
         for (i, stmt) in stmts.iter().enumerate() {
             if let Stmt::On { handler, .. } = stmt
                 && self.types.trap_handler(*handler).is_some()
             {
                 let mut handlers = siblings.to_vec();
-                handlers.push(*handler);
+                handlers.push((*handler, self.scope.len()));
                 self.trap_region(&stmts[i + 1..], tail, dest, &handlers);
                 return;
             }
@@ -134,7 +135,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         stmts: &[Stmt],
         tail: Option<ExprId>,
         dest: Dest,
-        handlers: &[ExprId],
+        handlers: &[(ExprId, usize)],
     ) {
         let (db, program) = (self.db, self.program);
         let marks = self.marks();
@@ -151,7 +152,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         self.switch_to(landing);
         let takes: Vec<(ExprId, Ty<'db>)> = handlers
             .iter()
-            .filter_map(|&h| Some((h, self.subst(self.types.trap_handler(h)?))))
+            .filter_map(|&(h, _)| Some((h, self.subst(self.types.trap_handler(h)?))))
             .collect();
         // The most specific handler whose type the trap fits.
         let handler = |trap_ty: Ty<'db>| {
@@ -173,11 +174,12 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         // past their landings.
         self.each_trap(handler, |b, trap_ty, (handler, takes_ty)| {
             let around = b.trap_handler_holds;
-            let at = handlers.iter().position(|&h| h == handler);
+            let at = handlers.iter().position(|&(h, _)| h == handler);
             let active = &handlers[..=at.expect("one of the handlers")];
+            let held = active.last().map_or(0, |(_, held)| held - start);
             let covering = b.catches.len() + active.len() - handlers.len();
             let passed = b.catches.split_off(covering);
-            b.keep_used(active, before.clone(), &marks);
+            b.keep_used(active, &before, held, &marks);
             let value = b.trap_value(trap_ty);
             let value = b.coerce(value, trap_ty, takes_ty);
             let inside = b.scope.len();
@@ -198,15 +200,22 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     }
 
     /// Where a trap landed that a handler takes, a closure of the block whose
-    /// scope held `before` at the `on`: gives up the block's other values, each
+    /// scope held `before` at the last `on`: gives up the block's other values, each
     /// heard by the signal handlers of its place, and goes on holding what the
-    /// `active` handlers use, which goes once the one that runs is done (§8.3.1).
-    /// The block's signal handlers cover that too (§11.3), so they are registered
-    /// again.
-    fn keep_used(&mut self, active: &[ExprId], before: Vec<Held<'db>>, marks: &Marks<'db>) {
+    /// `active` handlers use, which goes once the one that runs, the last of them,
+    /// is done (§8.3.1). That one is covered by the signal handlers before its own
+    /// `on`, where the scope held the first `held` of `before`: they are registered
+    /// again, and those after it, which cover only what follows them, aren't (§11.3).
+    fn keep_used(
+        &mut self,
+        active: &[(ExprId, usize)],
+        before: &[Held<'db>],
+        held: usize,
+        marks: &Marks<'db>,
+    ) {
         let captures = self.types.escapes.captures.iter();
         let used: Vec<Local> = captures
-            .filter(|(frame, _)| active.contains(frame))
+            .filter(|(frame, _)| active.iter().any(|(h, _)| h == frame))
             .flat_map(|(_, used)| used)
             .filter_map(|binding| self.bindings.get(binding).copied())
             .collect();
@@ -215,8 +224,8 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             Held::Binding(_) => None,
         });
         self.landed(marks, first.clone());
-        for held in before {
-            match &held {
+        for held in &before[..held] {
+            match held {
                 Held::Binding(local) if !used.contains(local) => continue,
                 Held::Binding(_) => self.trap_handler_holds = true,
                 Held::Handler([_, f]) => {
@@ -225,7 +234,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                     self.assign(Ty::unit(self.db), on);
                 }
             }
-            self.scope.push(held);
+            self.scope.push(held.clone());
         }
     }
 

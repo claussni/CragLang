@@ -228,11 +228,21 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         }
     }
 
-    /// Whether an expression is a call that a binding is itself an argument of.
+    /// Whether an expression is a call that a binding is itself an argument of:
+    /// of a function, or the receiver of one (UFCS). The receiver is none where a
+    /// field of it holds the function (§6.3), nor in an update, which reads at most
+    /// some of its fields; there it doesn't matter either where nothing can tell
+    /// (`updates_unseen`).
     fn calls_with(&self, expr: ExprId, binding: BindingId) -> bool {
-        if self.is_optional(expr) || self.types.callee(expr).is_none() {
-            return false;
-        }
+        let passes_receiver = match self.types.callee(expr) {
+            _ if self.is_optional(expr) => return false,
+            Some(
+                Callee::Function(_) | Callee::Instance(_) | Callee::Slot(_) | Callee::Dispatch(_),
+            ) => true,
+            Some(Callee::Value) => false,
+            Some(Callee::Update(ty)) => return self.updates_unseen(expr, self.subst(*ty), binding),
+            Some(Callee::Construct(_) | Callee::Refine(_)) | None => return false,
+        };
         let is_it = |e: &ExprId| matches!(self.body.expr(*e), Expr::Name { local: Some(l), .. } if *l == binding);
         let (receiver, args, fields) = match self.body.expr(expr) {
             Expr::Call { args, fields, .. } | Expr::TypedCall { args, fields, .. } => {
@@ -248,7 +258,34 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             _ => return false,
         };
         let named = |f: &FieldArg<'db>| matches!(f, FieldArg::Field { value, .. } if is_it(value));
+        let receiver = receiver.filter(|_| passes_receiver);
         receiver.into_iter().chain(args).any(is_it) || fields.into_iter().flatten().any(named)
+    }
+
+    /// Whether an expression updates the record of type `ty` in a binding where no
+    /// dispose handler can tell when the old one goes: neither it nor a field that
+    /// gets a new value may have one. Then it goes with its last use, so that a
+    /// field's value that the update transforms is held once (§13.4).
+    fn updates_unseen(&self, expr: ExprId, ty: Ty<'db>, binding: BindingId) -> bool {
+        let (db, program) = (self.db, self.program);
+        let Expr::MethodCall {
+            receiver,
+            fields: Some(fields),
+            ..
+        } = self.body.expr(expr)
+        else {
+            return false;
+        };
+        let all = fields_of(db, program, ty).unwrap_or_default();
+        let quiet = |f: &FieldArg<'db>| match f {
+            FieldArg::Field { path, .. } => all
+                .iter()
+                .any(|(n, t)| Some(n) == path.first() && !crag_types::may_dispose(db, program, *t)),
+            FieldArg::Spread(_) => false,
+        };
+        matches!(self.body.expr(*receiver), Expr::Name { local: Some(l), .. } if *l == binding)
+            && crag_types::dispose_handler(db, program, ty).is_none()
+            && fields.iter().all(quiet)
     }
 
     /// Whether a call whose value the code gives ends its scopes before it
@@ -394,6 +431,12 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             given.push(callee.clone());
         }
         let jumps = ty == self.result;
+        if let Some((call, cell)) = &self.consuming
+            && *call == site
+        {
+            let released = Rvalue::Intrinsic(Intrinsic::ExtReleased, vec![cell.clone()]);
+            self.assign(Ty::unit(self.db), released);
+        }
         self.last_call(start, &given, recursive, ty, |b, ended| {
             let args = args.clone();
             if jumps && ended {

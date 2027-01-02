@@ -465,6 +465,9 @@ pub struct MirBuilder<'a, 'db> {
     env_parts: Option<(Local, Vec<Local>)>,
     /// In the code of a local function, the local it names itself by.
     own: Option<Local>,
+    /// A consume call being built, and the cell of the resource that counts as
+    /// released once the function runs (§23.6).
+    consuming: Option<(ExprId, Operand<'db>)>,
     /// Whether the code is a closure that an update or an access to an `ext`
     /// runs (§9.3, §9.6).
     access_closure: bool,
@@ -540,6 +543,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             block_start: 0,
             env_parts: None,
             own: None,
+            consuming: None,
             access_closure: false,
             trap_handler_holds: false,
             bool_ty,

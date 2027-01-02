@@ -50,12 +50,13 @@ use crag_db::Db;
 use crag_hir::{ExprId, ItemKind, Name, Owner, Program, c_function};
 use crag_types::{Step, Ty, fields_of};
 
-use crate::borrow::assigned;
+use crate::borrow::{assigned, borrows, returned_call};
 use crate::build::counted;
 use crate::ir::{
     Block, BlockId, ClosurePlacement, Inlined, Local, LocalDecl, MirBody, Operand, Place, Rvalue,
     Statement, Terminator, TrapKind,
 };
+use crate::liveness::LocalSet;
 use crate::{Entry, InstanceKey, built};
 
 /// The size of code by the inliner's measure: a unit for each statement
@@ -103,7 +104,10 @@ pub(crate) fn inline_calls<'db>(
         if fallbacks.contains(&b) {
         } else if let Some(callee) = should_inline(db, program, instance, body, b, size) {
             size.0 += InlineCost::of(callee).0;
-            fallbacks.insert(inline_call(body, b, callee).index());
+            let (lends, lent) = lent_by(db, program, instance, body, b, callee);
+            let fallback = inline_call(body, b, callee, lends);
+            fallbacks.insert(fallback.index());
+            end_lent(db, program, body, fallback.index() + 1, &lent);
         } else if let Some(closure) = known_closure(db, program, instance, body, b, size) {
             size.0 += InlineCost::of(closure.code).0;
             fallbacks.insert(specialize_closure_call(body, b, &closure).index());
@@ -113,6 +117,95 @@ pub(crate) fn inline_calls<'db>(
     }
     if specialized {
         remove_unused_closures(db, program, body);
+    }
+}
+
+/// Which parameters the callee of the call ending block `b` borrows, and the
+/// locals lent for those that it ends, as they may have a dispose handler: of a
+/// call, the caller gives them up once it returned, in the order of its locals.
+fn lent_by<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    instance: InstanceKey<'db>,
+    body: &MirBody<'db>,
+    b: usize,
+    callee: &MirBody<'db>,
+) -> (&'db [bool], LocalSet) {
+    let (Terminator::Call { func, args, .. } | Terminator::TailCall { func, args, .. }) =
+        &body.blocks[b].terminator
+    else {
+        return (&[], LocalSet::new());
+    };
+    let lends = borrows(db, program, *func);
+    let borrowed = borrows(db, program, instance);
+    let own = |l: &Local| !borrowed.get(l.index()).copied().unwrap_or(false);
+    let ended = ended(callee);
+    let parameters = lends.iter().zip(args).enumerate();
+    let lent = parameters
+        .filter(|(i, (lent, _))| **lent && ended.contains(&Local(*i as u32)))
+        .filter_map(|(_, (_, arg))| match arg {
+            Operand::Local(l) => Some(*l),
+            Operand::Const(_) => None,
+        })
+        .filter(own)
+        .collect();
+    (lends, lent)
+}
+
+/// The locals that the code ends with a scope, as they may have a dispose handler.
+fn ended(code: &MirBody<'_>) -> LocalSet {
+    let statements = code.blocks.iter().flat_map(|block| &block.statements);
+    statements
+        .filter_map(|s| match s {
+            Statement::End(l) => Some(*l),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Ends the lent values of a call where the copy of its callee, the blocks from
+/// `first` on, returns, in the order in which the caller of the code itself gives
+/// them up: after all that the callee holds (Specification §13.1). A call that the
+/// copy returns with gives back before that what it was lent, so none is a tail
+/// call any more: it lends a value of this frame.
+fn end_lent<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    body: &mut MirBody<'db>,
+    first: usize,
+    lent: &LocalSet,
+) {
+    if lent.is_empty() {
+        return;
+    }
+    let ends = || lent.iter().copied().map(Statement::End);
+    for b in first..body.blocks.len() {
+        if matches!(body.blocks[b].terminator, Terminator::Trap { .. }) {
+            continue;
+        }
+        body.blocks[b]
+            .statements
+            .retain(|s| !matches!(s, Statement::End(l) if lent.contains(l)));
+        let b = returned_call(db, program, body, b).map_or(b, BlockId::index);
+        let next = BlockId(body.blocks.len() as u32);
+        let (catch, inlined) = (body.blocks[b].catch, body.blocks[b].inlined);
+        let block = &mut body.blocks[b];
+        match &mut block.terminator {
+            Terminator::Return(_) => block.statements.extend(ends()),
+            Terminator::Jump(target) if target.index() < first => block.statements.extend(ends()),
+            Terminator::Call { target, .. } | Terminator::CallValue { target, .. }
+                if target.index() < first =>
+            {
+                let terminator = Terminator::Jump(std::mem::replace(target, next));
+                body.blocks.push(Block {
+                    statements: ends().collect(),
+                    terminator,
+                    catch,
+                    inlined,
+                });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -426,6 +519,7 @@ pub fn specialize_closure_call<'db>(
         func: closure.func,
         site,
         params,
+        lends: &[],
         env,
         exit,
         unwind,
@@ -587,7 +681,14 @@ fn keeps_no_state(body: &MirBody<'_>) -> bool {
 /// A guard goes to the copy while the callee's slot holds the code loaded
 /// with the function, else to the call, in a block of its own, which this
 /// returns.
-pub fn inline_call<'db>(body: &mut MirBody<'db>, b: usize, callee: &MirBody<'db>) -> BlockId {
+///
+/// `lends` says which parameters the callee borrows (`borrows`).
+pub fn inline_call<'db>(
+    body: &mut MirBody<'db>,
+    b: usize,
+    callee: &MirBody<'db>,
+    lends: &[bool],
+) -> BlockId {
     let fallback = BlockId(body.blocks.len() as u32);
     let call = body.blocks[b].terminator.clone();
     body.blocks.push(Block {
@@ -611,6 +712,7 @@ pub fn inline_call<'db>(body: &mut MirBody<'db>, b: usize, callee: &MirBody<'db>
             func,
             site,
             params: args,
+            lends,
             env: None,
             exit: Some((dst, target)),
             unwind,
@@ -620,6 +722,7 @@ pub fn inline_call<'db>(body: &mut MirBody<'db>, b: usize, callee: &MirBody<'db>
             func,
             site,
             params: args,
+            lends,
             env: None,
             exit: None,
             unwind: None,
@@ -637,6 +740,8 @@ struct Copy<'e, 'db> {
     site: ExprId,
     /// The values of the callee's parameters.
     params: Vec<Operand<'db>>,
+    /// Which of them the callee borrows; none after the last.
+    lends: &'e [bool],
     /// The captured values a closure's environment, its local 0, holds by
     /// field, and the closure, which it names itself as.
     env: Option<(&'e [(Name<'db>, Operand<'db>)], Local)>,
@@ -658,6 +763,7 @@ fn copy_in<'db>(
         func,
         site,
         params: args,
+        lends,
         env,
         exit,
         unwind,
@@ -676,7 +782,10 @@ fn copy_in<'db>(
         parent: body.blocks[b].inlined,
     });
     // A parameter the callee never assigns is the local given for it;
-    // others are locals of their own, which take the arguments.
+    // others are locals of their own, which take the arguments. So is one that
+    // the callee owns and ends: where a trap leaves the code, it goes with what
+    // the callee made, before all that the caller holds (§13.1).
+    let ended = ended(callee);
     let mut map = Vec::with_capacity(callee.locals.len());
     let mut entry = Vec::new();
     // A closure's environment is read from what it captured.
@@ -689,6 +798,7 @@ fn copy_in<'db>(
         if i < callee.params
             && let Operand::Local(l) = args[i]
             && !assigned(callee, Local(i as u32))
+            && (lends.get(i) == Some(&true) || !ended.contains(&Local(i as u32)))
         {
             map.push(l);
             continue;

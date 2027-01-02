@@ -641,13 +641,14 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
     /// binding's lock, marks the resource released, so that `Dispose`
     /// never runs for it, also when the function traps (§23.2 rule 5),
     /// and calls the function on the resource. The cell is freed with its
-    /// binding. In tail position it ends the scopes first, as any call, if it is
-    /// `alone`: only without other arguments is everything there before the lock.
+    /// binding. The `others`, the further arguments, are computed first: a trap in
+    /// one leaves the resource live, and so does one in the default of a parameter
+    /// that is left out. In tail position the scopes end first, as with any call.
     pub(super) fn release(
         &mut self,
         expr: ExprId,
         binding: ExprId,
-        alone: bool,
+        others: &[ExprId],
         tail: Option<CodeStart>,
     ) -> Operand<'db> {
         let db = self.db;
@@ -657,11 +658,21 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         };
         let cell = self.expr(binding);
         let cell = Operand::Local(self.materialize(cell, cell_ty));
-        let given = [cell.clone()];
-        let tail = tail.filter(|_| alone);
-        self.last_call(tail, &given, false, self.ty(expr), |b, _| {
+        let mut given = vec![cell.clone()];
+        for &other in others {
+            let other_ty = self.ty(other);
+            let op = self.expr(other);
+            let local = self.materialize(op, other_ty);
+            self.given.insert(other, (Some(local), other_ty));
+            given.push(Operand::Local(local));
+        }
+        let result = self.last_call(tail, &given, false, self.ty(expr), |b, _| {
             b.consume(expr, binding, cell.clone(), ty)
-        })
+        });
+        for other in others {
+            self.given.remove(other);
+        }
+        result
     }
 
     /// The consume call itself, on what the cell holds.
@@ -672,21 +683,16 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         cell: Operand<'db>,
         ty: Ty<'db>,
     ) -> Operand<'db> {
-        let db = self.db;
-        let unit = Ty::unit(db);
         self.ext_lock(&cell);
         let value = self.ext_value(&cell, ty);
         let value = self.materialize(value, ty);
-        if crag_types::dispose_handler(db, self.program, ty).is_some() {
-            self.assign(
-                unit,
-                Rvalue::Intrinsic(Intrinsic::ExtReleased, vec![cell.clone()]),
-            );
-        }
+        let disposes = crag_types::dispose_handler(self.db, self.program, ty).is_some();
+        let around = std::mem::replace(&mut self.consuming, disposes.then(|| (expr, cell.clone())));
         // The call sees the resource where the binding is written.
         self.given.insert(binding, (Some(value), ty));
         let result = self.call(expr, None);
         self.given.remove(&binding);
+        self.consuming = around;
         let result_ty = self.ty(expr);
         let result = Operand::Local(self.materialize(result, result_ty));
         self.ext_unlock(cell);

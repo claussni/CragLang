@@ -337,12 +337,11 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
         if let Some(binding) = receiver.filter(|_| self.types.consumes(expr))
             && !self.given.contains_key(&binding)
         {
-            return self.release(
-                expr,
-                binding,
-                positional.len() == 1 && fields.is_none(),
-                tail,
-            );
+            let named = fields.unwrap_or_default().iter().map(|f| match f {
+                FieldArg::Field { value, .. } | FieldArg::Spread(value) => *value,
+            });
+            let others: Vec<ExprId> = positional[1..].iter().copied().chain(named).collect();
+            return self.release(expr, binding, &others, tail);
         }
         match self.types.callee(expr).cloned() {
             Some(callee @ (Callee::Function(_) | Callee::Instance(_) | Callee::Slot(_))) => {

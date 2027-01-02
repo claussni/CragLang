@@ -326,7 +326,7 @@ pub(crate) fn lend<'db>(
         .map(|func| (func, borrows(db, program, func).clone()))
         .collect();
     for b in 0..body.blocks.len() {
-        let Terminator::TailCall { func, args, site } = &body.blocks[b].terminator else {
+        let Terminator::TailCall { func, args, .. } = &body.blocks[b].terminator else {
             continue;
         };
         let lends = &lent[func];
@@ -337,24 +337,26 @@ pub(crate) fn lend<'db>(
         if !lends_owned {
             continue;
         }
-        let (func, args, site) = (*func, args.clone(), *site);
-        let dst = Local(body.locals.len() as u32);
-        body.locals.push(LocalDecl {
-            ty: body.result,
-            binding: None,
-            counted: counted(db, program, body.result),
-            split: false,
-            borrowed: false,
-        });
-        let catch = body.blocks[b].catch;
-        body.blocks.push(Block {
-            statements: Vec::new(),
-            terminator: Terminator::Return(Operand::Local(dst)),
-            catch,
-            inlined: body.blocks[b].inlined,
-        });
-        let target = BlockId(body.blocks.len() as u32 - 1);
-        body.blocks[b].terminator = Terminator::Call {
+        returned_call(db, program, body, b);
+    }
+    lent
+}
+
+/// Makes the tail call that ends a block, if one does, a call whose result is
+/// returned, so that the frame lives on through it: the block that returns it.
+pub(crate) fn returned_call<'db>(
+    db: &'db dyn Db,
+    program: Program,
+    body: &mut MirBody<'db>,
+    b: usize,
+) -> Option<BlockId> {
+    let (dst, target) = (
+        Local(body.locals.len() as u32),
+        BlockId(body.blocks.len() as u32),
+    );
+    let (catch, inlined) = (body.blocks[b].catch, body.blocks[b].inlined);
+    let call = match body.blocks[b].terminator.clone() {
+        Terminator::TailCall { func, args, site } => Terminator::Call {
             func,
             args,
             dst,
@@ -362,7 +364,31 @@ pub(crate) fn lend<'db>(
             site,
             unwind: None,
             catch,
-        };
-    }
-    lent
+        },
+        Terminator::TailCallValue { callee, args, site } => Terminator::CallValue {
+            callee,
+            args,
+            dst,
+            target,
+            site,
+            unwind: None,
+            catch,
+        },
+        _ => return None,
+    };
+    body.locals.push(LocalDecl {
+        ty: body.result,
+        binding: None,
+        counted: counted(db, program, body.result),
+        split: false,
+        borrowed: false,
+    });
+    body.blocks.push(Block {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Operand::Local(dst)),
+        catch,
+        inlined,
+    });
+    body.blocks[b].terminator = call;
+    Some(target)
 }
