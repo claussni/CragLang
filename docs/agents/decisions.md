@@ -2475,12 +2475,19 @@ Format:
   specification, revision 1247)
 
 ## 2026-12-28: How rulings 56 to 58 are built (step 1 of `resource-declaration`)
-- Context: rulings 56 to 58; §5.6.3, §8.3.1, §9.5, §9.6, §11.3, §13.1, §13.4.
+- Context: rulings 56 to 58; §5.6.3, §6.3, §8.3.1, §9.5, §9.6, §11.3, §13.1,
+  §13.4, §23.6.
 - Decision:
   1. Ruling 56: a variable's old value ends by `Statement::End` at the
-     assignment, whatever way the new value took there. Only in `v = f(v, …)`,
-     with `v` itself as an argument, does the variable let go of it before the
-     call, so that an update finds it held once (§13.4). A closure of a variable
+     assignment, whatever way the new value took there. Only in `v = f(v, …)`
+     and `v = v.f(…)`, where the function takes `v` itself as an argument, does
+     the variable let go of it before the call, so that an update finds it held
+     once (§13.4). `v.f(…)` with a field `f` passes no `v` (§6.3), nor does a
+     record's `update`, which reads at most some of its fields; that one lets go
+     of the old record early only where no dispose handler can tell
+     (`updates_unseen`). None of this holds for a variable that a closure
+     captured: it lives in a cell, and its old value goes only after the call.
+     A closure of a variable
      that is assigned again goes on the heap if it captured something with a
      dispose handler: on the side stack it would borrow that until the variable
      ends.
@@ -2488,7 +2495,9 @@ Format:
      what handler runs, and only then gives up what was left. The block's
      signal handlers end there too, each value being heard by those of its
      place, and are registered again for what the trap handler uses and for the
-     handler itself (§11.3). What an earlier trap handler of the block uses stays
+     handler itself: only those before the `on` of the one that runs, since a
+     signal handler covers the rest of its block (§11.3). What an earlier trap
+     handler of the block uses stays
      as well, since it covers the later one. A trap that a handler passes on, or
      that occurs in it, goes past its own landing and those of the handlers after
      it to the next one before. A last call in a trap handler is an
@@ -2496,19 +2505,35 @@ Format:
   3. Ruling 58: one function, `last_call` in `build/scope.rs`, ends the scopes
      before a call in tail position, whatever the call becomes: a tail call, one
      whose result is converted, a lifted one, one of `std`'s operations, an access
-     to a ref or an `ext` (`use`, `update`, `swap`, `empty`), a consume call
-     without other arguments. A value is passed if it is an argument as it is, or
+     to a ref or an `ext` (`use`, `update`, `swap`, `empty`), a consume call. A
+     value is passed if it is an argument as it is, or
      goes into one in a record, a list, a map or a closure that the code of the
      arguments makes. What else that code uses is only read. For function values
      whose type does not say, the code still asks at run time (`ENV_DISPOSES`),
      but only for those that the call reads and does not pass.
   4. A parameter that a function ends before the last thing it does is owned,
-     not borrowed from the caller (`ended_early` in `borrow.rs`).
-  5. The arguments of an access to a ref or an `ext` are computed before the
-     read and before the lock is taken: the scopes end between the two.
+     not borrowed from the caller (`ended_early` in `borrow.rs`). One that it
+     ends at the very end stays borrowed, and the caller gives it up after the
+     call, in the order of its locals. Inlined code keeps to that: a borrowed
+     parameter ends where the copy returns, after all else of the callee, and an
+     owned one has a local of its own, so that a trap gives it up with what the
+     callee made (`end_lent` and `copy_in` in `inline.rs`).
+  5. The arguments of an access to a ref or an `ext` and of a consume call are
+     computed before the read and before the lock is taken: the scopes end
+     between the two. A resource counts as released right before its consume
+     function runs (§23.6), after the defaults of parameters that are left out,
+     which get the resource and so are computed under the lock. A trap or a
+     cancellation in an argument, or a trap in a default, leaves it live.
   6. The optimizer keeps a record's release where it is, past code with effects,
      if a field of it may have a dispose handler to run. It went with the field's
      last use before, against §13.1.
+  7. `emit t` raises the trap that the value `t` tells of, not the one that the
+     task took last: its message says the kind, and the code hands that, the
+     origin and what the trap names to the runtime (`TrapGiven`). So it also holds
+     in a function, a closure or a task that got `t`, and for one of several nested
+     handlers. To report the frames where the trap began, a fiber keeps the last
+     32 traps whose handlers ran with them (`TrapKeep`), by the handler's frame; a
+     trap that isn't there, as in another task, is reported from the `emit` on.
 - Open, for the maintainer, with what the code does until then and where:
   - Where a last call only reads one value, whether the others that it doesn't
     use go before it: they stay (`last_call`, where `only_read` gives none).
@@ -2517,8 +2542,19 @@ Format:
     stack grows (`given_since`, which doesn't look into calls).
   - Whether `x?.f()` is a call in tail position: no, the scope ends after it
     (`eval` in `build/expr.rs`).
-  - Whether a consume call with further arguments is: no (`release` in
-    `build/cell.rs`).
+  - In which order two parameters go when a function is over: first those it
+    owns, the last one first, then those it borrowed, the first one first. Lists,
+    maps and sets are borrowed if the function only reads them; records, and
+    function values that it calls, aren't (`borrows` in `borrow.rs`). It is the order of the
+    unoptimized build, in every mode.
+  - When the old value of a variable that a closure captured goes in
+    `v = f(v, …)`: after the call, at the assignment, so an update in the call
+    copies (`calls_with` counts, but the variable lives in a cell).
+  - Whether the old record in `v = v.update(…)` may go before the assignment where
+    a dispose handler could tell. It doesn't, so a field that the update
+    transforms is copied if it, or another field given, may have one.
+  - Whether a function that calls itself from the closure of `r.use { … }` runs in
+    constant stack (§5.6.3): no, the stack grows with each call.
   - Whether the read of a lazy value is: no (`call_function` in `build/call.rs`).
   - Whether a last call in the closure given to `use` or `update` of a ref or an
     `ext` is: no in a closure written there for an `update`, or for the `use` of
@@ -2536,4 +2572,4 @@ Format:
   statement (rejected: liveness goes by locals). 2: one landing for all handlers
   (rejected: what only another handler uses would go after the one that runs). 3:
   an ordinary call for every held value (ruled out).
-- By: implementer, 2027-01-01
+- By: implementer, 2027-01-02
