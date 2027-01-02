@@ -235,6 +235,8 @@ pub fn runtime_fn_addr(func: RuntimeFn) -> usize {
         RuntimeFn::TrapRethrow => unwind::rt_trap_rethrow as *const () as usize,
         RuntimeFn::TrapCaught => unwind::rt_trap_caught as *const () as usize,
         RuntimeFn::TrapCaughtText => unwind::rt_trap_caught_text as *const () as usize,
+        RuntimeFn::TrapKeep => unwind::rt_trap_keep as *const () as usize,
+        RuntimeFn::TrapGiven => unwind::rt_trap_given as *const () as usize,
         RuntimeFn::Regions => cancel::rt_regions as *const () as usize,
         RuntimeFn::LeaveRegions => cancel::rt_leave_regions as *const () as usize,
         RuntimeFn::CCall => ffi::rt_c_call as *const () as usize,

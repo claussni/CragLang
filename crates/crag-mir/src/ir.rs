@@ -353,6 +353,11 @@ pub enum Intrinsic<'db> {
     /// detail as a `Str`.
     TrapCaught(u8),
     TrapCaughtText(u8),
+    /// Keeps the trap a handler took while the handler runs (§8.3.1).
+    TrapKeep,
+    /// Makes the trap that a value tells of the one to raise again, by parts, in
+    /// `rt_trap_given`'s numbering: a `Str` and two `Int`s each.
+    TrapGiven(u8),
     /// Closes a block whose value is a success: 0, or else the attempt
     /// must rerun.
     TxCommit,
@@ -678,6 +683,8 @@ impl Intrinsic<'_> {
             | Intrinsic::TxConflicted
             | Intrinsic::TrapCaught(_)
             | Intrinsic::TrapCaughtText(_)
+            | Intrinsic::TrapKeep
+            | Intrinsic::TrapGiven(_)
             | Intrinsic::SidePtr
             | Intrinsic::SideEnd
             | Intrinsic::SideReset
@@ -825,6 +832,8 @@ impl Intrinsic<'_> {
             | Intrinsic::LeaveRegions
             | Intrinsic::TrapCaught(_)
             | Intrinsic::TrapCaughtText(_)
+            | Intrinsic::TrapKeep
+            | Intrinsic::TrapGiven(_)
             | Intrinsic::TxCommit
             | Intrinsic::TxAbort
             | Intrinsic::TxDiscard

@@ -166,14 +166,7 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
                 self.finish_dest(self.unit(), unit, Dest::Return);
             }
             // A trap handler passes its trap on (§8.3.1).
-            Stmt::Emit { value, .. } if self.is_trap(self.ty(*value)) => {
-                self.terminate(Terminator::Trap {
-                    kind: TrapKind::Rethrow,
-                    site: None,
-                    detail: None,
-                    catch: None,
-                });
-            }
+            Stmt::Emit { value, .. } if self.is_trap(self.ty(*value)) => self.pass_on(*value),
             Stmt::Emit { kind, value } => {
                 let qualifier = match kind {
                     None => qualifier::PLAIN,

@@ -47,10 +47,11 @@ use crag_abi::{
 };
 
 use crate::die;
+use crate::ext::fiber_of;
 use crate::fiber::{Fiber, STATUS_TRAPPED, TaskContext, Worker};
 use crate::leave::{Kept, arrive, drops, frame};
 use crate::system::Words;
-use crate::text::make_text;
+use crate::text::{bytes_of, make_text};
 
 /// What the runtime knows of the loaded code: the stack maps of its calls,
 /// by return address, and where each function lies.
@@ -357,13 +358,16 @@ unsafe extern "C" fn trap_entry(
             true => (*ctx).caught_ret.load(Ordering::Relaxed),
             false => first,
         };
+        let origin = match again {
+            true => caught_origin(&*ctx),
+            false => code.origin(at, position),
+        };
         let trap = |stack: Vec<Frame>| Trap {
             kind: trap_kind,
             position: (position != NO_POSITION)
                 .then(|| code.offset(at, position).unwrap_or(position as u32)),
             stack,
-            detail: code
-                .origin(at, position)
+            detail: origin
                 .map(|(_, _, _, detail)| detail)
                 .filter(|d| !d.is_empty()),
         };
@@ -631,15 +635,170 @@ system_stack_fn!(
     }
 );
 
-/// Where the trap the context holds lies: module, line, column, and what it
-/// names.
+framed_fn!(
+    /// `rt_trap_keep(ctx)`: see `crag_abi::RuntimeFn::TrapKeep`.
+    fn rt_trap_keep(ctx: *const TaskContext) {
+        // SAFETY: as the caller promises.
+        let (fiber, depth) = unsafe { (fiber_of(&*ctx), calling(&*ctx)) };
+        let stack = std::mem::take(&mut fiber.caught_stack);
+        let trap = CaughtTrap::take(fiber);
+        trap.clone().put(fiber);
+        let trap = CaughtTrap { stack, ..trap };
+        // The frames of deeper ones are gone, and so is an earlier run of the
+        // same handler.
+        let same =
+            |t: &CaughtTrap| (t.kind, t.position, t.ret) == (trap.kind, trap.position, trap.ret);
+        let kept = &mut fiber.kept_traps;
+        kept.retain(|k| k.depth < depth || k.depth == depth && !same(&k.trap));
+        if kept.len() == KEPT_TRAPS {
+            kept.remove(0);
+        }
+        kept.push(KeptTrap { depth, trap });
+    }
+);
+
+framed_fn!(
+    /// `rt_trap_given(ctx, which, w0, w1, line, column)`: see
+    /// `crag_abi::RuntimeFn::TrapGiven`.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the string.
+    fn rt_trap_given(
+        ctx: *const TaskContext,
+        which: u64,
+        w0: u64,
+        w1: u64,
+        line: u64,
+        column: u64,
+    ) {
+        // SAFETY: as the caller promises.
+        let (fiber, depth) = unsafe { (fiber_of(&*ctx), calling(&*ctx)) };
+        let words = [w0, w1];
+        // SAFETY: as the caller promises.
+        let text = String::from_utf8_lossy(unsafe { bytes_of(&words) }).into_owned();
+        if which == 0 {
+            let kind = TrapKind::ALL.iter().find(|k| k.message() == text);
+            CaughtTrap {
+                kind: *kind.unwrap_or(&TrapKind::Fault) as u64,
+                position: NO_POSITION,
+                ret: 0,
+                stack: Vec::new(),
+                origin: Some(Box::new((
+                    String::new(),
+                    line as u32,
+                    column as u32,
+                    String::new(),
+                ))),
+            }
+            .put(fiber);
+            return;
+        }
+        let given = fiber
+            .caught_origin
+            .as_mut()
+            .expect("the first part came first");
+        if which == 1 {
+            given.0 = text;
+            return;
+        }
+        given.3 = text;
+        let given = given.clone();
+        let kind = fiber.ctx.caught_kind.load(Ordering::Relaxed);
+        // The innermost that a handler of this frame or one below it took.
+        // SAFETY: as the caller promises.
+        let code = unsafe { Worker::code(fiber.ctx.worker.load(Ordering::Relaxed)) };
+        let found = fiber.kept_traps.iter().rev().find(|k| {
+            k.depth <= depth
+                && k.trap.kind == kind
+                && k.trap.origin_in(code).as_ref() == Some(&*given)
+        });
+        if let Some(trap) = found.map(|k| k.trap.clone()) {
+            trap.put(fiber);
+        }
+    }
+);
+
+/// How far below the top of the fiber's stack the frame lies that called the
+/// `framed_fn!` running on `ctx`: one that a tail call put in its place lies there
+/// too.
+///
+/// # Safety
+///
+/// As for `fiber_of`.
+unsafe fn calling(ctx: &TaskContext) -> usize {
+    // SAFETY: as the caller promises.
+    let top = unsafe { fiber_of(ctx) }.stack.top();
+    top - ctx.call_fp.load(Ordering::Relaxed)
+}
+
+/// How many traps a fiber keeps with the frames they unwound: for the handlers
+/// that run, as far as no more of them are nested.
+const KEPT_TRAPS: usize = 32;
+
+/// Where a trap lies: module, line, column, and what it names.
+pub(crate) type Origin = (String, u32, u32, String);
+
+/// The trap a handler took, as the context and the fiber hold it.
+#[derive(Clone)]
+pub(crate) struct CaughtTrap {
+    kind: u64,
+    position: u64,
+    ret: usize,
+    stack: Vec<Frame>,
+    origin: Option<Box<Origin>>,
+}
+
+/// A trap whose handler runs, and how far below the top of the stack the
+/// handler's frame lies (`calling`).
+pub(crate) struct KeptTrap {
+    depth: usize,
+    trap: CaughtTrap,
+}
+
+impl CaughtTrap {
+    /// Takes it from the fiber.
+    pub(crate) fn take(fiber: &mut Fiber) -> CaughtTrap {
+        let ctx = &fiber.ctx;
+        CaughtTrap {
+            kind: ctx.caught_kind.load(Ordering::Relaxed),
+            position: ctx.caught_position.load(Ordering::Relaxed),
+            ret: ctx.caught_ret.load(Ordering::Relaxed),
+            stack: std::mem::take(&mut fiber.caught_stack),
+            origin: fiber.caught_origin.take(),
+        }
+    }
+
+    /// Makes it the one the fiber holds.
+    pub(crate) fn put(self, fiber: &mut Fiber) {
+        let ctx = &fiber.ctx;
+        ctx.caught_kind.store(self.kind, Ordering::Relaxed);
+        ctx.caught_position.store(self.position, Ordering::Relaxed);
+        ctx.caught_ret.store(self.ret, Ordering::Relaxed);
+        fiber.caught_stack = self.stack;
+        fiber.caught_origin = self.origin;
+    }
+
+    fn origin_in(&self, code: &CodeMap) -> Option<Origin> {
+        match self.ret {
+            0 => self.origin.as_deref().cloned(),
+            ret => code.origin(ret, self.position),
+        }
+    }
+}
+
+/// Where the trap the context holds lies.
 ///
 /// # Safety
 ///
 /// A worker runs the fiber of the context.
-unsafe fn caught_origin(ctx: &TaskContext) -> Option<(String, u32, u32, String)> {
+unsafe fn caught_origin(ctx: &TaskContext) -> Option<Origin> {
     // SAFETY: as the caller promises.
     let code = unsafe { Worker::code(ctx.worker.load(Ordering::Relaxed)) };
+    if ctx.caught_ret.load(Ordering::Relaxed) == 0 {
+        // SAFETY: as the caller promises.
+        return unsafe { fiber_of(ctx) }.caught_origin.as_deref().cloned();
+    }
     code.origin(
         ctx.caught_ret.load(Ordering::Relaxed),
         ctx.caught_position.load(Ordering::Relaxed),

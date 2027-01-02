@@ -180,6 +180,10 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             let covering = b.catches.len() + active.len() - handlers.len();
             let passed = b.catches.split_off(covering);
             b.keep_used(active, &before, held, &marks);
+            b.assign(
+                Ty::unit(db),
+                Rvalue::Intrinsic(Intrinsic::TrapKeep, Vec::new()),
+            );
             let value = b.trap_value(trap_ty);
             let value = b.coerce(value, trap_ty, takes_ty);
             let inside = b.scope.len();
@@ -298,6 +302,116 @@ impl<'a, 'db> MirBuilder<'a, 'db> {
             detail: None,
             catch: None,
         });
+    }
+
+    /// `emit t` for a trap: raises the one that the value tells of again, for the
+    /// handlers around (§8.3.1), whichever the code or another took last.
+    pub(super) fn pass_on(&mut self, value: ExprId) {
+        let ty = self.ty(value);
+        let op = self.expr(value);
+        let trap = self.materialize(op, ty);
+        let members = ty.members(self.db);
+        if let [_] = members[..] {
+            return self.raise_given(trap, ty);
+        }
+        let other = self.switch_members(trap, ty, members, Self::raise_given);
+        self.switch_to(other);
+        self.trap(TrapKind::Error, Some(value));
+    }
+
+    /// Raises the trap in a local of one trap type: its message says which kind it
+    /// is, and a value of a subtype what the trap names.
+    fn raise_given(&mut self, trap: Local, ty: Ty<'db>) {
+        let (db, program) = (self.db, self.program);
+        let field = |ty: Ty<'db>, name: &str| {
+            let mut fields = fields_of(db, program, ty)?.into_iter();
+            fields.find(|(n, _)| n.text(db) == name)
+        };
+        let origin = field(ty, "origin");
+        let (Some((message, text)), Some((origin, origin_ty))) = (field(ty, "message"), origin)
+        else {
+            self.trap(TrapKind::Error, None);
+            return;
+        };
+        let (int, zero) = (self.int(), Operand::Const(Constant::Int(0)));
+        let message = self.read_path(trap, &[message], text);
+        let mut part = |name: &str, part_ty| match field(origin_ty, name) {
+            Some((name, _)) => self.read_path(trap, &[origin, name], part_ty),
+            None => zero.clone(),
+        };
+        let [line, column] = ["line", "column"].map(|name| part(name, int));
+        let module = part("module", text);
+        self.given_part(0, [message, line, column]);
+        self.given_part(1, [module, zero.clone(), zero.clone()]);
+        // What the trap names is the field that only its own type has.
+        let named = |ty: Ty<'db>| {
+            let mut fields = fields_of(db, program, ty)?.into_iter();
+            let own = |n: &Name<'db>| !matches!(n.text(db).as_str(), "message" | "origin");
+            fields.find(|(n, _)| own(n)).map(|(n, _)| n)
+        };
+        let raise = move |b: &mut Self, trap: Local, ty: Ty<'db>| {
+            let detail = match named(ty) {
+                Some(name) => b.read_path(trap, &[name], text),
+                None => Operand::Const(Constant::Str(String::new())),
+            };
+            b.given_part(2, [detail, zero.clone(), zero.clone()]);
+            b.terminate(Terminator::Trap {
+                kind: TrapKind::Rethrow,
+                site: None,
+                detail: None,
+                catch: None,
+            });
+        };
+        if named(ty).is_some() {
+            return raise(self, trap, ty);
+        }
+        let naming = TRAP_TYPES
+            .iter()
+            .filter_map(|(_, name)| prelude_item(db, program, name))
+            .map(|item| Ty::new(db, TyKind::Named(item, Vec::new())))
+            .filter(|&t| named(t).is_some() && crag_types::is_subtype(db, program, t, ty))
+            .collect();
+        let other = self.switch_members(trap, ty, naming, &raise);
+        self.switch_to(other);
+        raise(self, trap, ty);
+    }
+
+    /// Code for the values of each of the types in a local of type `ty`, made by
+    /// `arm` from the value as one of that type: the block for all others.
+    fn switch_members(
+        &mut self,
+        subject: Local,
+        ty: Ty<'db>,
+        types: Vec<Ty<'db>>,
+        arm: impl Fn(&mut Self, Local, Ty<'db>),
+    ) -> BlockId {
+        let cases: Vec<(Ty<'db>, BlockId)> =
+            types.into_iter().map(|t| (t, self.new_block())).collect();
+        let otherwise = self.new_block();
+        self.terminate(Terminator::Switch {
+            place: Place::local(subject),
+            cases: cases.clone(),
+            otherwise,
+        });
+        for (member, block) in cases {
+            self.switch_to(block);
+            let narrowed = self.temp(member);
+            self.assign_to(narrowed, Operand::Local(subject), ty);
+            arm(self, narrowed, member);
+        }
+        otherwise
+    }
+
+    /// A field of a field of a local.
+    fn read_path(&mut self, local: Local, path: &[Name<'db>], ty: Ty<'db>) -> Operand<'db> {
+        let path = path.iter().map(|&name| Step::Field(name)).collect();
+        self.assign(ty, Rvalue::Read(Place { local, path }))
+    }
+
+    /// A part of the trap to raise again (`Intrinsic::TrapGiven`).
+    fn given_part(&mut self, which: u8, args: [Operand<'db>; 3]) {
+        let given = Rvalue::Intrinsic(Intrinsic::TrapGiven(which), args.to_vec());
+        self.assign(Ty::unit(self.db), given);
     }
 
     /// Whether a type is a trap's.

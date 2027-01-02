@@ -324,11 +324,12 @@ impl<'db> Liveness<'db> {
 
 pub fn compute_liveness<'db>(body: &MirBody<'db>, lent: Lent<'db>) -> Liveness<'db> {
     // Code that only leaves gives up the function values too: where a trap
-    // landed, not every path there has registered them.
+    // landed, not every path there has registered them. Where one is registered
+    // again and other code follows, its block only starts as such code.
     let mut registered = Handlers::of(body).ends;
     let leaving = Leaving::of(body);
-    for (registered, &leaves) in registered.iter_mut().zip(&leaving.start) {
-        if leaves {
+    for (registered, block) in registered.iter_mut().zip(&body.blocks) {
+        if leaving.end(&block.terminator) {
             registered.clear();
         }
     }
@@ -459,7 +460,9 @@ impl Leaving {
             Statement::Assign(_, Rvalue::Intrinsic(op, _)) => match op {
                 Intrinsic::Unwound { .. } | Intrinsic::TxThrow => true,
                 // The kind of a trap says which landing's code gives up what.
-                Intrinsic::LeaveRegions | Intrinsic::TrapCaught(_) => after,
+                Intrinsic::LeaveRegions | Intrinsic::TrapCaught(_) | Intrinsic::TrapGiven(_) => {
+                    after
+                }
                 op => after && op.is_pure(),
             },
             Statement::Assign(..)

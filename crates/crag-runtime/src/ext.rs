@@ -105,7 +105,7 @@ unsafe fn share(ext: *const ExtLock) -> Arc<ExtLock> {
 /// # Safety
 ///
 /// Called by the body of a runtime function for the fiber of `ctx`.
-unsafe fn fiber_of<'a>(ctx: &TaskContext) -> &'a mut Fiber {
+pub(crate) unsafe fn fiber_of<'a>(ctx: &TaskContext) -> &'a mut Fiber {
     // SAFETY: as the caller promises.
     unsafe { &mut *ctx.fiber.load(Ordering::Relaxed) }
 }

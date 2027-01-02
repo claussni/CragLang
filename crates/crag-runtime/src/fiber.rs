@@ -108,7 +108,8 @@ pub struct TaskContext {
     pub(crate) raise_position: AtomicU64,
     /// The trap a handler took last: its kind, its position word, and
     /// the return address of the call it was raised by, in its frame
-    /// (Specification §8.3.1). `rt_trap_catch` writes them directly.
+    /// (Specification §8.3.1), zero for `Fiber::caught_origin`.
+    /// `rt_trap_catch` writes them directly.
     pub(crate) caught_kind: AtomicU64,
     pub(crate) caught_position: AtomicU64,
     pub(crate) caught_ret: AtomicUsize,
@@ -225,6 +226,11 @@ pub struct Fiber {
     /// The frames the trap a handler took last had unwound, so that one
     /// raised again reports where it began (Specification §8.3.1).
     pub(crate) caught_stack: Vec<crag_abi::Frame>,
+    /// What tells where the trap began that `caught_ret` is zero for: one of
+    /// another task, or kept no more, that code raised again by its value.
+    pub(crate) caught_origin: Option<Box<crate::unwind::Origin>>,
+    /// The traps whose handlers run, or ran last, the outermost first.
+    pub(crate) kept_traps: Vec<crate::unwind::KeptTrap>,
     /// What metered code it runs may still use, if it is metered.
     pub(crate) metering: Option<Metering>,
     /// What it waits for while it is suspended.
@@ -327,6 +333,8 @@ impl Fiber {
             results,
             trap: None,
             caught_stack: Vec::new(),
+            caught_origin: None,
+            kept_traps: Vec::new(),
             metering: None,
             wait: WaitReason::Yield,
             task: None,

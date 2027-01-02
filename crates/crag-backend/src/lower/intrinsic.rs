@@ -1004,6 +1004,26 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let which = self.constant(i64::from(which));
                 Ok(self.runtime2(RuntimeFn::TrapCaughtText, vec![which]))
             }
+            (Intrinsic::TrapKeep, []) => {
+                self.push(Inst::CallRuntime {
+                    func: RuntimeFn::TrapKeep,
+                    args: Vec::new(),
+                    dsts: Vec::new(),
+                });
+                Ok(Vec::new())
+            }
+            (Intrinsic::TrapGiven(which), [text, line, column]) => {
+                let which = self.constant(i64::from(which));
+                let [w0, w1] = self.text_words(text, ty)?;
+                let line = word(&self.operand(line, int)?)?;
+                let column = word(&self.operand(column, int)?)?;
+                self.push(Inst::CallRuntime {
+                    func: RuntimeFn::TrapGiven,
+                    args: vec![which, w0, w1, line, column],
+                    dsts: Vec::new(),
+                });
+                Ok(Vec::new())
+            }
             (Intrinsic::TxCommit, []) => Ok(vec![self.runtime(RuntimeFn::TxCommit, Vec::new())]),
             (
                 Intrinsic::TxAbort | Intrinsic::TxDiscard | Intrinsic::TxRetry | Intrinsic::TxThrow,

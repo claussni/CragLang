@@ -995,6 +995,23 @@ table! {
         /// so the reference waits too, and goes in its turn, at the place it was
         /// given up (Specification §11.2, §13.1).
         ReleaseWaiting = 122 => "rt_release_waiting",
+
+        /// `rt_trap_keep(ctx)`.
+        ///
+        /// Keeps the trap that a handler of the calling frame took, with the
+        /// frames it unwound, while the handler runs: its code may take others
+        /// (Specification §8.3.1).
+        TrapKeep = 123 => "rt_trap_keep",
+
+        /// `rt_trap_given(ctx, which, w0, w1, line, column)`.
+        ///
+        /// Makes the trap that a value of a trap's type tells of the one that
+        /// `TrapRethrow` raises, or that a handler of the calling frame takes
+        /// next, whichever was taken last: first its message, with the line and
+        /// the column of its origin (0), then the module of that (1), and at last
+        /// what it names, or an empty string (2). It reports the frames where it
+        /// began if `TrapKeep` kept it on this stack.
+        TrapGiven = 124 => "rt_trap_given",
     }
     /// The symbol the loader looks up.
     fn symbol -> &'static str;

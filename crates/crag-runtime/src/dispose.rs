@@ -49,7 +49,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
-use crag_abi::{Frame, TrapKind};
+use crag_abi::TrapKind;
 
 use crate::cancel::{leave_regions, regions, stop_if_due};
 use crate::dropped::in_turn;
@@ -61,6 +61,7 @@ use crate::sentinel::{StopReason, request};
 use crate::signals::{Place, Signals};
 use crate::stm::TxLog;
 use crate::system::worker_of;
+use crate::unwind::CaughtTrap;
 
 /// A dispose handler that runs, or the delivery of a signal.
 pub(crate) struct Disposing {
@@ -99,7 +100,7 @@ struct Saved {
     /// The side stack's pointer and end.
     side: (usize, usize),
     /// The trap a handler took last.
-    caught: (u64, u64, usize, Vec<Frame>),
+    caught: CaughtTrap,
     /// The regions where cancellation waits (`cancel::regions`).
     regions: u64,
 }
@@ -109,6 +110,7 @@ impl Saved {
     /// at the place.
     fn take(fiber: &mut Fiber, place: Place) -> Saved {
         Saved::idle(fiber);
+        let caught = CaughtTrap::take(fiber);
         let ctx = &fiber.ctx;
         Saved {
             regions: regions(fiber),
@@ -116,12 +118,7 @@ impl Saved {
                 ctx.side_ptr.load(Ordering::Relaxed),
                 ctx.side_end.load(Ordering::Relaxed),
             ),
-            caught: (
-                ctx.caught_kind.load(Ordering::Relaxed),
-                ctx.caught_position.load(Ordering::Relaxed),
-                ctx.caught_ret.load(Ordering::Relaxed),
-                std::mem::take(&mut fiber.caught_stack),
-            ),
+            caught,
             signals: std::mem::replace(&mut fiber.signals, Signals::at(place)),
             leaving: std::mem::take(&mut fiber.leaving),
             tx: fiber.tx.take(),
@@ -137,11 +134,7 @@ impl Saved {
         let ctx = &fiber.ctx;
         ctx.side_ptr.store(self.side.0, Ordering::Relaxed);
         ctx.side_end.store(self.side.1, Ordering::Relaxed);
-        let (kind, position, ret, stack) = self.caught;
-        ctx.caught_kind.store(kind, Ordering::Relaxed);
-        ctx.caught_position.store(position, Ordering::Relaxed);
-        ctx.caught_ret.store(ret, Ordering::Relaxed);
-        fiber.caught_stack = stack;
+        self.caught.put(fiber);
         fiber.tx = self.tx;
         let ran = std::mem::replace(&mut fiber.signals, self.signals);
         debug_assert!(ran.only_started(), "a signal handler was not ended");
