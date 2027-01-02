@@ -68,6 +68,12 @@ pub enum LowerError<'db> {
         range: Range<u32>,
     },
     Redeclared(Redeclaration<'db>),
+    /// A parameter of a C signature with the name of an earlier one
+    /// (§16.3; ruling 60).
+    ParameterTwice {
+        name: String,
+        range: Range<u32>,
+    },
     /// An alternative of an or-pattern that does not bind a name the
     /// others bind.
     NotInEveryAlternative {
@@ -821,11 +827,21 @@ impl<'a, 'db> Lowerer<'a, 'db> {
             // A default may use the parameters before it.
             let default = nodes.next().map(|n| self.boundary(&n));
             let binding = match ident(&param) {
-                // The parameter names of a C signature aren't checked
-                // against the names in scope or each other, as those of a
-                // form's functions aren't: nothing is bound to them.
+                // A C signature has no body, so its parameters may have
+                // names that are in scope. Two of them may not share one:
+                // `COut` parameters become the fields of the result record
+                // (§16.3; ruling 60).
                 Some(token) if node.kind() == S::CSig => {
                     let name = self.name(token.text());
+                    if params
+                        .iter()
+                        .any(|p: &Param| self.body.bindings[p.binding.index()].name == Some(name))
+                    {
+                        self.errors.push(LowerError::ParameterTwice {
+                            name: token.text().to_string(),
+                            range: token.range(),
+                        });
+                    }
                     let binding = self.alloc_binding(Some(name), BindingKind::Param, token.range());
                     self.declare(name, binding);
                     binding

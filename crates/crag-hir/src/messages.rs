@@ -101,6 +101,13 @@ pub fn lower_message(db: &dyn Db, error: &LowerError) -> (Range<u32>, String) {
             (range.clone(), format!("`{name}` is not a type"))
         }
         LowerError::Redeclared(r) => (r.range.clone(), redeclared(db, r)),
+        LowerError::ParameterTwice { name, range } => (
+            range.clone(),
+            format!(
+                "`{name}` is declared again, but another parameter of the same signature has the \
+                 name already"
+            ),
+        ),
         LowerError::NotInEveryAlternative { name, range } => (
             range.clone(),
             format!("`{name}` is not bound by every alternative"),
@@ -184,7 +191,7 @@ pub fn lower_code(error: &LowerError) -> DiagCode {
     match error {
         LowerError::Unresolved { .. } => crag_diag::UNDEFINED,
         LowerError::UnknownType { .. } => crag_diag::NOT_A_TYPE,
-        LowerError::Redeclared(_) => crag_diag::REDECLARED,
+        LowerError::Redeclared(_) | LowerError::ParameterTwice { .. } => crag_diag::REDECLARED,
         LowerError::NotInEveryAlternative { .. } => crag_diag::NOT_IN_EVERY_ALTERNATIVE,
         LowerError::UnnamedField { .. } => crag_diag::UNNAMED_FIELD,
         LowerError::Literal { .. } => crag_diag::BAD_LITERAL,
