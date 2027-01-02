@@ -1,5 +1,10 @@
 # Order model for rulings 34 to 36 and 53 to 55: exact output in four modes.
-# gen_dispose_order.py SEED DIR BINARY: one program; prints ok or the difference.
+# gen_dispose_order.py SEED DIR BINARY [more [parent]]: one program; prints ok or the difference.
+# Without `more`, a seed gives the program it always gave. With it, variables with every form of update (ruling 56,
+# §6.7), three calls inside each other with values of their own, and traps in the innermost of them are put
+# into that program, by random numbers of their own. With `parent` too, most of the variables are declared
+# as the parent of what they hold. `update` then keeps the type of the value (§6.7.1); a compiler that
+# builds the declared type loses the dispose handler, and its seeds differ by that.
 import random,sys,os,subprocess,shutil
 PRE='''import std.io
 import std.task
@@ -43,13 +48,48 @@ fn give(n: Int, k: Int, b: Int) -> V {
 }
 fn bump(a: Ref[Int], k: Int) -> () { a.update { n -> n + k } }
 '''
+MORE='''type P(m: Int)
+pub opaque type W(..P, n: Int, k: Int) is Immediate on Dispose goneW
+fn goneW(v: W) -> () { goes(v.n + v.m * 300000, v.k) }
+GOES
+fn mk(n: Int, to: Int) -> Int {
+  emit F(n: n)
+  to
+}
+fn in3(xs: List[V], n: Int, k: Int, t: Int) -> Int {
+  let v = V(n: n, k: k)
+  if t == 1 { let z = none(1)[3] }
+  xs.count() + v.n
+}
+fn in2(xs: List[V], n: Int, k: Int, t: Int) -> Int {
+  let v = V(n: n + 7000, k: k)
+  let p = in3([v], n + 8000, k, 0)
+  let q = in3(xs, n, k, t)
+  p + q + v.n
+}
+fn in1(n: Int, k: Int, t: Int) -> Int {
+  let xs = [V(n: n + 9000, k: k)]
+  let w = V(n: n + 6000, k: 1)
+  let r = in2(xs, n, k, t)
+  r + w.n + xs.count()
+}
+'''
+i_=PRE.index('fn gone(v: V)'); j_=PRE.index('fn none(')
+MORE=MORE.replace('GOES',PRE[i_:j_].replace('gone(v: V)','goes(n: Int, k: Int)').replace('v.n','n').replace('v.k','k').strip())
+# The forms of update: what the source says, whether it asks `mk` for the number, what the new value is.
+FORMS={'field':('{x}.update(m: mk({i}, {m}))',1,'same'),'change':('{x}.update(m: _ + 1)',0,'next'),
+  'asked':('{x}.update(m: {{ m -> mk({i}, {m}) }})',1,'same'),'spread':('W(..{x}, m: mk({i}, {m}))',1,'same'),
+  'parent':('P(..{x}, m: mk({i}, {m}))',1,'none'),'new':('W(m: mk({i}, {m}), n: {i}, k: 1)',1,'new'),
+  'if':('if none(1).count() == 0 {{ {x}.update(m: mk({i}, {m})) }} else {{ {x} }}',1,'same'),
+  'kept':('if none(1).count() == 1 {{ {x}.update(m: 9) }} else {{ {x} }}',0,'kept'),
+  'trap':('{x}.update(m: mk({i}, none(1)[3]))',0,'trap')}
 class Trap(Exception): pass
 class Cancel(Exception): pass
 class Ret(Exception): pass
 class Hd(tuple): pass
 class G:
     def __init__(s,seed):
-        s.r=random.Random(seed); s.n=0; s.f=[]; s.left=70; s.traps=s.r.random()<.5; s.slow=False; s.open=0; s.fr=0
+        s.r=random.Random(seed); s.n=0; s.f=[]; s.left=70; s.traps=s.r.random()<.5; s.slow=False; s.open=0; s.fr=0; s.q=random.Random(seed*7919+1)
     def id(s): s.n+=1; return s.n
     def noret(s,f,*a):
         x,s.fr=s.fr,0; b=f(*a); s.fr=x
@@ -88,9 +128,23 @@ class G:
             elif c<.98 and d>0: o.append(('loop',s.id(),s.block(d-1,tx,infn)))
         if infn and s.traps and r.random()<.3: o.append(('trap',))
         s.open-=len(held)
+        if more: s.extra(o,infn)
         for i in reversed(held):
             if r.random()<.5: o.insert(max(j for j,y in enumerate(o) if y[0]=='hold' and y[1]==i)+1,('fin',i))
         return o
+    def extra(s,o,infn):
+        q=s.q; end=next((j for j,y in enumerate(o) if y[0] in('trap','ret')),len(o)); traps=infn and s.traps
+        for _ in range(q.choice([0,0,1,1,2])):
+            if s.n>400: return
+            i=s.id()
+            if q.random()<.35: x=('nest',i,q.choice([0,1,1,3,5]),traps and q.random()<.3)
+            else:
+                base=q.random()<PARENT; fs=['field','change','asked','new','if','kept']+(['parent'] if base else ['spread'])
+                x=('var',i,q.choice([0,1,1,3]),base,[(q.choice(fs),s.id()) for _ in range(q.randint(1,3))])
+                if 'parent' in [f for f,_ in x[4]]: # a plain P has no more to update but by another value
+                    n=[f for f,_ in x[4]].index('parent'); x[4][n+1:]=[('new',j) for _,j in x[4][n+1:]]
+                if traps and q.random()<.25: x[4].append(('trap',s.id()))
+            o.insert(q.randint(0,end),x); end+=1
     def src(s,b,ind):
         p='  '*ind; o=[]
         for x in b:
@@ -115,6 +169,11 @@ class G:
                     t_=t_.replace('on F { s ->',f'let g{x[1]} = {{ s: F ->',1); o.insert(len(o) if x[4] or x[5] else 0,t_); t_=f'{p}on F g{x[1]}'
                 o.append(t_)
             elif k=='hold': o.append(f'{p}let v{x[1]} = V(n: {x[1]}, k: {x[2]})' if len(x)<4 else f'{p}let v{x[1]} = give({x[1]}, {x[2]}, {[0,1,x[1]+7000][x[3]]})')
+            elif k=='nest': o.append(f'{p}let n{x[1]} = in1({x[1]}, {x[2]}, {1 if x[3] else 0})')
+            elif k=='var':
+                o.append(f'{p}var x{x[1]}: {"P" if x[3] else "W"} = W(m: 0, n: {x[1]}, k: {x[2]})')
+                for m_,(f,j) in enumerate(x[4],1): o.append(f'{p}x{x[1]} = '+FORMS[f][0].format(x=f'x{x[1]}',i=j,m=m_))
+                o.append(f'{p}let y{x[1]} = x{x[1]}.m')
             elif k=='fin': o.append(f'{p}let w{x[1]} = see(v{x[1]})')
             elif k=='ret': o.append(f'{p}return 1' if ind==1 else f'{p}if none(1).count() == 0 {{ return 1 }}')
             elif k=='blk': o.append(f'{p}let b{x[1]} = {{\n{s.src(x[2],ind+1)}\n{p}  1\n{p}}}')
@@ -208,6 +267,23 @@ class M:
                         m.drop(i+7000,1,g)
                         if x[3]==0: m.drop(i,kk,m.H); i+=8000
                 m.hold.append(('v',i,kk,list(m.H)))
+            elif k=='nest':
+                i,kk=x[1],x[2]; H=list(m.H)
+                for n,kn in((i+8000,kk),(i,kk),(i+7000,kk),(i+6000,1),(i+9000,kk)): m.drop(n,kn,H)
+                if x[3]: raise Trap
+            elif k=='var':
+                H=list(m.H); at=len(m.hold); v=(x[1],x[2]); num=0; m.hold.append(('v',*v,H))
+                for m_,(f,j) in enumerate(x[4],1):
+                    kind=FORMS[f][2]
+                    if kind=='trap': raise Trap
+                    if kind=='kept': continue
+                    if FORMS[f][1]:
+                        if m.tx: m.log.append(['s',j,'',H])
+                        else: m.signal(j,H)
+                    old=m.hold[at]; num=num+1 if kind=='next' else m_
+                    if kind=='new': v=(j,1)
+                    m.hold[at]=('none',) if kind=='none' else ('v',v[0]+num*300000,v[1],H)
+                    if old[0]=='v': m.drop(*old[1:])
             elif k=='fin': pass
             elif k=='bump': m.a+=1
             elif k=='trap': raise Trap
@@ -241,6 +317,7 @@ class M:
                 m.end(at,x[5] if len(x)>5 else not x[3])
         m.undo(hs); del m.H[start:]
 seed,d,bin_=int(sys.argv[1]),sys.argv[2],sys.argv[3]
+more='more' in sys.argv[4:]; PARENT=.6 if 'parent' in sys.argv[4:] else 0
 g=G(seed); body=g.block(4,False,False)
 while g.n<10: g.left=60; body+=[('loop',g.id(),g.block(4,False,False))]
 NEVER='        on Trap { t -> printLine("never")\n          1 }\n'
@@ -288,7 +365,7 @@ if can:
   }
 """
     g.slow=False
-src=PRE+'fn body(a: Ref[Int]) -> () {\n  on Trap { t -> printLine("out") }\n  on F { s -> printLine("h0 {s.n}") }\n'+g.src(body,1)+'\n}\n'+'\n'.join(g.f)+'fn main() {\n  ref a = 0\n  body(a)\n'+(cs if can else '')+'  printLine("end {a.use()}")\n}\n'
+src=PRE+(MORE if more else '')+'fn body(a: Ref[Int]) -> () {\n  on Trap { t -> printLine("out") }\n  on F { s -> printLine("h0 {s.n}") }\n'+g.src(body,1)+'\n}\n'+'\n'.join(g.f)+'fn main() {\n  ref a = 0\n  body(a)\n'+(cs if can else '')+'  printLine("end {a.use()}")\n}\n'
 m=M(); m.H=[(0,0,0,False)]
 try: m.run(body,0)
 except Trap:

@@ -34,8 +34,8 @@ merged to `main`, no pull request; the maintainer merges.
 | --- | --- | --- |
 | Names without a meaning in an `is` clause (ruling 59) | `plans/unknown-markers.md` | Done: approved by review and merged on 2027-01-01 |
 | Parameter names of C signatures (ruling 60) | none, `decisions.md` | Done: approved by review and merged on 2027-01-02 |
-| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58: two versions rejected by review, the second on branch `rulings-56-58` (`c86ec69`); not merged, third round under way |
-| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; rounds eleven and twelve rejected too, the last on branch `marker-round-12` (`9198550`); not merged, round thirteen under way |
+| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58: three versions rejected by review, the third on branch `rulings-56-58` (`fa00992`); not merged, fourth round under way |
+| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; rounds eleven to thirteen rejected too, the last on branch `marker-round-13` (`0c0b16e`); not merged, round fourteen under way |
 | The move to the new type declarations | `plans/declarations.md` | Approved (ruling 49: no fallbacks). Not started; begins when both fixes have passed review |
 | Resource declarations, the rest | `plans/resource-declaration.md`, steps 3 to 10 | After the move |
 | `std.store` | `plans/std-store.md` | After that |
@@ -63,25 +63,36 @@ cases of `dispose_order.rs` will be wrong too.
 
 ## Now, in this order
 
-Progress of 2027-01-02. `rulings-56-58` and `marker-round-12` are on GitHub as
-backups, not merged. Later rounds are local to the session until they are pushed.
+Progress of 2027-01-02. On GitHub as backups, not merged: `rulings-56-58`
+(`fa00992`, round three) and `marker-round-12` (`9198550`). Local to the session:
+`marker-round-13` (`0c0b16e`) and the tests of the next rounds,
+`tests-rulings-round-4` (`b8f46d1`) and `tests-marker-round-14` (`13a8eb7`).
 
-- **Next: finish the next round of both** (tests first, fix, review, the review's
-  programs in four modes), merge, then run the whole `cargo xtask check`.
+- **Next: finish the next round of both** (fix, review, the review's programs in
+  four modes), merge, then run the whole `cargo xtask check`.
 - Items 1 and 2, `rulings-56-58`: the three wrong tests and four older ones are
-  corrected there, and its implementer reports the full check green, without the
-  marker branch. Still wrong, all reproduced: `v = v.update(...)` and
-  `v = v.next()` with a function field drop the old value too early; the order of
-  two parameters differs with `CRAG_OPT=1`; a signal handler hears a trap handler
-  written before it when another follows; `emit t` passes on another trap that the
-  handler took in between; a trap in an argument of a consume call leaves the
-  resource unreleased (§23.6).
-- Item 3, `marker-round-12`: the solver is new (`crag-types/src/solve.rs`). Still
-  wrong, all reproduced: false errors beside a mistake inside a list, map or record
-  literal, in the expected type, or in a generic record; valid programs with 15 and
-  32 nested error types refused (E0471); a named argument changes which overload a
-  valid call means, and refuses another. Asked of the maintainer: a fixed limit of
-  100 levels for inferred error types (recommended).
+  corrected there. Round three fixed all that the second review found. Still wrong,
+  all reproduced: the compiler panics ("the MIR leaves wrongly") on a block with a
+  signal handler, then another handler or a `ref`, then `???` or `emit t`, and
+  on one with a signal handler and `on Trap { t -> emit t }`; `v = v.update(...)`
+  drops the old value too early if `v` is declared as a parent type; user code can
+  make a trap (§8.3, to be E0412), which `emit t` now believes; of two traps from
+  the same expression the wrong stack is shown.
+- Item 3, `marker-round-13`: the solver is new (`crag-types/src/solve.rs`). Round
+  thirteen fixed the false errors beside a mistake and the named arguments. Still
+  wrong, all reproduced: a closure without a parameter type in a call that is an
+  argument itself (a valid program compiles and stops with "reached code with
+  errors"); `-v` with a `negate` of the module's own; `p.go(1)` on a closure's
+  parameter; the time doubles with each call inside a call. Round fourteen is to
+  type an argument once, with its parameter as context, instead of on trial.
+- Asked of the maintainer, unanswered: a fixed limit of 100 levels for inferred
+  error types (recommended). Valid programs with 15 and 32 levels are refused
+  today (E0471). The test `errors_that_nest_settle_at_the_depth_a_value_has`
+  waits for it, and the marker can't be merged before.
+- `a_named_argument_takes_its_type_parameter_from_the_expected_type`
+  (`recursion.rs`) failed once without a known reason, on an unfinished version.
+  The order of union members depends on what was interned first, and the tests
+  share databases; that may be why. If it fails again, keep the output.
 - The wrong order that seed 25 of `gen_dispose_order.py` once gave was a fault of
   the generator, now fixed.
 - An accumulator in a tail recursion was about 5 times slower at 1.2 million
@@ -222,6 +233,11 @@ Today's behaviour stays until answered.
 - Does a function that calls itself from the closure of `r.use { … }` keep the stack
   constant (§5.6.3)? It grows today.
 - In which order do the parameters of a function go?
+- May the old record in `v = v.update(…)` go before the assignment where a dispose
+  handler could tell (§13.1 against §13.4)? It doesn't, which costs a copy of each
+  field that the update transforms.
+- Does an `on Trap` inside the handler that got `t` count as "the next outer
+  handler" for `emit t` (§8.3.1)?
 - In `finish(xs.append(v))`, is `v` passed to `finish` or only read (§5.6.3
   rule 1)? Only read today.
 
@@ -233,6 +249,11 @@ Today's behaviour stays until answered.
 - Does a parameter's default count as a use when every call gives the argument
   (E0473 today)?
 - `Mark.take()` without parentheses (E0303 today).
+- Does `if c { 1 } else { 2 }` as an argument choose between `Float` and
+  `Float | Int` as a plain `1` does (§2.6, §5.6.1)?
+- Is `put(none(1))`, with an open `T` and several functions `put`, accepted as
+  `put(xs: none(1))` is (§3.13.2)? It is refused today.
+- May a program declare a member of `Trap` that it can never build (§3.8, §8.3)?
 
 - May an `is Pure` function build a type whose condition does I/O? The same for
   releasing a value whose handler has effects.
@@ -260,6 +281,16 @@ Today's behaviour stays until answered.
   `module_diagnostics` reports them by `check_shadowing` and again with the lowering
   errors, and the server drops only neighbouring duplicates.
 - `lift(u)` with a union argument is lifted (§4.6.1), `lift(x: u)` is refused.
+- `size([read(1)])` with `read` giving `Int` or `Str` and `size` taking a list of
+  either is accepted; by §5.6.1 it is ambiguous (E0305).
+- `app({ -> [1] })` with `app[T](f: (() -> List[T]))` is refused (E0311).
+- A generic error passed to a parameter of type `Error` traps with "reached code the
+  compiler does not support yet"; so does a `case` on an `Option[Trap]`.
+- `update` builds the declared type of a value, not its actual one, and so loses a
+  dispose handler (§6.7.1). Step 3 of `declarations.md`.
+- `r.update(x: 3)` on a ref is refused (E0303), against §9.3.
+- A trap that leaves a task is reported at a wrong place in `std.task`. With
+  `CRAG_OPT=1` a stack can lack the frame of an inlined function.
 - Plain `CPtr` (`void*`, §16.2): an import with it is accepted, but a call traps
   with "reached code the compiler does not support yet". So type errors in C
   signatures are not reported (`module_type_errors`); that exception goes with
@@ -313,6 +344,9 @@ Today's behaviour stays until answered.
   Copy them out of the repository before running, for they write beside
   themselves, and run one at a time:
   - `gen_dispose_order.py SEED DIR BINARY`: signals, disposal and cancellation,
-    exact order in four modes. Its model does not know rulings 56 to 58 yet.
+    exact order in four modes. Its model was written before rulings 56 to 58 and
+    makes no last calls. `more` after the binary adds every form of update,
+    nested calls and traps in them; `more parent` also declares variables as a
+    parent type, and differs until `update` keeps the actual type (§6.7.1).
   - `gen_shapes.py` and `gen_circles.py BINARY FIRST COUNT`: circles through
     forms, conditions, defaults and conversions, in several orders each.
