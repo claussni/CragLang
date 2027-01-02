@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use common::modes::{ALL_MODES, child};
 use crag_driver::{Project, Repl, Scratch};
 
 /// The test process ends if the tests take longer than this together. They take a
@@ -1430,6 +1431,70 @@ fn build_within(name: &str, source: &str, secs: u64) -> Option<String> {
     let text = std::fs::read_to_string(&printed).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     ended.then_some(text)
+}
+
+#[test]
+fn a_trap_in_an_argument_of_a_consume_call_disposes_of_the_resource() {
+    // §23.6: on a trap, "Unwinding runs the `Dispose` handler of every live resource it
+    // drops", and only for "a trap inside a consume function" the "resource counts as
+    // released, and `Dispose` does not run for it". An argument is computed before the
+    // function runs, so its trap leaves the resource live. §8.3.1: the dispose handlers
+    // run, "then the handler runs".
+    let app = r#"form Ends[R] {
+  consume finish(r: R, n: Int) -> ()
+}
+
+pub opaque type Res(size: Int) is { Ends, Immediate } on Dispose gone
+
+fn gone(r: Res) -> () { printLine("disposed {r.size}") }
+
+fn finish(r: Res, n: Int) -> () {
+  printLine("finishing {n}")
+  let part = 100 / (n - 1)
+  printLine("finished {part}")
+}
+
+fn open() -> Res { Res(size: 3) }
+
+fn divides(by: Int) -> Int { 100 / by }
+
+fn last(by: Int) -> () {
+  ext a = open()
+  a.finish(divides(by))
+}
+
+fn followed(by: Int) -> () {
+  ext a = open()
+  a.finish(divides(by))
+  printLine("after")
+  ()
+}
+
+fn around(name: Str, f: (Int) -> (), by: Int) -> () {
+  printLine("{name} {by}")
+  on Trap { t -> printLine("taken") }
+  f(by)
+  ()
+}
+
+fn main() {
+  for by in [0, 100, 50] {
+    around("last", last, by)
+    around("followed", followed, by)
+  }
+}
+"#;
+    // By 0, the argument traps; by 100, which makes it 1, the consume function; by 50,
+    // nothing.
+    let expected = "last 0\ndisposed 3\ntaken\nfollowed 0\ndisposed 3\ntaken\n\
+                    last 100\nfinishing 1\ntaken\nfollowed 100\nfinishing 1\ntaken\n\
+                    last 50\nfinishing 2\nfinished 100\n\
+                    followed 50\nfinishing 2\nfinished 100\nafter\n";
+    common::watchdog(WATCHDOG_SECS, "the resource checks hung");
+    for mode in ALL_MODES {
+        let (out, err) = child("res-argument-trap", app, mode).unwrap();
+        assert_eq!(out, expected, "{mode:?}: {err}");
+    }
 }
 
 #[test]

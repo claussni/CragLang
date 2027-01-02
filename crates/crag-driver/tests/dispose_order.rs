@@ -1207,6 +1207,121 @@ $CIn(1)
     assert_right("assigned", &cases);
 }
 
+#[test]
+fn the_old_value_goes_after_the_update_that_gives_the_new_one() {
+    // §13.1: "The old value of a variable goes when it is assigned a new one", so after
+    // what `update` is given for its fields was computed, and not before the statement.
+    // Whether the variable lets go of it "before the call" (§13.4) makes no difference:
+    // the arguments are computed first.
+    let makes = "fn $CMakes() -> Tells {\nemit Mark(name: \"making\")\nTells(name: \"b\")\n}\n";
+    let code = |types: &str, first: &str, second: &str, shown: &str| {
+        format!(
+            "{types}{makes}\nfn $C() -> () {{\n$around\nvar v = {first}\n\
+             emit Mark(name: \"before\")\nv = {second}\n\
+             emit Mark(name: \"assigned {shown}\")\n}}\n"
+        )
+    };
+    let one = "type $COne(t: Tells)\n";
+    let a = "Tells(name: \"a\")";
+    let two = "type $CTwo(t: Tells, u: Tells)\n";
+    let replaced = ["before", "making", "around a", "assigned b", "around b"];
+    let mut cases = vec![
+        // Every field is replaced, so nothing reads the old value.
+        written(
+            "updatesAll",
+            &code(
+                one,
+                &format!("$COne(t: {a})"),
+                "v.update(t: $CMakes())",
+                "{v.t.name}",
+            ),
+            &replaced,
+        ),
+        written(
+            "keepsANumber",
+            &code(
+                "",
+                &format!("Held(t: {a}, n: 1)"),
+                "v.update(t: $CMakes())",
+                "{v.t.name}",
+            ),
+            &replaced,
+        ),
+        // §6.7: a field-update list "means the same wherever a record is rebuilt".
+        written(
+            "spreads",
+            &code(
+                "",
+                &format!("Held(t: {a}, n: 1)"),
+                "Held(..v, t: $CMakes())",
+                "{v.t.name}",
+            ),
+            &replaced,
+        ),
+        // §6.7: "A function from the field's type to itself transforms the current field
+        // value". It reads the old one, which goes after that.
+        written(
+            "transforms",
+            &code(
+                "fn $CNext(p: Tells) -> Tells {\nlet q = Tells(name: \"{p.name}+\")\n\
+                 emit Mark(name: \"next {p.name}\")\nq\n}\n",
+                &format!("Held(t: {a}, n: 1)"),
+                "v.update(t: { t -> $CNext(t) })",
+                "{v.t.name}",
+            ),
+            &["before", "next a", "around a", "assigned a+", "around a+"],
+        ),
+        // The new value has the only thing to dispose of from the old one.
+        written(
+            "transformsANumber",
+            &code(
+                "",
+                &format!("Held(t: {a}, n: 1)"),
+                "v.update(n: _ + 1)",
+                "{v.t.name} {v.n}",
+            ),
+            &["before", "assigned a 2", "around a"],
+        ),
+    ];
+    // In which order the two parts of the last value go "is not fixed" (§13.1), so `k`
+    // may be anywhere, but the new value still has it after the assignment.
+    let keeps = code(
+        two,
+        &format!("$CTwo(t: {a}, u: Tells(name: \"k\"))"),
+        "v.update(t: $CMakes())",
+        "{v.t.name} {v.u.name}",
+    );
+    let mut keeps = written(
+        "keepsATells",
+        &keeps,
+        &["before", "making", "around a", "assigned b k", "around b"],
+    );
+    keeps.loose = vec!["around k".into()];
+    cases.push(keeps);
+    // §6.3: "If `x` has a field named `f`, the field wins", so `v.next()` passes no `v`,
+    // and the variable doesn't let go of its value before the call (§13.4).
+    cases.push(written(
+        "callsAField",
+        r#"
+type $CStep(t: Tells, next: () -> $CStep)
+
+fn $CMade(name: Str) -> $CStep {
+emit Mark(name: "making {name}")
+$CStep(t: Tells(name: name), next: { -> $CMade("b") })
+}
+
+fn $C() -> () {
+$around
+var v = $CMade("a")
+v = v.next()
+emit Mark(name: "assigned {v.t.name}")
+}
+"#,
+        &["making a", "making b", "around a", "assigned b", "around b"],
+    ));
+    assert_right("updated", &cases);
+}
+
 /// Scopes that are left by a trap which a handler in them takes.
 const TAKEN: [Way; 5] = [
     Way {
@@ -1671,6 +1786,132 @@ fn main() {
     for (mode, out) in ALL_MODES.iter().zip(&outs) {
         assert_eq!(out, &outs[0], "{mode:?} against {:?}", ALL_MODES[0]);
     }
+}
+
+/// A kind of parameter that has something to dispose of: its name, its type, an argument
+/// for it with a `Tells` called `$v`, and a use of `$p` that gives 1.
+const KINDS: [(&str, &str, &str, &str); 5] = [
+    ("Value", "Tells", "Tells(name: \"$v\")", "one($p.name)"),
+    (
+        "Record",
+        "Held",
+        "Held(t: Tells(name: \"$v\"), n: 1)",
+        "$p.n",
+    ),
+    ("List", "List[Tells]", "[Tells(name: \"$v\")]", "$p.count()"),
+    (
+        "Map",
+        "Map[Str, Tells]",
+        "[\"k\": Tells(name: \"$v\")]",
+        "$p.count()",
+    ),
+    ("Function", "() -> Int", "gives(\"$v\")", "$p()"),
+];
+
+/// Ways a function ends that has used its parameters for `n`: the name, the parameter
+/// that it has besides, the argument for it, the end, and what is printed on the way.
+const ENDS: [(&str, &str, &str, &str, &str); 4] = [
+    ("ordinary", "k: Int", "1", "n * k", ""),
+    ("lastCall", "k: Int", "1", "last(\"$C\", k)", "working"),
+    (
+        "update",
+        "r: Ref[Int]",
+        "r",
+        "r.update { old ->\nemit Mark(name: \"$C: updating\")\nold + 1\n}",
+        "updating",
+    ),
+    (
+        "lazyRead",
+        "l: Lazy[Int]",
+        "lazy {\nprintLine(\"$C: computing\")\n7\n}",
+        "l.value",
+        "computing",
+    ),
+];
+
+#[test]
+fn two_parameters_go_in_the_same_order_in_every_mode() {
+    // §13.1: "Optimization never changes when a dispose handler (§13.3) runs". In which
+    // order two parameters go is open, so only the modes are compared, and that each
+    // line is there once, and the last one when the function is over.
+    let shared = r#"
+fn gives(name: Str) -> () -> Int {
+let v = Tells(name: name)
+{ -> one(v.name) }
+}
+
+fn last(name: Str, k: Int) -> Int {
+emit Mark(name: "{name}: working")
+k
+}
+"#;
+    common::watchdog(900, "the programs hung");
+    let mut wrong = Vec::new();
+    for (end, parameter, argument, last, between) in ENDS {
+        let (mut names, mut codes, mut calls) = (Vec::new(), String::new(), String::new());
+        for (first, kind, given, used) in KINDS {
+            for (second, other_kind, other_given, other_used) in KINDS {
+                let name = format!("{end}{first}{second}");
+                let result = if end == "update" { "()" } else { "Int" };
+                let code = format!(
+                    "\nfn $CIn(p: {kind}, q: {other_kind}, {parameter}) -> {result} {{\n\
+                     let n = {} + {}\nif n != 2 {{ printLine(\"$C: {{n}}\") }}\n{last}\n}}\n\n\
+                     fn $C() -> () {{\nref r = 1\nlet got = $CIn({}, {}, {argument})\n\
+                     printLine(\"$C: back\")\n}}\n",
+                    used.replace("$p", "p"),
+                    other_used.replace("$p", "q"),
+                    given.replace("$v", "$C: p"),
+                    other_given.replace("$v", "$C: q"),
+                );
+                codes += &code.replace("$C", &name);
+                calls += &format!("{name}()\n");
+                names.push(name);
+            }
+        }
+        let app = format!(
+            "{SHARED}{shared}{codes}\nfn main() {{\non Went {{ s -> printLine(s.name) }}\n\
+             on Mark {{ s -> printLine(s.name) }}\n{calls}}}\n"
+        );
+        let outs = ALL_MODES.map(|mode| child(&format!("pairs-{end}"), &app, mode));
+        let outs: Vec<String> = match outs.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(outs) => outs.into_iter().map(|(out, _)| out).collect(),
+            Err(why) => {
+                wrong.push(why.lines().take(12).collect::<Vec<_>>().join("\n"));
+                continue;
+            }
+        };
+        for name in &names {
+            let start = format!("{name}: ");
+            let [first, others @ ..] = &outs
+                .iter()
+                .map(|out| out.lines().filter_map(|l| l.strip_prefix(&start)).collect())
+                .collect::<Vec<Vec<&str>>>()[..]
+            else {
+                unreachable!("there are modes")
+            };
+            let mut once = first.clone();
+            once.sort_unstable();
+            let mut expected: Vec<&str> = ["back", "p", "q", between]
+                .into_iter()
+                .filter(|line| !line.is_empty())
+                .collect();
+            expected.sort_unstable();
+            if once != expected || first.last() != Some(&"back") {
+                wrong.push(format!(
+                    "{name}: expected each of {expected:?}, found {first:?}"
+                ));
+            }
+            for (mode, other) in ALL_MODES[1..].iter().zip(others) {
+                if other != first {
+                    wrong.push(format!(
+                        "{name}: {first:?} in {:?}, {other:?} in {mode:?}",
+                        ALL_MODES[0]
+                    ));
+                }
+            }
+        }
+    }
+    assert_none(&wrong);
 }
 
 #[test]

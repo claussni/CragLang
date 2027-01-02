@@ -6987,6 +6987,131 @@ fn main() {
 }
 
 #[test]
+fn a_trap_handler_passes_on_the_trap_it_was_given() {
+    // §8.3.1: "Inside a handler, `emit t` passes the trap on to the next outer handler":
+    // the one in `t`, whatever other trap the handler's own code had and took before.
+    let app = r#"fn divides(by: Int) -> Int { 100 / by }
+
+fn third(xs: List[Int]) -> Int { xs[3] }
+
+fn takes() -> Int {
+  on OutOfBounds { u -> 1 }
+  third([])
+}
+
+fn called() -> Int {
+  on DivisionByZero { t ->
+    let n = takes()
+    printLine("took {n}")
+    emit t
+  }
+  divides(0)
+}
+
+fn inBlock() -> Int {
+  on DivisionByZero { t ->
+    let n = {
+      on OutOfBounds { u -> 1 }
+      third([])
+    }
+    printLine("took {n}")
+    emit t
+  }
+  divides(0)
+}
+
+fn nothing() -> Int {
+  on DivisionByZero { t ->
+    printLine("took nothing")
+    emit t
+  }
+  divides(0)
+}
+
+fn around(name: Str, f: () -> Int) -> () {
+  printLine(name)
+  on DivisionByZero { t -> printLine("divided") }
+  on OutOfBounds { t -> printLine("out of bounds") }
+  printLine("not reached {f()}")
+}
+
+fn main() {
+  around("called", called)
+  around("inBlock", inBlock)
+  around("nothing", nothing)
+}
+"#;
+    let expected = "called\ntook 1\ndivided\ninBlock\ntook 1\ndivided\n\
+                    nothing\ntook nothing\ndivided\n";
+    in_children("trap-given", app, &ALL_MODES, |out, run| {
+        assert_eq!(out, expected, "{run}");
+    });
+}
+
+#[test]
+fn a_signal_handler_covers_only_the_trap_handlers_after_it() {
+    // §11.3: a signal handler "covers the rest of its block", so what a trap handler
+    // that stands before it emits goes to the one around the block, whatever other
+    // handlers follow. In `after` and `between` the trap handler that runs stands after
+    // the signal handler and is covered.
+    let app = r#"type Mark(..Signal, name: Str)
+
+fn third(xs: List[Int]) -> Int { xs[3] }
+
+fn before() -> Int {
+  on Trap { t ->
+    emit Mark(name: "handled")
+    2
+  }
+  on Mark { m -> printLine("inner {m.name}") }
+  third([])
+}
+
+fn beside() -> Int {
+  on Trap { t ->
+    emit Mark(name: "handled")
+    2
+  }
+  on Mark { m -> printLine("inner {m.name}") }
+  on DivisionByZero { t -> 3 }
+  third([])
+}
+
+fn after() -> Int {
+  on Mark { m -> printLine("inner {m.name}") }
+  on Trap { t ->
+    emit Mark(name: "handled")
+    2
+  }
+  third([])
+}
+
+fn between() -> Int {
+  on DivisionByZero { t -> 3 }
+  on Mark { m -> printLine("inner {m.name}") }
+  on Trap { t ->
+    emit Mark(name: "handled")
+    2
+  }
+  third([])
+}
+
+fn main() {
+  on Mark { m -> printLine("outer {m.name}") }
+  printLine("before {before()}")
+  printLine("beside {beside()}")
+  printLine("after {after()}")
+  printLine("between {between()}")
+}
+"#;
+    let expected = "outer handled\nbefore 2\nouter handled\nbeside 2\n\
+                    inner handled\nafter 2\ninner handled\nbetween 2\n";
+    in_children("trap-handler-signals", app, &ALL_MODES, |out, run| {
+        assert_eq!(out, expected, "{run}");
+    });
+}
+
+#[test]
 fn an_ext_can_be_read_in_what_it_is_swapped_for() {
     // §9.6: "the closure runs exactly once while holding the lock" and "these locks never
     // nest and cannot deadlock". The read is over before the swap, whose argument it is,
