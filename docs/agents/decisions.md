@@ -2520,3 +2520,12 @@ Format:
   not built; its tests come first.
 - Alternatives: refusing both, by the letter of §5.4; accepting both.
 - By: maintainer, 2027-01-02 (recorded by the session)
+
+## 2027-01-02: Ruling 60 is built
+- Context: §16.3; the "State" line of the entry on ruling 60.
+- Decision: two parameters of one C signature with the same name are E0110, at
+  each one whose name an earlier parameter has. `LowerError::ParameterTwice` is an
+  error of its own, for it isn't the rule of §5.4 that `check_shadowing` checks.
+- Open: a `COut` parameter called `result`, or `errno` with `is Errno`, has the
+  name of a field that the record has already. Accepted today.
+- By: implementer, 2027-01-02, approved by review

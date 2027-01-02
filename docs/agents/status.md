@@ -33,8 +33,9 @@ merged to `main`, no pull request; the maintainer merges.
 | Work | Plan | State |
 | --- | --- | --- |
 | Names without a meaning in an `is` clause (ruling 59) | `plans/unknown-markers.md` | Done: approved by review and merged on 2027-01-01 |
-| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58: first version rejected by review; second round on branch `rulings-56-58` (`c86ec69`), not reviewed, not merged |
-| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; round eleven rejected too; round twelve on branch `marker-round-12` (`9198550`), not reviewed, not merged |
+| Parameter names of C signatures (ruling 60) | none, `decisions.md` | Done: approved by review and merged on 2027-01-02 |
+| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58: two versions rejected by review, the second on branch `rulings-56-58` (`c86ec69`); not merged, third round under way |
+| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; rounds eleven and twelve rejected too, the last on branch `marker-round-12` (`9198550`); not merged, round thirteen under way |
 | The move to the new type declarations | `plans/declarations.md` | Approved (ruling 49: no fallbacks). Not started; begins when both fixes have passed review |
 | Resource declarations, the rest | `plans/resource-declaration.md`, steps 3 to 10 | After the move |
 | `std.store` | `plans/std-store.md` | After that |
@@ -62,21 +63,25 @@ cases of `dispose_order.rs` will be wrong too.
 
 ## Now, in this order
 
-Progress of 2027-01-02. The two branches named here exist only in the session
-that made them until they are merged. Without them, the briefs below still hold.
+Progress of 2027-01-02. `rulings-56-58` and `marker-round-12` are on GitHub as
+backups, not merged. Later rounds are local to the session until they are pushed.
 
-- **Next: review both branches** (architect-reviewer), run the programs the
-  reviews name in four modes, merge, then run the whole `cargo xtask check`.
-- Items 1 and 2 are done on `rulings-56-58`, with all three wrong tests and four
-  older ones corrected. Its implementer reports the full check green there, 991
-  tests; that is without the marker branch and the unknown-marker error.
-- Item 3: on `marker-round-12` the solver is new (`crag-types/src/solve.rs`). Its
-  implementer reports `forms` 55 of 55. Not run there: `concurrency`, `crag-mir`,
-  `crag-aot`. The review should try to build a valid program that the bound on
-  nested error types refuses. Endless circles of many functions are still slow
-  (21 s for 32 functions, over 60 s for 80).
-- After ruling 60: tests, then an error, for two parameters of one C signature
-  with the same name.
+- **Next: finish the next round of both** (tests first, fix, review, the review's
+  programs in four modes), merge, then run the whole `cargo xtask check`.
+- Items 1 and 2, `rulings-56-58`: the three wrong tests and four older ones are
+  corrected there, and its implementer reports the full check green, without the
+  marker branch. Still wrong, all reproduced: `v = v.update(...)` and
+  `v = v.next()` with a function field drop the old value too early; the order of
+  two parameters differs with `CRAG_OPT=1`; a signal handler hears a trap handler
+  written before it when another follows; `emit t` passes on another trap that the
+  handler took in between; a trap in an argument of a consume call leaves the
+  resource unreleased (§23.6).
+- Item 3, `marker-round-12`: the solver is new (`crag-types/src/solve.rs`). Still
+  wrong, all reproduced: false errors beside a mistake inside a list, map or record
+  literal, in the expected type, or in a generic record; valid programs with 15 and
+  32 nested error types refused (E0471); a named argument changes which overload a
+  valid call means, and refuses another. Asked of the maintainer: a fixed limit of
+  100 levels for inferred error types (recommended).
 - The wrong order that seed 25 of `gen_dispose_order.py` once gave was a fault of
   the generator, now fixed.
 - An accumulator in a tail recursion was about 5 times slower at 1.2 million
@@ -176,6 +181,10 @@ added, until the move (`decisions.md`, 2026-12-26).
 Ask one at a time, with a short example and the recommended answer first.
 Today's behaviour stays until answered.
 
+*C imports*
+
+- May a `COut` parameter be called `result`, or `errno` with `is Errno` (§16.3)?
+
 *Transactions and signals*
 
 - `emit fail` of an inner block that commits while the outer one aborts:
@@ -208,6 +217,11 @@ Today's behaviour stays until answered.
   lazy value, and a last call inside an update closure or `ext` access in tail
   position? A closure passed by name and the same one written in place differ
   today.
+- `v = f(v, …)` lets go of `v` before the call (§13.4), but not if a closure has
+  captured `v`. Right?
+- Does a function that calls itself from the closure of `r.use { … }` keep the stack
+  constant (§5.6.3)? It grows today.
+- In which order do the parameters of a function go?
 - In `finish(xs.append(v))`, is `v` passed to `finish` or only read (§5.6.3
   rule 1)? Only read today.
 
@@ -242,6 +256,9 @@ Today's behaviour stays until answered.
 
 ## Known gaps, each a task of its own
 
+- The language server shows each E0110 twice when a file has two or more:
+  `module_diagnostics` reports them by `check_shadowing` and again with the lowering
+  errors, and the server drops only neighbouring duplicates.
 - `lift(u)` with a union argument is lifted (§4.6.1), `lift(x: u)` is refused.
 - Plain `CPtr` (`void*`, §16.2): an import with it is accepted, but a call traps
   with "reached code the compiler does not support yet". So type errors in C
