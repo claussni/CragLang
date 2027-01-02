@@ -27,6 +27,9 @@
 //!
 //! The programs write `Solid`, the name that the compiler has today for the
 //! marker `Safe` (§3.11, B.2). No test here says what `is Safe` does.
+//!
+//! The last tests are about the rest of a C signature: its types (§16.1, §16.2)
+//! and the names of its parameters (§5.4, §16.3; ruling 60).
 
 mod common;
 
@@ -110,6 +113,46 @@ fn assert_c(name: &str, app: &str, others: &[(&str, &str)], refused: &[Refused])
     if let Some(wrong) = wrong(name, &files, "E0517", refused) {
         panic!("{wrong}");
     }
+}
+
+/// Asserts that each program with C imports is refused with exactly the errors
+/// given, each with the code `stated`.
+fn assert_each_c(name: &str, stated: &str, programs: &[(&str, &[Refused])]) {
+    let wrong: Vec<String> = programs
+        .iter()
+        .filter_map(|(app, refused)| {
+            let files = [
+                ("package.crag", C_MANIFEST),
+                ("sbom.crag", C_SBOM),
+                ("app.crag", *app),
+            ];
+            wrong(name, &files, stated, refused)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Asserts that `main` of a program with C imports, a module `app.crag` beside
+/// `lib`, runs to its end and prints the text given.
+fn assert_prints(name: &str, app: &str, lib: &str, expected: &str) {
+    common::watchdog(600, "the marker checks hung");
+    let root = common::project(
+        &format!("markers-{name}"),
+        &[
+            ("package.crag", &format!("{C_MANIFEST}main demo.app\n")),
+            ("sbom.crag", C_SBOM),
+            ("app.crag", app),
+            ("lib.crag", lib),
+        ],
+    );
+    let ran = Command::new(env!("CARGO_BIN_EXE_crag"))
+        .arg("run")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&root);
+    let printed = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && printed == expected, "{ran:?}");
 }
 
 /// §3.10 item 4: an `is` clause takes "`is` markers and protocols (§3.11,
@@ -446,33 +489,22 @@ fn the_markers_of_c_imports_are_accepted() {
 /// provided nor declared, so it names no type (E0202), once in each place.
 #[test]
 fn an_unknown_type_in_a_c_signature_is_refused() {
-    let programs: [(&str, Refused); 3] = [
+    let programs: [(&str, &[Refused]); 3] = [
         (
             "import std.c\n\n\
              import cLib(\"c\").{\n  abs(\n    x: Banana,\n  ) -> CInt,\n}\n",
-            (5, "Banana"),
+            &[(5, "Banana")],
         ),
         (
             "import std.c\n\nimport cLib(\"c\").{ abs(x: CInt) -> Banana }\n",
-            (3, "Banana"),
+            &[(3, "Banana")],
         ),
         (
             "import std.c\n\nimport cLib(\"c\").{ free(p: CPtr[Banana]) -> () }\n",
-            (3, "Banana"),
+            &[(3, "Banana")],
         ),
     ];
-    let wrong: Vec<String> = programs
-        .iter()
-        .filter_map(|(app, refused)| {
-            let files = [
-                ("package.crag", C_MANIFEST),
-                ("sbom.crag", C_SBOM),
-                ("app.crag", *app),
-            ];
-            wrong("c-type", &files, "E0202", &[*refused])
-        })
-        .collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_each_c("c-type", "E0202", &programs);
 }
 
 /// §16.2: "Plain `CPtr` is `void*`." So an import may take and give one. §16.1:
@@ -480,27 +512,91 @@ fn an_unknown_type_in_a_c_signature_is_refused() {
 /// before `main`", so the program runs to its end without calling them.
 #[test]
 fn a_plain_pointer_in_a_c_signature_is_accepted() {
-    common::watchdog(600, "the marker checks hung");
     let app = "import std.c\nimport std.io\n\n\
                import cLib(\"c\").{\n  \
                  free(p: CPtr) -> (),\n  \
                  malloc(size: CSize) -> CPtr,\n\
                }\n\n\
                fn main() { printLine(\"ok\") }\n";
-    let root = common::project(
-        "markers-plain-pointer",
-        &[
-            ("package.crag", &format!("{C_MANIFEST}main demo.app\n")),
-            ("sbom.crag", C_SBOM),
-            ("app.crag", app),
-        ],
-    );
-    let ran = Command::new(env!("CARGO_BIN_EXE_crag"))
-        .arg("run")
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    let _ = fs::remove_dir_all(&root);
-    let printed = String::from_utf8_lossy(&ran.stdout);
-    assert!(ran.status.success() && printed == "ok\n", "{ran:?}");
+    assert_prints("plain-pointer", app, LIB, "ok\n");
+}
+
+/// Ruling 60: "Two parameters of one signature may not have the same name: that
+/// is a compile error, since `COut` parameters become the fields of the result
+/// record." §16.3: they "come back as fields of a result record, named as the
+/// parameters and in their order". Each parameter that declares the name again
+/// is one error (E0110), at that parameter and not at the first.
+#[test]
+fn a_parameter_name_used_twice_in_a_c_signature_is_refused() {
+    let programs: [(&str, &[Refused]); 5] = [
+        (
+            "import std.c\n\n\
+             import cLib(\"m\").{\n  pow(\n    x: Float,\n    x: Float,\n  ) -> Float,\n}\n",
+            &[(6, "x")],
+        ),
+        (
+            "import std.c\n\n\
+             import cLib(\"m\").{\n  frexp(\n    x: Float,\n    x: COut[CInt],\n  ) -> Float,\n}\n",
+            &[(6, "x")],
+        ),
+        (
+            "import std.c\n\n\
+             import cLib(\"c\").{\n  wait(\n    x: COut[CInt],\n    x: CInt,\n  ) -> CInt,\n}\n",
+            &[(6, "x")],
+        ),
+        (
+            "import std.c\n\n\
+             import cLib(\"m\").{\n  sincos(\n    a: Float,\n    x: COut[Float],\n    \
+             x: COut[Float],\n  ) -> (),\n}\n",
+            &[(7, "x")],
+        ),
+        (
+            "import std.c\n\n\
+             import cLib(\"m\").{\n  fma(\n    x: Float,\n    x: Float,\n    x: Float,\n  ) -> Float,\n}\n",
+            &[(6, "x"), (7, "x")],
+        ),
+    ];
+    assert_each_c("c-twice", "E0110", &programs);
+}
+
+/// Ruling 60 is about "two parameters of one signature", so two functions of an
+/// import may each have a parameter of the same name.
+#[test]
+fn two_c_functions_may_have_a_parameter_of_one_name() {
+    let app = "import std.c\nimport std.io\n\n\
+               import cLib(\"c\").{\n  abs(n: CInt) -> CInt,\n  labs(n: CLong) -> CLong,\n}\n\n\
+               fn main() { printLine(\"{abs(-7)} {labs(-12345678901)}\") }\n";
+    assert_prints("c-each", app, LIB, "7 12345678901\n");
+}
+
+/// Ruling 60: "a parameter of a C signature may have a name that is already in
+/// scope." Here it is that of a `let` before the import and of one after it, of
+/// a function, and of two imported functions. They keep their meaning, and a
+/// `COut` parameter still names its field (§16.3).
+#[test]
+fn a_c_parameter_may_have_a_name_in_scope() {
+    let lib = "pub fn base() -> Int { 20 }\n\npub fn power(n: Int) -> Int { n + 30 }\n";
+    let app = "import std.c\nimport std.io\nimport demo.lib\n\n\
+               let before = 1\n\n\
+               import cLib(\"c\").{\n  \
+                 abs(before: CInt) -> CInt,\n  \
+                 labs(after: CLong) -> CLong,\n\
+               }\n\
+               import cLib(\"m\").{\n  \
+                 fabs(twice: Float) -> Float,\n  \
+                 pow(base: Float, power: Float) -> Float,\n  \
+                 frexp(x: Float, exponent: COut[CInt]) -> Float,\n\
+               }\n\n\
+               let after = 2\n\n\
+               let exponent = 3\n\n\
+               fn twice(n: Int) -> Int { n * 2 }\n\n\
+               fn main() {\n  \
+                 printLine(\"{abs(-7)} {labs(-8)}\")\n  \
+                 printLine(\"{fabs(-1.5) == 1.5} {pow(2.0, 3.0) == 8.0}\")\n  \
+                 let parts = frexp(8.0)\n  \
+                 printLine(\"{parts.result == 0.5} {parts.exponent}\")\n  \
+                 printLine(\"{before} {after} {exponent} {twice(5)} {base()} {power(1)}\")\n\
+               }\n";
+    let printed = "7 8\nTrue True\nTrue 4\n1 2 3 10 20 31\n";
+    assert_prints("c-scope", app, lib, printed);
 }
