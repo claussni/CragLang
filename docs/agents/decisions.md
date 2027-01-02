@@ -2506,3 +2506,17 @@ Format:
 - Alternatives: reporting only E0517 of C functions, in the driver's diagnostics
   and in the receiver of code, which the plan doesn't touch.
 - By: implementer, 2027-01-01, corrected after review
+
+## 2027-01-02: Parameter names of C signatures (ruling 60)
+- Context: §5.4, §16.1, §16.3. "Redeclaring a name already in scope is never
+  allowed", but a C signature has no body in which the name could be used, and
+  the specification doesn't say whether the rule covers it.
+- Decision: a parameter of a C signature may have a name that is already in
+  scope. Two parameters of one signature may not have the same name: that is a
+  compile error, since `COut` parameters become the fields of the result record.
+- Replaces: in the entry "A C function is an owner of its signature" the decision
+  that parameter names aren't checked against each other.
+- State: names in scope are accepted already. The error for a name used twice is
+  not built; its tests come first.
+- Alternatives: refusing both, by the letter of §5.4; accepting both.
+- By: maintainer, 2027-01-02 (recorded by the session)

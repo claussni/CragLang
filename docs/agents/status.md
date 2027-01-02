@@ -1,6 +1,6 @@
 # Status: the type system rework
 
-State of 2027-01-01. Keep this file current: change it with every merged round
+State of 2027-01-02. Keep this file current: change it with every merged round
 and every ruling.
 
 ## Resume here
@@ -21,7 +21,7 @@ When the maintainer says "resume" or "continue", go on from here:
    asked. The maintainer merges.
 
 Decided by the maintainer already: finishing both fixes, then the move by its
-plan, and the rulings in `decisions.md` up to 59. Ask only what the
+plan, and the rulings in `decisions.md` up to 60. Ask only what the
 specification leaves open, one question at a time, with a short example and the
 recommended answer first. Report in plain words, without internal labels.
 
@@ -33,8 +33,8 @@ merged to `main`, no pull request; the maintainer merges.
 | Work | Plan | State |
 | --- | --- | --- |
 | Names without a meaning in an `is` clause (ruling 59) | `plans/unknown-markers.md` | Done: approved by review and merged on 2027-01-01 |
-| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58 are built on branch `rulings-56-58` (`aefdeff`), not reviewed, not merged |
-| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; round eleven on branch `marker-round-11` (`fee7e00`) fixes them, not reviewed, not merged |
+| Fix A: signals, disposal, cancellation in tasks and transactions | `plans/resource-declaration.md`, step 1 | Round ten approved. Rulings 35 and 36 on the normal path are built on top and not reviewed. Rulings 56 to 58: first version rejected by review; second round on branch `rulings-56-58` (`c86ec69`), not reviewed, not merged |
+| Fix B: the inferred `Resource` marker, checking of forms | same plan, steps 2 and 2a | Round ten (`4358a65`) merged, rejected by review with four faults; round eleven rejected too; round twelve on branch `marker-round-12` (`9198550`), not reviewed, not merged |
 | The move to the new type declarations | `plans/declarations.md` | Approved (ruling 49: no fallbacks). Not started; begins when both fixes have passed review |
 | Resource declarations, the rest | `plans/resource-declaration.md`, steps 3 to 10 | After the move |
 | `std.store` | `plans/std-store.md` | After that |
@@ -62,19 +62,26 @@ cases of `dispose_order.rs` will be wrong too.
 
 ## Now, in this order
 
-Progress of 2027-01-01. The branches named here are local to the session that
-made them until they are merged.
+Progress of 2027-01-02. The two branches named here exist only in the session
+that made them until they are merged. Without them, the briefs below still hold.
 
-- Item 1 is built, item 2 is written (`tests-rulings-56-58`, part of
-  `rulings-56-58`). Ruling 58 makes four older tests wrong as well, three in
-  `transactions.rs` and one in `concurrency.rs`: test-author checks each
-  against §13.1 and §5.6.3.
-- Before that merge: seed 25 of `gen_dispose_order.py` gave a wrong order once
-  and the right one on every rerun; find out why. An accumulator in a tail
-  recursion got about 5 times slower at 1.2 million elements, still linear; the
-  implementer proposes to let the last call hand its value to the update.
-- Item 3: round ten was rejected. Round eleven replaces the solver
-  (`crag-types/src/solve.rs`); its review asks above all whether it always ends.
+- **Next: review both branches** (architect-reviewer), run the programs the
+  reviews name in four modes, merge, then run the whole `cargo xtask check`.
+- Items 1 and 2 are done on `rulings-56-58`, with all three wrong tests and four
+  older ones corrected. Its implementer reports the full check green there, 991
+  tests; that is without the marker branch and the unknown-marker error.
+- Item 3: on `marker-round-12` the solver is new (`crag-types/src/solve.rs`). Its
+  implementer reports `forms` 55 of 55. Not run there: `concurrency`, `crag-mir`,
+  `crag-aot`. The review should try to build a valid program that the bound on
+  nested error types refuses. Endless circles of many functions are still slow
+  (21 s for 32 functions, over 60 s for 80).
+- After ruling 60: tests, then an error, for two parameters of one C signature
+  with the same name.
+- The wrong order that seed 25 of `gen_dispose_order.py` once gave was a fault of
+  the generator, now fixed.
+- An accumulator in a tail recursion was about 5 times slower at 1.2 million
+  elements with the first version, still linear. Letting the last call hand its
+  value to the update needs a ruling: §13.4 allows that only for `v = f(v, …)`.
 
 Items 1 to 3 can run side by side.
 
@@ -169,13 +176,6 @@ added, until the move (`decisions.md`, 2026-12-26).
 Ask one at a time, with a short example and the recommended answer first.
 Today's behaviour stays until answered.
 
-*C imports*
-
-- May a parameter name of a C signature match a name in scope (§5.4)? May two
-  parameters of one signature have the same name? §16.3 makes `COut` names the
-  fields of a record. Both are accepted today. Asked on 2027-01-01;
-  recommended: yes, and no.
-
 *Transactions and signals*
 
 - `emit fail` of an inner block that commits while the outer one aborts:
@@ -204,8 +204,12 @@ Today's behaviour stays until answered.
 - A last call that is no recursion only reads one held value: do the other,
   unused ones go before it or stay until it returns (§5.6.3 rule 1)? They stay
   today.
-- Are `x?.f()`, a consume call with further arguments, and a last call inside an
-  update closure or `ext` access in tail position?
+- Are `x?.f()`, a consume call with further arguments, a last `l.value` of a
+  lazy value, and a last call inside an update closure or `ext` access in tail
+  position? A closure passed by name and the same one written in place differ
+  today.
+- In `finish(xs.append(v))`, is `v` passed to `finish` or only read (§5.6.3
+  rule 1)? Only read today.
 
 - When do values go that no binding holds, and what `_` ignores; the order among
   parameters.
@@ -238,6 +242,7 @@ Today's behaviour stays until answered.
 
 ## Known gaps, each a task of its own
 
+- `lift(u)` with a union argument is lifted (§4.6.1), `lift(x: u)` is refused.
 - Plain `CPtr` (`void*`, §16.2): an import with it is accepted, but a call traps
   with "reached code the compiler does not support yet". So type errors in C
   signatures are not reported (`module_type_errors`); that exception goes with
